@@ -3,6 +3,7 @@
  * Ваши права на использование кода регулируются данной лицензией http://o-s-a.net/doc/license_simple_engine.pdf
 */
 
+using OsEngine.Charts;
 using OsEngine.Entity;
 using OsEngine.Instructions;
 using OsEngine.Journal.Internal;
@@ -11,6 +12,7 @@ using OsEngine.Layout;
 using OsEngine.Logging;
 using OsEngine.Market;
 using OsEngine.OsData;
+using OsEngine.OsCapitalAllocation;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -78,6 +80,7 @@ namespace OsEngine.Journal
             task.Start();
 
             Title = OsLocalization.Journal.TitleJournalUi;
+            ButtonClusterize.Content = OsLocalization.MainWindow.OsCapitalAllocationName;
             Label1.Content = OsLocalization.Journal.Label1;
             Label2.Content = OsLocalization.Journal.Label2;
             Label3.Content = OsLocalization.Journal.Label3;
@@ -264,29 +267,40 @@ namespace OsEngine.Journal
 
                 if (_chartEquity != null)
                 {
+                    // Drop the reference before mutating: a failing teardown must not leave a hosted chart with zero areas
+                    Chart chartToDispose = _chartEquity;
+                    _chartEquity = null;
+
+                    if (HostEquity != null)
+                    {
+                        HostEquity.Child = null;
+                    }
+
                     try
                     {
-                        _chartEquity.MouseMove -= _chartEquity_MouseMove;
-                        _chartEquity.MouseWheel -= _chartEquity_MouseWheel;
+                        chartToDispose.MouseMove -= _chartEquity_MouseMove;
+                        chartToDispose.MouseWheel -= _chartEquity_MouseWheel;
                         RectangleEquity.MouseDown -= RectangleEquity_MouseDown;
                         RectangleLong.MouseDown -= RectangleLong_MouseDown;
                         RectangleShort.MouseDown -= RectangleShort_MouseDown;
 
-                        _chartEquity.Series.Clear();
-                        _chartEquity.ChartAreas.Clear();
-
-                        if (HostEquity != null)
-                        {
-                            HostEquity.Child = null;
-                        }
-
-                        _chartEquity.Dispose();
-                        _chartEquity = null;
-                        HostEquity = null;
+                        chartToDispose.Series.Clear();
+                        chartToDispose.ChartAreas.Clear();
                     }
                     catch (Exception error)
                     {
                         SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            chartToDispose.Dispose();
+                        }
+                        catch (Exception error)
+                        {
+                            SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                        }
                     }
                 }
 
@@ -592,13 +606,13 @@ namespace OsEngine.Journal
         {
             try
             {
-                CreatePositionsLists();
-
                 if (!TabControlPrime.CheckAccess())
                 {
                     TabControlPrime.Dispatcher.Invoke(RePaint);
                     return;
                 }
+
+                CreatePositionsLists();
 
                 if (IsErase == true)
                 {
@@ -885,7 +899,7 @@ namespace OsEngine.Journal
                 column3.AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
                 _gridStatistics.Columns.Add(column3);
 
-                for (int i = 0; i < 31; i++)
+                for (int i = 0; i < 32; i++)
                 {
                     _gridStatistics.Rows.Add(); //string addition/ добавление строки
                 }
@@ -926,6 +940,7 @@ namespace OsEngine.Journal
                 _gridStatistics.Rows[28].Cells[0].Value = "";
                 _gridStatistics.Rows[29].Cells[0].Value = OsLocalization.Journal.GridRow15;
                 _gridStatistics.Rows[30].Cells[0].Value = OsLocalization.Journal.GridRow16;
+                _gridStatistics.Rows[31].Cells[0].Value = OsLocalization.Journal.GridRow19;
 
                 // ячейки созданы из шаблона колонки — присваиваем актуальный стиль темы принудительно
                 for (int i = 0; i < _gridStatistics.Rows.Count; i++)
@@ -979,28 +994,28 @@ namespace OsEngine.Journal
 
                 if (positionsAllState == null)
                 {
-                    for (int i = 0; i < 31; i++)
+                    for (int i = 0; i < 32; i++)
                     {
                         _gridStatistics.Rows[i].Cells[1].Value = "";
                     }
                 }
                 if (positionsLongState == null)
                 {
-                    for (int i = 0; i < 31; i++)
+                    for (int i = 0; i < 32; i++)
                     {
                         _gridStatistics.Rows[i].Cells[2].Value = "";
                     }
                 }
                 if (positionsShortState == null)
                 {
-                    for (int i = 0; i < 31; i++)
+                    for (int i = 0; i < 32; i++)
                     {
                         _gridStatistics.Rows[i].Cells[3].Value = "";
                     }
                 }
                 if (positionsLongState != null)
                 {
-                    for (int i = 0; i < 31; i++)
+                    for (int i = 0; i < 32; i++)
                     {
                         string value = positionsLongState[i].ToString();
 
@@ -1014,7 +1029,7 @@ namespace OsEngine.Journal
                 }
                 if (positionsShortState != null)
                 {
-                    for (int i = 0; i < 31; i++)
+                    for (int i = 0; i < 32; i++)
                     {
                         string value = positionsShortState[i].ToString();
 
@@ -1028,7 +1043,7 @@ namespace OsEngine.Journal
                 }
                 if (positionsAllState != null)
                 {
-                    for (int i = 0; i < 31; i++)
+                    for (int i = 0; i < 32; i++)
                     {
                         string value = positionsAllState[i].ToString();
 
@@ -1063,6 +1078,45 @@ namespace OsEngine.Journal
 
         private Chart _chartEquity;
 
+        // Single lookup for area bindings: a missing area must never be referenced by a new series
+        private bool ChartAreaExists(string name)
+        {
+            for (int i = 0; i < _chartEquity.ChartAreas.Count; i++)
+            {
+                if (_chartEquity.ChartAreas[i].Name == name)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Layout signature is area count and heights; a mismatch means the period crossed a threshold
+        private bool ChartLayoutMatchesAreas(List<(float Height, float Y)> areaLayout)
+        {
+            if (_chartEquity == null || areaLayout == null || _chartEquity.ChartAreas.Count != areaLayout.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < _chartEquity.ChartAreas.Count; i++)
+            {
+                if (Math.Abs(_chartEquity.ChartAreas[i].Position.Height - areaLayout[i].Height) > 0.01f)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // Areas are built once in CreateChartProfit; recreation keeps one build site and resets zoom
+        private void RebuildChartAreas(List<(float, float)> areaLayout)
+        {
+            CreateChartProfit(areaLayout);
+        }
+
         private void CreateChartProfit(List<(float, float)> areaLayout)
         {
             try
@@ -1070,9 +1124,34 @@ namespace OsEngine.Journal
                 if (areaLayout == null)
                     return;
 
+                if (_chartEquity != null)
+                {
+                    _chartEquity.MouseMove -= _chartEquity_MouseMove;
+                    _chartEquity.MouseWheel -= _chartEquity_MouseWheel;
+                    RectangleEquity.MouseDown -= RectangleEquity_MouseDown;
+                    RectangleLong.MouseDown -= RectangleLong_MouseDown;
+                    RectangleShort.MouseDown -= RectangleShort_MouseDown;
+
+                    if (HostEquity != null)
+                    {
+                        HostEquity.Child = null;
+                    }
+
+                    Chart chartToDispose = _chartEquity;
+                    _chartEquity = null;
+
+                    try
+                    {
+                        chartToDispose.Dispose();
+                    }
+                    catch (Exception error)
+                    {
+                        SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                    }
+                }
+
                 _chartEquity = new Chart();
-                HostEquity.Child = _chartEquity;
-                HostEquity.Child.Show();
+                ChartHostSafety.Attach(HostEquity, _chartEquity);
 
                 _chartEquity.Series.Clear();
                 _chartEquity.ChartAreas.Clear();
@@ -1262,11 +1341,6 @@ namespace OsEngine.Journal
                 {
                     return;
                 }
-                if (_chartEquity.ChartAreas[0].AxisX.ScaleView.Size == double.NaN)
-                {
-                    return;
-                }
-
                 if (e.X == _lastMouseXValue)
                 {
                     return;
@@ -1315,6 +1389,14 @@ namespace OsEngine.Journal
                     curPointNum = firstPoint + curPointNum;
                 }
 
+                int numPointInt = Convert.ToInt32(curPointNum);
+
+                if (numPointInt < 0 ||
+                    numPointInt >= _chartEquity.Series[0].Points.Count)
+                {
+                    return;
+                }
+
                 //_chartEquity.ChartAreas[0].CursorX.Position = curPointNum;
                 if (_chartEquity.ChartAreas[0].CursorX.Position != curPointNum)
                 {
@@ -1324,8 +1406,6 @@ namespace OsEngine.Journal
                 {
                     return;
                 }
-
-                int numPointInt = Convert.ToInt32(curPointNum);
 
                 if (numPointInt <= 0)
                 {
@@ -1562,6 +1642,10 @@ namespace OsEngine.Journal
                 {
                     CreateChartProfit(areaLayout);
                 }
+                else if (!ChartLayoutMatchesAreas(areaLayout))
+                {
+                    RebuildChartAreas(areaLayout);
+                }
 
                 _chartEquity.Series.Clear();
 
@@ -1611,17 +1695,7 @@ namespace OsEngine.Journal
 
                 if (monthlyProfit != null && monthlyProfit.Count > 0)
                 {
-                    bool haveChart = false;
-                    for(int i = 0;i < _chartEquity.ChartAreas.Count;i++)
-                    {
-                        if (_chartEquity.ChartAreas[i].Name == "ChartAreaMonthlyBar")
-                        {
-                            haveChart = true;
-                            break;
-                        }
-                    }
-
-                    if (haveChart == true)
+                    if (ChartAreaExists("ChartAreaMonthlyBar") == true)
                     {
                         profitMonthlyBar = new Series("SeriesMonthlyProfitBar");
                         profitMonthlyBar.ChartType = SeriesChartType.Column;
@@ -1636,17 +1710,7 @@ namespace OsEngine.Journal
 
                 if (yearlyProfit != null && yearlyProfit.Count > 0)
                 {
-                    bool haveChart = false;
-                    for (int i = 0; i < _chartEquity.ChartAreas.Count; i++)
-                    {
-                        if (_chartEquity.ChartAreas[i].Name == "ChartAreaYearlyBar")
-                        {
-                            haveChart = true;
-                            break;
-                        }
-                    }
-
-                    if (haveChart == true)
+                    if (ChartAreaExists("ChartAreaYearlyBar") == true)
                     {
                         profitYearlyBar = new Series("SeriesYearlyProfitBar");
                         profitYearlyBar.ChartType = SeriesChartType.Column;
@@ -1894,9 +1958,17 @@ namespace OsEngine.Journal
                             _benchmark = null;
                         }
 
+                        bool skippedBenchmarkPoint = false;
+
                         for (int i = 0; i < benchmarkLine.Points.Count; i++)
                         {
-                            decimal benchmarkValue = (decimal)benchmarkLine.Points[i].YValues[0];
+                            decimal benchmarkValue;
+
+                            if (!TryDecimalFromDouble(benchmarkLine.Points[i].YValues[0], out benchmarkValue))
+                            {
+                                skippedBenchmarkPoint = true;
+                                continue;
+                            }
 
                             if (benchmarkValue > maxYVal)
                             {
@@ -1907,6 +1979,11 @@ namespace OsEngine.Journal
                             {
                                 minYval = benchmarkValue;
                             }
+                        }
+
+                        if (skippedBenchmarkPoint)
+                        {
+                            SendNewLogMessage("JournalUi2. Benchmark points with Y not decimal-representable were skipped", LogMessageType.Error);
                         }
                     }
                 }
@@ -1927,9 +2004,19 @@ namespace OsEngine.Journal
 
                         if (axisMax > axisMin)
                         {
-                            _chartEquity.ChartAreas[0].AxisY2.Maximum = axisMax;
-                            _chartEquity.ChartAreas[0].AxisY2.Minimum = axisMin;
-                            _chartEquity.ChartAreas[0].AxisY2.LabelStyle.Format = "F3";
+                            double safeMin;
+                            double safeMax;
+
+                            if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                            {
+                                SendNewLogMessage("JournalUi2. Equity chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                            }
+                            else
+                            {
+                                _chartEquity.ChartAreas[0].AxisY2.Maximum = safeMax;
+                                _chartEquity.ChartAreas[0].AxisY2.Minimum = safeMin;
+                                _chartEquity.ChartAreas[0].AxisY2.LabelStyle.Format = "F3";
+                            }
                         }
                     }
                 }
@@ -1949,9 +2036,19 @@ namespace OsEngine.Journal
 
                         if (axisMax > axisMin)
                         {
-                            _chartEquity.ChartAreas[1].AxisY2.Maximum = axisMax;
-                            _chartEquity.ChartAreas[1].AxisY2.Minimum = axisMin;
-                            _chartEquity.ChartAreas[1].AxisY2.LabelStyle.Format = "F3";
+                            double safeMin;
+                            double safeMax;
+
+                            if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                            {
+                                SendNewLogMessage("JournalUi2. Profit bars chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                            }
+                            else
+                            {
+                                _chartEquity.ChartAreas[1].AxisY2.Maximum = safeMax;
+                                _chartEquity.ChartAreas[1].AxisY2.Minimum = safeMin;
+                                _chartEquity.ChartAreas[1].AxisY2.LabelStyle.Format = "F3";
+                            }
                         }
                     }
                 }
@@ -1971,9 +2068,19 @@ namespace OsEngine.Journal
 
                         if (axisMax > axisMin)
                         {
-                            _chartEquity.ChartAreas[2].AxisY2.Maximum = axisMax;
-                            _chartEquity.ChartAreas[2].AxisY2.Minimum = axisMin;
-                            _chartEquity.ChartAreas[2].AxisY2.LabelStyle.Format = "F3";
+                            double safeMin;
+                            double safeMax;
+
+                            if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                            {
+                                SendNewLogMessage("JournalUi2. Monthly bars chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                            }
+                            else
+                            {
+                                _chartEquity.ChartAreas[2].AxisY2.Maximum = safeMax;
+                                _chartEquity.ChartAreas[2].AxisY2.Minimum = safeMin;
+                                _chartEquity.ChartAreas[2].AxisY2.LabelStyle.Format = "F3";
+                            }
                         }
                     }
                 }
@@ -1993,9 +2100,19 @@ namespace OsEngine.Journal
 
                         if (axisMax > axisMin)
                         {
-                            _chartEquity.ChartAreas[3].AxisY2.Maximum = axisMax;
-                            _chartEquity.ChartAreas[3].AxisY2.Minimum = axisMin;
-                            _chartEquity.ChartAreas[3].AxisY2.LabelStyle.Format = "F3";
+                            double safeMin;
+                            double safeMax;
+
+                            if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                            {
+                                SendNewLogMessage("JournalUi2. Yearly bars chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                            }
+                            else
+                            {
+                                _chartEquity.ChartAreas[3].AxisY2.Maximum = safeMax;
+                                _chartEquity.ChartAreas[3].AxisY2.Minimum = safeMin;
+                                _chartEquity.ChartAreas[3].AxisY2.LabelStyle.Format = "F3";
+                            }
                         }
                     }
                 }
@@ -2008,6 +2125,19 @@ namespace OsEngine.Journal
             {
                 SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
+        }
+
+        private static bool TryDecimalFromDouble(double value, out decimal result)
+        {
+            result = 0m;
+
+            if (!double.IsFinite(value) || Math.Abs(value) > AxisBoundsGuard.DecimalSafeBound)
+            {
+                return false;
+            }
+
+            result = (decimal)value;
+            return true;
         }
 
         private Benchmark _benchmark;
@@ -2316,8 +2446,7 @@ namespace OsEngine.Journal
             try
             {
                 _chartVolume = new Chart();
-                HostVolume.Child = _chartVolume;
-                HostVolume.Child.Show();
+                ChartHostSafety.Attach(HostVolume, _chartVolume);
 
                 _chartVolume.BackColor = Themes.ThemeManager.GetColorWinForms("JournalChartBackColor");
                 _chartVolume.Click += _chartVolume_Click;
@@ -2660,10 +2789,23 @@ namespace OsEngine.Journal
                     maxVolume != 0 &&
                     minVolume != maxVolume)
                 {
-                    areaLineSecurity.AxisY2.Maximum = Convert.ToDouble(maxVolume + (maxVolume * 0.05m));
-                    areaLineSecurity.AxisY2.Minimum = Convert.ToDouble(minVolume - (maxVolume * 0.05m));
-                    double interval = Convert.ToDouble(Math.Abs(maxVolume - minVolume) / 8);
-                    areaLineSecurity.AxisY2.Interval = interval;
+                    double axisMax = Convert.ToDouble(maxVolume + (maxVolume * 0.05m));
+                    double axisMin = Convert.ToDouble(minVolume - (maxVolume * 0.05m));
+
+                    double safeMin;
+                    double safeMax;
+
+                    if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                    {
+                        SendNewLogMessage("JournalUi2. Volume chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                    }
+                    else
+                    {
+                        areaLineSecurity.AxisY2.Maximum = safeMax;
+                        areaLineSecurity.AxisY2.Minimum = safeMin;
+                        double interval = Convert.ToDouble(Math.Abs(maxVolume - minVolume) / 8);
+                        areaLineSecurity.AxisY2.Interval = interval;
+                    }
                 }
             }
             catch (Exception error)
@@ -2875,6 +3017,9 @@ namespace OsEngine.Journal
                 _layoutPanelPortfolio.RowCount = 1;
                 _layoutPanelPortfolio.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 80));
                 _layoutPanelPortfolio.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
+                // The chart sits inside a WinForms panel; the size floor guards the first paint at collapsed layout.
+                _chartPortfolio.MinimumSize = new System.Drawing.Size(1, 1);
+                _chartPortfolio.SuppressExceptions = true;
                 _layoutPanelPortfolio.Controls.Add(_chartPortfolio, 0, 0);
                 _layoutPanelPortfolio.Controls.Add(_gridLeveragePortfolio, 1, 0);
 
@@ -2916,11 +3061,6 @@ namespace OsEngine.Journal
                 {
                     return;
                 }
-                if (_chartPortfolio.ChartAreas[0].AxisX.ScaleView.Size == double.NaN)
-                {
-                    return;
-                }
-
                 if (e.X == _lastMouseXValue)
                 {
                     return;
@@ -2970,6 +3110,14 @@ namespace OsEngine.Journal
                     curPointNum = firstPoint + curPointNum;
                 }
 
+                int numPointInt = Convert.ToInt32(curPointNum);
+
+                if (numPointInt < 0 ||
+                    numPointInt >= _chartPortfolio.Series[0].Points.Count)
+                {
+                    return;
+                }
+
                 if (_chartPortfolio.ChartAreas[0].CursorX.Position != curPointNum)
                 {
                     _chartPortfolio.ChartAreas[0].CursorX.SetCursorPosition(curPointNum);
@@ -2978,8 +3126,6 @@ namespace OsEngine.Journal
                 {
                     return;
                 }
-
-                int numPointInt = Convert.ToInt32(curPointNum);
 
                 if (numPointInt <= 0)
                 {
@@ -3266,14 +3412,24 @@ namespace OsEngine.Journal
 
                     if (valueMax > valueMin)
                     {
-                        _chartPortfolio.ChartAreas["ChartAreaPortfolio"].AxisY2.Maximum = valueMax;
-                        _chartPortfolio.ChartAreas["ChartAreaPortfolio"].AxisY2.Minimum = valueMin;
-                        double interval = Convert.ToDouble(Math.Abs(maxVolume - minVolume) / 8);
+                        double safeMin;
+                        double safeMax;
 
-                        interval = Math.Round(interval, 4);
+                        if (!AxisBoundsGuard.TryFiniteBounds(valueMin, valueMax, out safeMin, out safeMax))
+                        {
+                            SendNewLogMessage("JournalUi2. Portfolio chart axis bounds rejected as not decimal-representable: min=" + valueMin + " max=" + valueMax, LogMessageType.Error);
+                        }
+                        else
+                        {
+                            _chartPortfolio.ChartAreas["ChartAreaPortfolio"].AxisY2.Maximum = safeMax;
+                            _chartPortfolio.ChartAreas["ChartAreaPortfolio"].AxisY2.Minimum = safeMin;
+                            double interval = Convert.ToDouble(Math.Abs(maxVolume - minVolume) / 8);
 
-                        _chartPortfolio.ChartAreas["ChartAreaPortfolio"].AxisY2.Interval = interval;
+                            interval = Math.Round(interval, 4);
 
+                            _chartPortfolio.ChartAreas["ChartAreaPortfolio"].AxisY2.Interval = interval;
+
+                        }
                     }
                 }
 
@@ -3394,8 +3550,7 @@ namespace OsEngine.Journal
             try
             {
                 _chartDd = new Chart();
-                HostDrawdown.Child = _chartDd;
-                HostDrawdown.Child.Show();
+                ChartHostSafety.Attach(HostDrawdown, _chartDd);
 
                 _chartDd.Series.Clear();
                 _chartDd.ChartAreas.Clear();
@@ -3453,11 +3608,6 @@ namespace OsEngine.Journal
         {
             try
             {
-                if (_chartDd.ChartAreas[0].AxisX.ScaleView.Size == double.NaN)
-                {
-                    return;
-                }
-
                 if (_chartDd.Series == null
                     || _chartDd.Series.Count == 0)
                 {
@@ -3483,14 +3633,18 @@ namespace OsEngine.Journal
                     return;
                 }
 
+                int numPointInt = Convert.ToInt32(curPointNum);
+
+                if (numPointInt < 0 ||
+                    numPointInt >= _chartDd.Series[0].Points.Count)
+                {
+                    return;
+                }
+
                 if (_chartDd.ChartAreas[0].CursorX.Position != curPointNum)
                 {
                     _chartDd.ChartAreas[0].CursorX.SetCursorPosition(curPointNum);
                 }
-
-
-
-                int numPointInt = Convert.ToInt32(curPointNum);
 
                 if (numPointInt <= 0)
                 {
@@ -3627,8 +3781,19 @@ namespace OsEngine.Journal
                     {
                         _chartDd.ChartAreas[0].AxisY2.IntervalType = DateTimeIntervalType.Number;
                         _chartDd.ChartAreas[0].AxisY2.IntervalOffsetType = DateTimeIntervalType.Number;
-                        _chartDd.ChartAreas[0].AxisY2.Maximum = axisMax;
-                        _chartDd.ChartAreas[0].AxisY2.Minimum = axisMin;
+
+                        double safeMin;
+                        double safeMax;
+
+                        if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                        {
+                            SendNewLogMessage("JournalUi2. Drawdown chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                        }
+                        else
+                        {
+                            _chartDd.ChartAreas[0].AxisY2.Maximum = safeMax;
+                            _chartDd.ChartAreas[0].AxisY2.Minimum = safeMin;
+                        }
                     }
                 }
 
@@ -3722,8 +3887,19 @@ namespace OsEngine.Journal
                     {
                         _chartDd.ChartAreas[1].AxisY2.IntervalType = DateTimeIntervalType.Number;
                         _chartDd.ChartAreas[1].AxisY2.IntervalOffsetType = DateTimeIntervalType.Number;
-                        _chartDd.ChartAreas[1].AxisY2.Maximum = axisMax;
-                        _chartDd.ChartAreas[1].AxisY2.Minimum = axisMin;
+
+                        double safeMin;
+                        double safeMax;
+
+                        if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                        {
+                            SendNewLogMessage("JournalUi2. Drawdown percent chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                        }
+                        else
+                        {
+                            _chartDd.ChartAreas[1].AxisY2.Maximum = safeMax;
+                            _chartDd.ChartAreas[1].AxisY2.Minimum = safeMin;
+                        }
                     }
                 }
             }
@@ -4002,7 +4178,7 @@ namespace OsEngine.Journal
                 nRow.Cells[1].Value = position.TimeCreate.ToString(_currentCulture);
 
                 nRow.Cells.Add(new DataGridViewTextBoxCell());
-                if (position.TimeClose != position.TimeOpen)
+                if (position.TimeClose != position.TimeCreate)
                 {
                     nRow.Cells[2].Value = position.TimeClose.ToString(_currentCulture);
                 }
@@ -6895,6 +7071,44 @@ namespace OsEngine.Journal
                 SelectCLosePosesPages();
                 RePaint();
                 _volumeControlUpdated = false;
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void ButtonClusterize_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                List<BotFile> bots = new List<BotFile>();
+
+                for (int i = 0; i < _botsJournals.Count; i++)
+                {
+                    BotPanelJournal panel = _botsJournals[i];
+
+                    if (panel == null)
+                    {
+                        continue;
+                    }
+
+                    List<Position> positions = panel.AllPositions;
+
+                    if (positions == null || positions.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    BotFile botFile = new BotFile();
+                    botFile.BotName = panel.BotName;
+                    botFile.Positions = positions;
+                    bots.Add(botFile);
+                }
+
+                CapitalAllocationUi ui = new CapitalAllocationUi(true);
+                ui.AddBots(bots);
+                ui.Show();
             }
             catch (Exception error)
             {

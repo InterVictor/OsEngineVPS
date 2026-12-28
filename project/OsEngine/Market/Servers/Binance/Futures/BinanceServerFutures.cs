@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using OsEngine.Entity;
 using OsEngine.Language;
@@ -68,7 +69,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
         }
     }
 
-    public class BinanceServerFuturesRealization : IServerRealization, IServerMarginInfo, IServerMarginControl
+    public class BinanceServerFuturesRealization : IServerRealization, IServerMarginInfo, IServerMarginControl, IServerExchangeStop
     {
         #region 1 Constructor, Status, Connection
 
@@ -111,6 +112,11 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         public void Connect(WebProxy proxy = null)
         {
+            _disposed = false;
+            _timeSynced = false;
+            _clockDriftWarned = false;
+            _syncRetryAfterTickMs = 0;
+
             _myProxy = proxy;
             ApiKey = ((ServerParameterString)ServerParameters[0]).Value;
             SecretKey = ((ServerParameterPassword)ServerParameters[1]).Value;
@@ -142,7 +148,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                         return;
                     }
                 }
@@ -193,12 +199,18 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 _extendedMarketData = false;
             }
 
+            // The signed time base is primed against the final base URL, after the parameters block may switch endpoints
+            SyncServerTime("connect-probe");
+
             ActivateSockets();
             SetPositionMode();
         }
 
         public void Dispose()
         {
+            _disposed = true;
+            _timeSynced = false;
+
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
@@ -209,13 +221,23 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 }
             }
 
-            DisposeSockets();
+            // bug-0792: связка «мутации _socketsArray + _subscribedSecurities» закрывается одним
+            // прогоном под _subscriptionLock — писатели Subscribe/ActivateSockets сериализуются
+            // с этим прогоном и со своим recheck _disposed. Порядок сохранён: сначала сокеты, потом Clear.
+            lock (_subscriptionLock)
+            {
+                DisposeSockets();
 
-            _subscribedSecurities.Clear();
-            _securities = new List<Security>();
-            _queuePrivateMessages = new ConcurrentQueue<BinanceUserMessage>();
-            _queuePublicMessagesAll = new ConcurrentQueue<string>();
-            _queuePublicMessagesMarketDepths = new ConcurrentQueue<string>();
+                _subscribedSecurities.Clear();
+            }
+
+            lock (_securitiesPublishLock)
+            {
+                _securities = new List<Security>();
+                _queuePrivateMessages = new ConcurrentQueue<BinanceUserMessage>();
+                _queuePublicMessagesAll = new ConcurrentQueue<string>();
+                _queuePublicMessagesMarketDepths = new ConcurrentQueue<string>();
+            }
         }
 
         public ServerType ServerType
@@ -312,24 +334,54 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
             try
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
                 //Get All Margin Pairs (MARKET_DATA)
                 //GET /sapi/v1/margin/allPairs
 
                 string res = CreateQuery(Method.GET, "/" + type_str_selector + "/v1/exchangeInfo", null, false);
+
+                if (string.IsNullOrEmpty(res))
+                {
+                    return;
+                }
+
                 SecurityResponse secResp = JsonConvert.DeserializeAnonymousType(res, new SecurityResponse());
                 UpdateRateLimits(secResp);
                 UpdatePairs(secResp);
             }
             catch (Exception ex)
             {
-                if (LogMessageEvent != null)
+                try
                 {
-                    LogMessageEvent(ex.ToString(), LogMessageType.Error);
+                    LogMessageEvent?.Invoke(ex.ToString(), LogMessageType.Error);
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(BuildLogParkLine(ex.ToString(), LogMessageType.Error, error), LogMessageType.Error);
                 }
             }
         }
 
         private List<Security> _securities = new List<Security>();
+
+        // bug-0398: disposal-gate публикации реестра бумаг. Синхронный RestSharp-запрос в GetSecurities
+        // не отменяем, поздний колбэк UpdatePairs не должен публиковаться поверх состоявшегося Dispose.
+        // _securitiesPublishLock — листовой: под ним только повторный чек _disposed, OrderBy,
+        // присваивание и рейз SecurityEvent; методы коннектора из-под него не вызываются.
+        // Порядок владения _securitiesLoadLock (AServer) -> _securitiesPublishLock -> мерж-замок AServer
+        // обратного ребра не имеет: Dispose и Connect loadLock не берут.
+        // bug-0792: _subscriptionLock (подписочная связка) с publishLock не гнездится нигде:
+        // в Dispose это последовательные секции (сначала связка, затем ротация реестра/очередей),
+        // секции publishLock (_disposed, реестр, очереди, рейз) _subscriptionLock не берут.
+        // Единственное ребро: _lockerStarter (AServer) -> _subscriptionLock; из-под
+        // _subscriptionLock события коннектора не рейзятся, обратных порядков нет.
+        private volatile bool _disposed;
+
+        private readonly object _securitiesPublishLock = new object();
 
         private int _requestWeightLimitPerMinute = 2400;
 
@@ -366,6 +418,9 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         private void UpdatePairs(SecurityResponse pairs)
         {
+            // локальный список и переприсваивание при публикации: отказ или частичный разбор REST не обнуляют опубликованный реестр, переприсваивание атомарно для snapshot-читателя (GetSecurityClassCode)
+            List<Security> local = new List<Security>();
+
             foreach (var sec in pairs.symbols)
             {
                 string status = sec.status == null ? sec.contractStatus : sec.status.ToString();
@@ -428,7 +483,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     }
                 }
 
-                if (sec.filters.Count > 1 &&
+                if (sec.filters.Count > 5 &&
                     sec.filters[5] != null &&
                     sec.filters[5].notional != null)
                 {
@@ -438,19 +493,19 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 security.MinTradeAmountType = MinTradeAmountType.C_Currency;
 
                 security.State = SecurityStateType.Activ;
-                _securities.Add(security);
+                local.Add(security);
             }
 
             List<Security> secNonPerp = new List<Security>();
 
-            for (int i = 0; i < _securities.Count; i++)
+            for (int i = 0; i < local.Count; i++)
             {
-                string[] str = _securities[i].Name.Split('_');
+                string[] str = local[i].Name.Split('_');
 
                 if (str.Length > 1 &&
                     str[1] != "PERP")
                 {
-                    secNonPerp.Add(_securities[i]);
+                    secNonPerp.Add(local[i]);
                 }
             }
 
@@ -458,14 +513,26 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
             //_securities.AddRange(securitiesHistorical);
 
-            if (_securities.Count > 0)
+            // пустой ответ не публикуем: реестр и подписчики остаются на прошлом наборе
+            if (local.Count == 0)
             {
-                _securities = _securities.OrderBy(s => s.Name).ToList();
+                return;
             }
 
-            if (SecurityEvent != null)
+            lock (_securitiesPublishLock)
             {
-                SecurityEvent(_securities);
+                // bug-0398: повторный чек именно внутри publishLock — Dispose ставит _disposed
+                // до входа в замок. Гейт закрывает публикацию после Dispose; остаток ABA булева
+                // флага (in-flight ReloadSecurities + быстрый Dispose->Connect надзирателя) принят
+                // как у Woo, закроется epoch-счётчиком сессии отдельной линией
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _securities = local.OrderBy(s => s.Name).ToList();
+
+                SecurityEvent?.Invoke(_securities);
             }
         }
 
@@ -575,7 +642,9 @@ namespace OsEngine.Market.Servers.Binance.Futures
             }
         }
 
-        private object _getAccountLocker = "getAccountLocker";
+        // Monitor is a dedicated object: a string literal is interned, so the
+        // monitor would be shared across the whole process (bug-0735).
+        private readonly object _getAccountLocker = new object();
 
         public AccountResponseFutures GetAccountInfo()
         {
@@ -609,6 +678,206 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 }
             }
         }
+
+        #region Exchange emergency stop (IServerExchangeStop)
+
+        // Since 2025-12-09 Binance USDT-M accepts conditional orders only through the Algo Service (/fapi/v1/algoOrder);
+        // STOP_MARKET on /fapi/v1/order is rejected with -4120. closePosition=true closes the whole position and cannot go with quantity/reduceOnly.
+
+        private string ExchangeStopQuery(Method method, string endpoint, Dictionary<string, string> param, out string error)
+        {
+            error = null;
+
+            if (IsIpBanned())
+            {
+                error = "REST requests are paused (IP ban / 429)";
+                return null;
+            }
+
+            try
+            {
+                lock (_queryHttpLocker)
+                {
+                    GetRateGate().WaitToProceed();
+                    WaitIfWeightNearLimit();
+                    return PerformHttpRequest(method, endpoint, param, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                // cancel answers {"algoId":..,"code":"200","msg":"success"}, which the common parser takes for an error
+                if (ex.Message.Contains("success"))
+                {
+                    return "{\"code\":200,\"msg\":\"success\"}";
+                }
+
+                error = ex.Message;
+                return null;
+            }
+        }
+
+        private static string ExchangeStopNumber(decimal value)
+        {
+            return value.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public bool PlaceExchangeStop(string securityNameCode, Side positionDirection, decimal triggerPrice, decimal volume,
+            string clientId, out string exchangeId, out string message)
+        {
+            exchangeId = null;
+            message = null;
+
+            if (type_str_selector != "fapi")
+            {
+                message = "Exchange stop is supported only for USDT-M futures";
+                return false;
+            }
+
+            if (triggerPrice <= 0)
+            {
+                message = "Trigger price is zero";
+                return false;
+            }
+
+            Dictionary<string, string> param = new Dictionary<string, string>();
+            param.Add("algoType=", "CONDITIONAL");
+            param.Add("&symbol=", securityNameCode.ToUpper());
+            param.Add("&side=", positionDirection == Side.Buy ? "SELL" : "BUY");
+
+            if (HedgeMode)
+            {
+                param.Add("&positionSide=", positionDirection == Side.Buy ? "LONG" : "SHORT");
+            }
+
+            param.Add("&type=", "STOP_MARKET");
+            param.Add("&triggerPrice=", ExchangeStopNumber(triggerPrice));
+            param.Add("&closePosition=", "true");
+            param.Add("&workingType=", "CONTRACT_PRICE");
+            param.Add("&priceProtect=", "false");
+
+            if (string.IsNullOrEmpty(clientId) == false)
+            {
+                param.Add("&clientAlgoId=", clientId);
+            }
+
+            string error;
+            string res = ExchangeStopQuery(Method.POST, "/fapi/v1/algoOrder", param, out error);
+
+            if (res == null)
+            {
+                message = error ?? _lastRestError ?? "no response";
+                return false;
+            }
+
+            try
+            {
+                JObject obj = JObject.Parse(res);
+                exchangeId = obj["algoId"]?.ToString();
+            }
+            catch (Exception ex)
+            {
+                message = "Bad answer: " + res + " " + ex.Message;
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(exchangeId))
+            {
+                message = "No algoId in answer: " + res;
+                return false;
+            }
+
+            return true;
+        }
+
+        public bool CancelExchangeStop(string securityNameCode, string exchangeId, out string message)
+        {
+            message = null;
+
+            Dictionary<string, string> param = new Dictionary<string, string>();
+            param.Add("algoId=", exchangeId);
+
+            string error;
+            string res = ExchangeStopQuery(Method.DELETE, "/fapi/v1/algoOrder", param, out error);
+
+            if (res != null)
+            {
+                return true;
+            }
+
+            // -2011 Unknown order / already triggered or cancelled
+            if (error != null && (error.Contains("-2011") || error.Contains("-2013") || error.Contains("Unknown")
+                || error.Contains("not exist")))
+            {
+                message = error;
+                return true;
+            }
+
+            message = error ?? "no response";
+            return false;
+        }
+
+        public List<ExchangeStopOrder> GetExchangeStops(string securityNameCode, out string message)
+        {
+            message = null;
+
+            Dictionary<string, string> param = new Dictionary<string, string>();
+            param.Add("algoType=", "CONDITIONAL");
+
+            if (string.IsNullOrEmpty(securityNameCode) == false)
+            {
+                param.Add("&symbol=", securityNameCode.ToUpper());
+            }
+
+            string error;
+            string res = ExchangeStopQuery(Method.GET, "/fapi/v1/openAlgoOrders", param, out error);
+
+            if (res == null)
+            {
+                message = error ?? "no response";
+                return null;
+            }
+
+            List<ExchangeStopOrder> result = new List<ExchangeStopOrder>();
+
+            try
+            {
+                JToken root = JToken.Parse(res);
+                JArray arr = root as JArray ?? root["orders"] as JArray ?? root["data"] as JArray;
+
+                if (arr == null)
+                {
+                    return result;
+                }
+
+                foreach (JToken o in arr)
+                {
+                    string type = o["orderType"]?.ToString() ?? o["type"]?.ToString();
+
+                    if (type != null && type != "STOP_MARKET")
+                    {
+                        continue;
+                    }
+
+                    ExchangeStopOrder stop = new ExchangeStopOrder();
+                    stop.ExchangeId = o["algoId"]?.ToString();
+                    stop.ClientId = o["clientAlgoId"]?.ToString();
+                    stop.SecurityNameCode = o["symbol"]?.ToString();
+                    stop.PositionDirection = o["side"]?.ToString() == "SELL" ? Side.Buy : Side.Sell;
+                    stop.TriggerPrice = ExchangeStopOrder.ParseDecimal(o["triggerPrice"]?.ToString());
+                    stop.Volume = ExchangeStopOrder.ParseDecimal(o["quantity"]?.ToString());
+                    result.Add(stop);
+                }
+            }
+            catch (Exception ex)
+            {
+                message = "Bad answer: " + res + " " + ex.Message;
+                return null;
+            }
+
+            return result;
+        }
+
+        #endregion
 
         private List<Portfolio> _portfolios = new List<Portfolio>();
 
@@ -782,7 +1051,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
                         try
                         {
-                            SyncServerTime();
+                            SyncServerTime("margin-recvwindow");
                         }
                         catch
                         {
@@ -942,10 +1211,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     }
                 }
 
-                if (PortfolioEvent != null)
-                {
-                    PortfolioEvent(_portfolios);
-                }
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception error)
             {
@@ -1006,6 +1272,11 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     "/" + type_str_selector + "/v1/premiumIndex",
                     new Dictionary<string, string>() { { "symbol=", symbol } },
                     true);
+
+                if (string.IsNullOrEmpty(res))
+                {
+                    return null;
+                }
 
                 PremiumIndex resp = JsonConvert.DeserializeAnonymousType(res, new PremiumIndex());
                 return resp;
@@ -1291,7 +1562,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
             return null;
         }
 
-        private string _candleLocker = "candleLocker";
+        private readonly object _candleLocker = new object();
 
         private List<Candle> GetCandles(string nameSec, TimeSpan tf)
         {
@@ -1611,7 +1882,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
             return trades;
         }
 
-        private string _lockerTrades = "lockerTrades";
+        private readonly object _lockerTrades = new object();
 
         private List<Trade> GetTickHistoryToSecurity(string security, DateTime startTime)
         {
@@ -1632,15 +1903,24 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
                     var res2 = CreateQuery(Method.GET, endPoint, param, false);
 
+                    if (string.IsNullOrEmpty(res2))
+                    {
+                        // null/пустое тело = отказ REST или пауза IP-бана, не «нет данных»: пустое тело Newtonsoft возвращает null без броска, и без гейта отказ молчал бы через null-воронку (BUG-0387)
+
+                        SendLogMessage("Binance Futures: tick history request failed (see prior error or IP ban). Symbol/" + security + ", from: " + startTime, LogMessageType.Error);
+
+                        return null;
+                    }
+
                     AgregatedHistoryTrade[] tradeHistory = JsonConvert.DeserializeObject<AgregatedHistoryTrade[]>(res2);
 
                     var oldTrades = CreateTradesFromJson(security, tradeHistory);
 
                     return oldTrades;
                 }
-                catch
+                catch (Exception error)
                 {
-                    SendLogMessage(OsLocalization.Market.Message95 + security, LogMessageType.Error);
+                    SendLogMessage("Binance Futures: tick history parse error. Symbol/" + security + ", from: " + startTime + ". " + error.ToString(), LogMessageType.Error);
 
                     return null;
                 }
@@ -1696,6 +1976,8 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         private string _listenKey = "";
 
+        private string _lastRestError = "";
+
         private WebSocket _socketPrivateData;
 
         private Dictionary<string, WebSocket> _socketsArray = new Dictionary<string, WebSocket>();
@@ -1704,7 +1986,12 @@ namespace OsEngine.Market.Servers.Binance.Futures
         {
             try
             {
-                _listenKey = CreateListenKey();
+                // BUG-0345: keep the live key if renewal failed (keep-alive worker checks only for empty string)
+                string renewedListenKey = CreateListenKey();
+                if (!string.IsNullOrEmpty(renewedListenKey))
+                {
+                    _listenKey = renewedListenKey;
+                }
             }
             catch (Exception exception)
             {
@@ -1716,6 +2003,11 @@ namespace OsEngine.Market.Servers.Binance.Futures
         {
             string createListenKeyUrl = String.Format("/{0}/v1/listenKey", type_str_selector);
             var createListenKeyResult = CreateQueryNoLock(Method.POST, createListenKeyUrl, null, false);
+            if (string.IsNullOrEmpty(createListenKeyResult))
+            {
+                // BUG-0345: null here means the request failed and the failure is already logged; deserializing null throws ArgumentNullException
+                return null;
+            }
             ListenKey responseKey = JsonConvert.DeserializeAnonymousType(createListenKeyResult, new ListenKey());
 
             if (responseKey == null)
@@ -1730,24 +2022,61 @@ namespace OsEngine.Market.Servers.Binance.Futures
         {
             try
             {
+                _lastRestError = "";
                 _listenKey = CreateListenKey();
+
+                if (string.IsNullOrEmpty(_listenKey))
+                {
+                    // BUG-0345: report the real REST failure instead of opening the socket without a listenKey
+                    SendLogMessage("Binance Futures: can not get listenKey. "
+                        + (_lastRestError == "" ? "Server returned empty response." : _lastRestError),
+                        LogMessageType.Connect);
+                    return;
+                }
+
                 string urlStr = $"{wss_point_private}/ws?listenKey={_listenKey}&events=ORDER_TRADE_UPDATE/ACCOUNT_UPDATE";
 
-                _socketPrivateData = new WebSocket(urlStr);
+                // bug-0792 (rework-20261130-009 стопер-1): порождённый сокет держим в локальной
+                // переменной (канон движка «null через local») — DisposeSockets обнуляет
+                // _socketPrivateData, и откат по полю в окне Connect->Dispose->recheck дал бы
+                // NRE, глоток и сокет-зомби ровно в целевом окне
+                WebSocket privateSocket = new WebSocket(urlStr);
+
+                _socketPrivateData = privateSocket;
 
                 if (_myProxy != null)
                 {
-                    _socketPrivateData.SetProxy(_myProxy);
+                    privateSocket.SetProxy(_myProxy);
                 }
 
-                _socketPrivateData.EmitOnPing = true;
-                _socketPrivateData.OnOpen += _socketClient_Opened;
-                _socketPrivateData.OnMessage += _socketClient_PrivateMessage;
-                _socketPrivateData.OnError += _socketClient_Error;
-                _socketPrivateData.OnClose += _socketClient_Closed;
-                _socketPrivateData.ConnectAsync();
+                privateSocket.EmitOnPing = true;
+                privateSocket.OnOpen += _socketClient_Opened;
+                privateSocket.OnMessage += _socketClient_PrivateMessage;
+                privateSocket.OnError += _socketClient_Error;
+                privateSocket.OnClose += _socketClient_Closed;
+                privateSocket.ConnectAsync();
 
-                _socketsArray.Add("userDataStream", _socketPrivateData);
+                // bug-0792: recheck перед Add в связку — приватный сокет, созданный в окне против
+                // Dispose, не должен остаться незакрытым в уже очищенном словаре. Откат по локальной:
+                // закрывает именно порождение, независимо от состояния поля
+                lock (_subscriptionLock)
+                {
+                    if (_disposed)
+                    {
+                        try
+                        {
+                            privateSocket.CloseAsync();
+                        }
+                        catch
+                        {
+                            // ignore
+                        }
+
+                        return;
+                    }
+
+                    _socketsArray.Add("userDataStream", privateSocket);
+                }
 
             }
             catch (Exception exception)
@@ -1852,7 +2181,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1907,6 +2236,9 @@ namespace OsEngine.Market.Servers.Binance.Futures
             {
                 return;
             }
+            // BUG-0466: null/binary/пустая рамка — не данные. Тихий пропуск до Contains и enqueue
+            // (у обёртки binary-кадры приходят с Data=null); по образцу guard 0448
+            if (string.IsNullOrEmpty(e.Data)) { return; }
             if (e.Data.Contains("\"depthUpdate\""))
             {
                 _queuePublicMessagesMarketDepths.Enqueue(e.Data);
@@ -1973,7 +2305,33 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         private List<Security> _subscribedSecurities = new List<Security>();
 
+        // bug-0792: гвардит связку подписочного состояния — _subscribedSecurities и мутации
+        // _socketsArray — против Dispose (publishLock из PR 2369 закрывал только Clear/публикацию
+        // реестра, писателей Subscribe — нет). Под замком только операции со списком/словарём и
+        // recheck _disposed; сеть (new WebSocket, ConnectAsync, GetFunding*) вне секций. Исключение —
+        // DisposeSockets в Dispose: CloseAsync не ждуший и событий коннектора не рейзит.
+        private readonly object _subscriptionLock = new object();
+
         private RateGate _rateGateSubscribe = new RateGate(1, TimeSpan.FromMilliseconds(50));
+
+        private bool IsFullMarketDepth()
+        {
+            if (ServerParameters == null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < ServerParameters.Count; i++)
+            {
+                if (ServerParameters[i].Name == OsLocalization.Market.ServerParam10)
+                {
+                    ServerParameterBool full = ServerParameters[i] as ServerParameterBool;
+                    return full != null && full.Value;
+                }
+            }
+
+            return false;
+        }
 
         public void Subscribe(Security security)
         {
@@ -1981,25 +2339,32 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
             try
             {
-                if (ServerStatus == ServerConnectStatus.Disconnect)
+                // bug-0792: гейт _disposed — Subscribe после состоявшегося Dispose не должен
+                // «воскрешать» _subscribedSecurities мёртвыми записями (дедуп после реконнекта
+                // тогда молча пропускает повторную подписку)
+                if (_disposed
+                    || ServerStatus == ServerConnectStatus.Disconnect)
                 {
                     return;
                 }
 
-                for (int i = 0; i < _subscribedSecurities.Count; i++)
+                lock (_subscriptionLock)
                 {
-                    if (_subscribedSecurities[i].NameClass == security.NameClass
-                        && _subscribedSecurities[i].Name == security.Name)
+                    for (int i = 0; i < _subscribedSecurities.Count; i++)
                     {
-                        return;
+                        if (_subscribedSecurities[i].NameClass == security.NameClass
+                            && _subscribedSecurities[i].Name == security.Name)
+                        {
+                            return;
+                        }
                     }
-                }
 
-                _subscribedSecurities.Add(security);
+                    _subscribedSecurities.Add(security);
+                }
 
                 string urlStrDepth = null;
 
-                if (((ServerParameterBool)ServerParameters[14]).Value == false)
+                if (IsFullMarketDepth() == false)
                 {
                     urlStrDepth = wss_point + "/stream?streams="
                                  + security.Name.ToLower() + "@depth5"
@@ -2030,7 +2395,28 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     wsClientMarket.OnClose += _socketClient_Closed;
                     wsClientMarket.ConnectAsync();
 
-                    _socketsArray.Add(security.Name + "_market", wsClientMarket);
+                    // bug-0792: recheck перед Add в связку — если Dispose уже прогнал секцию
+                    // сокетов, закрываем свой сокет и откатываем запись в списке
+                    lock (_subscriptionLock)
+                    {
+                        if (_disposed)
+                        {
+                            _subscribedSecurities.Remove(security);
+
+                            try
+                            {
+                                wsClientMarket.CloseAsync();
+                            }
+                            catch
+                            {
+                                // ignore
+                            }
+
+                            return;
+                        }
+
+                        _socketsArray.Add(security.Name + "_market", wsClientMarket);
+                    }
 
                     GetFundingRate(security.Name);
                     GetFundingHistory(security.Name.ToLower());
@@ -2049,7 +2435,28 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 wsClientDepth.OnClose += _socketClient_Closed;
                 wsClientDepth.ConnectAsync();
 
-                _socketsArray.Add(security.Name + "_depth20", wsClientDepth);
+                // bug-0792: recheck перед Add в связку — сокет, созданный в окне против Dispose,
+                // не должен попасть в уже очищенный словарь (иначе его не закроет никто)
+                lock (_subscriptionLock)
+                {
+                    if (_disposed)
+                    {
+                        _subscribedSecurities.Remove(security);
+
+                        try
+                        {
+                            wsClientDepth.CloseAsync();
+                        }
+                        catch
+                        {
+                            // ignore
+                        }
+
+                        return;
+                    }
+
+                    _socketsArray.Add(security.Name + "_depth20", wsClientDepth);
+                }
             }
             catch (Exception ex)
             {
@@ -2062,6 +2469,11 @@ namespace OsEngine.Market.Servers.Binance.Futures
             try
             {
                 string res = CreateQuery(Method.GET, "/" + type_str_selector + "/v1/fundingInfo", null, true);
+
+                if (string.IsNullOrEmpty(res))
+                {
+                    return;
+                }
 
                 List<FundingInfo> response = JsonConvert.DeserializeAnonymousType(res, new List<FundingInfo>());
 
@@ -2095,7 +2507,19 @@ namespace OsEngine.Market.Servers.Binance.Futures
             {
                 string res = CreateQuery(Method.GET, "/" + type_str_selector + "/v1/fundingRate", new Dictionary<string, string>() { { "symbol=", security } }, false);
 
+                if (string.IsNullOrEmpty(res))
+                {
+                    return;
+                }
+
                 List<FundingHistory> response = JsonConvert.DeserializeAnonymousType(res, new List<FundingHistory>());
+
+                if (response == null
+                    || response.Count == 0)
+                {
+                    // пустой ответ = нет истории, [^1] на пустом списке бросал ArgumentOutOfRangeException
+                    return;
+                }
 
                 Funding data = new Funding();
 
@@ -2112,6 +2536,9 @@ namespace OsEngine.Market.Servers.Binance.Futures
         }
 
         private List<OpenInterestData> _openInterest = new List<OpenInterestData>();
+
+        // Guards _openInterest: written by ThreadExtendedData, read per trade by ConverterPublicMessagesAll
+        private readonly object _openInterestLocker = new object();
 
         private DateTime _timeLastUpdateExtendedData = DateTime.Now;
 
@@ -2131,8 +2558,16 @@ namespace OsEngine.Market.Servers.Binance.Futures
                         return;
                     }
 
-                    if (_subscribedSecurities != null
-                    && _subscribedSecurities.Count > 0
+                    // bug-0792: Count читается под замком связки — писатель Subscribe и Dispose
+                    // крутят список конкурентно с этим воркером
+                    int subscribedCount;
+
+                    lock (_subscriptionLock)
+                    {
+                        subscribedCount = _subscribedSecurities == null ? 0 : _subscribedSecurities.Count;
+                    }
+
+                    if (subscribedCount > 0
                     && _extendedMarketData)
                     {
                         if (_timeLastUpdateExtendedData.AddSeconds(20) < DateTime.Now)
@@ -2162,9 +2597,24 @@ namespace OsEngine.Market.Servers.Binance.Futures
         {
             try
             {
-                for (int i = 0; i < _subscribedSecurities.Count; i++)
+                // bug-0792: снимок подписок под замком связки, сетевые запросы итерировать по
+                // снимку без замка — замок над CreateQuery запрещён
+                Security[] subscribedSnapshot;
+
+                lock (_subscriptionLock)
                 {
-                    string res = CreateQuery(Method.GET, "/" + type_str_selector + "/v1/openInterest", new Dictionary<string, string>() { { "symbol=", _subscribedSecurities[i].Name } }, false);
+                    subscribedSnapshot = _subscribedSecurities.ToArray();
+                }
+
+                for (int i = 0; i < subscribedSnapshot.Length; i++)
+                {
+                    string res = CreateQuery(Method.GET, "/" + type_str_selector + "/v1/openInterest", new Dictionary<string, string>() { { "symbol=", subscribedSnapshot[i].Name } }, false);
+
+                    if (string.IsNullOrEmpty(res))
+                    {
+                        // отказ по одному инструменту не обрывает батч по остальным подпискам
+                        continue;
+                    }
 
                     OpenInterestInfo response = JsonConvert.DeserializeAnonymousType(res, new OpenInterestInfo());
 
@@ -2178,19 +2628,22 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
                         bool isInArray = false;
 
-                        for (int j = 0; j < _openInterest.Count; j++)
+                        lock (_openInterestLocker)
                         {
-                            if (_openInterest[j].SecutityName == openInterestData.SecutityName)
+                            for (int j = 0; j < _openInterest.Count; j++)
                             {
-                                _openInterest[j].OpenInterestValue = openInterestData.OpenInterestValue;
-                                isInArray = true;
-                                break;
+                                if (_openInterest[j].SecutityName == openInterestData.SecutityName)
+                                {
+                                    _openInterest[j].OpenInterestValue = openInterestData.OpenInterestValue;
+                                    isInArray = true;
+                                    break;
+                                }
                             }
-                        }
 
-                        if (isInArray == false)
-                        {
-                            _openInterest.Add(openInterestData);
+                            if (isInArray == false)
+                            {
+                                _openInterest.Add(openInterestData);
+                            }
                         }
                     }
                 }
@@ -2324,8 +2777,10 @@ namespace OsEngine.Market.Servers.Binance.Futures
                         if (_queuePrivateMessages.TryDequeue(out messsage))
                         {
                             string mes = messsage.MessageStr;
+                            // BUG-0448: null/пустая рамка — не данные. Тихий пропуск, по образцу guard в Spot (ClassifyUserDataFrame)
+                            if (string.IsNullOrEmpty(mes)) { continue; }
 
-                            if (mes.Contains("code"))
+                            if (mes.Contains("\"code\":")) // BUG-0422: key position, not bare substring ("c" may contain "code")
                             {
                                 // если есть code ошибки, то пытаемся распарсить
                                 ErrorMessage _err = new ErrorMessage();
@@ -2536,6 +2991,29 @@ namespace OsEngine.Market.Servers.Binance.Futures
             }
         }
 
+        // класс бумаги из реестра по символу. Snapshot + try/catch: UpdatePairs перестраивает реестр на reconnect, исключение отсюда = потеря WS-события
+        private string GetSecurityClassCode(string symbol)
+        {
+            try
+            {
+                List<Security> list = _securities;
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].Name == symbol)
+                    {
+                        return list[i].NameClass;
+                    }
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+
+            return null;
+        }
+
         private void UpdateMyOrderAndMyOrders(string mes)
         {
             // если ошибки в ответе ордера
@@ -2567,6 +3045,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
             {
                 Order newOrder = new Order();
                 newOrder.SecurityNameCode = order.s;
+                newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                 newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(ord.T));
                 newOrder.NumberUser = orderNumUser;
 
@@ -2588,15 +3067,13 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     newOrder.TypeOrder = OrderPriceType.Limit;
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(newOrder);
-                }
+                MyOrderEvent?.Invoke(newOrder);
             }
             else if (order.x == "CANCELED")
             {
                 Order newOrder = new Order();
                 newOrder.SecurityNameCode = order.s;
+                newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                 newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(ord.T));
                 newOrder.TimeCancel = newOrder.TimeCallBack;
                 newOrder.NumberUser = orderNumUser;
@@ -2617,15 +3094,13 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     newOrder.TypeOrder = OrderPriceType.Limit;
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(newOrder);
-                }
+                MyOrderEvent?.Invoke(newOrder);
             }
             else if (order.x == "REJECTED")
             {
                 Order newOrder = new Order();
                 newOrder.SecurityNameCode = order.s;
+                newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                 newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(ord.T));
                 newOrder.NumberUser = orderNumUser;
                 newOrder.NumberMarket = order.i.ToString();
@@ -2645,10 +3120,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     newOrder.TypeOrder = OrderPriceType.Limit;
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(newOrder);
-                }
+                MyOrderEvent?.Invoke(newOrder);
             }
             else if (order.x == "TRADE")
             {
@@ -2662,21 +3134,21 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 trade.SecurityNameCode = order.s;
                 trade.Side = order.S == "BUY" ? Side.Buy : Side.Sell;
 
-                if (MyTradeEvent != null)
-                {
-                    MyTradeEvent(trade);
-                }
+                MyTradeEvent?.Invoke(trade);
 
                 if (order.X == "FILLED"
                     || order.X == "PARTIALLY_FILLED")
                 {
                     Order newOrder = new Order();
                     newOrder.SecurityNameCode = order.s;
+                    newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                     newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(ord.T));
                     newOrder.NumberUser = orderNumUser;
                     newOrder.NumberMarket = order.i.ToString();
                     newOrder.Side = order.S == "BUY" ? Side.Buy : Side.Sell;
-                    newOrder.State = OrderStateType.Done;
+                    // OsEngineCS 2026-12-18: PARTIALLY_FILLED is Partial, not Done - a Done order with a live remainder
+                    // is not cancelled when the grid/position closes
+                    newOrder.State = order.X == "FILLED" ? OrderStateType.Done : OrderStateType.Partial;
                     newOrder.Volume = order.q.ToDecimal();
                     newOrder.Price = trade.Price;
                     newOrder.ServerType = ServerType.BinanceFutures;
@@ -2691,16 +3163,14 @@ namespace OsEngine.Market.Servers.Binance.Futures
                         newOrder.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(newOrder);
-                    }
+                    MyOrderEvent?.Invoke(newOrder);
                 }
             }
             else if (order.x == "EXPIRED")
             {
                 Order newOrder = new Order();
                 newOrder.SecurityNameCode = order.s;
+                newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                 newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(ord.T));
                 newOrder.TimeCancel = newOrder.TimeCallBack;
                 newOrder.NumberUser = orderNumUser;
@@ -2721,10 +3191,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     newOrder.TypeOrder = OrderPriceType.Limit;
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(newOrder);
-                }
+                MyOrderEvent?.Invoke(newOrder);
             }
             else
             {
@@ -2764,21 +3231,24 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         private decimal GetOpenInterestValue(string securityNameCode)
         {
-            if (_openInterest.Count == 0
-                 || _openInterest == null)
+            lock (_openInterestLocker)
             {
+                if (_openInterest == null
+                    || _openInterest.Count == 0)
+                {
+                    return 0;
+                }
+
+                for (int i = 0; i < _openInterest.Count; i++)
+                {
+                    if (_openInterest[i].SecutityName == securityNameCode)
+                    {
+                        return _openInterest[i].OpenInterestValue.ToDecimal();
+                    }
+                }
+
                 return 0;
             }
-
-            for (int i = 0; i < _openInterest.Count; i++)
-            {
-                if (_openInterest[i].SecutityName == securityNameCode)
-                {
-                    return _openInterest[i].OpenInterestValue.ToDecimal();
-                }
-            }
-
-            return 0;
         }
 
         private readonly object _depthLocker = new object();
@@ -2959,11 +3429,16 @@ namespace OsEngine.Market.Servers.Binance.Futures
                             .Replace(CultureInfo.InvariantCulture.NumberFormat.NumberDecimalSeparator, "."));
                 }
 
+                // A create POST killed in transit may still be accepted by the exchange; the flag marks that risk for this call
+                _createLostAtMs = WallNowMs();
+                Interlocked.Exchange(ref _createResponseLost, 1);
+
                 var res = CreateQuery(Method.POST, "/" + type_str_selector + "/v1/order", param, true);
 
                 if (res != null
                     && res.Contains("clientOrderId"))
                 {
+                    Interlocked.Exchange(ref _createResponseLost, 0);
                     OrderActionResponse orderResponse =
                     JsonConvert.DeserializeAnonymousType(res, new OrderActionResponse());
 
@@ -2977,19 +3452,20 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     {
                         order.State = OrderStateType.Fail;
 
-                        if (MyOrderEvent != null)
-                        {
-                            MyOrderEvent(order);
-                        }
+                        MyOrderEvent?.Invoke(order);
                     }
                 }
                 else
                 {
-                    order.State = OrderStateType.Fail;
-
-                    if (MyOrderEvent != null)
+                    if (Interlocked.Exchange(ref _createResponseLost, 0) == 1)
                     {
-                        MyOrderEvent(order);
+                        HandleLostCreateResponse(order, param);
+                    }
+                    else
+                    {
+                        order.State = OrderStateType.Fail;
+
+                        MyOrderEvent?.Invoke(order);
                     }
                 }
             }
@@ -2999,10 +3475,63 @@ namespace OsEngine.Market.Servers.Binance.Futures
             }
         }
 
+        // A lost create response may still mean the exchange accepted the order; verify by the client id before failing.
+        // The repeat reuses the same client id and runs only when a successful bounded lookup found nothing; a dead lookup fails closed.
+        private void HandleLostCreateResponse(Order order, Dictionary<string, string> param)
+        {
+            Order recovered = null;
+
+            // Margin keeps the lost order inside the window when local clock differs from exchange time.
+            long recoveryStartMs = _createLostAtMs == 0 ? 0 : Math.Max(0, _createLostAtMs - 60000);
+
+            try
+            {
+                bool lookupFailed;
+                recovered = GetActualOrderQuery(order, recoveryStartMs, out lookupFailed);
+
+                if (recovered == null && lookupFailed)
+                {
+                    // A dead lookup proves nothing; repeating POST could double the position, so Fail without guessing
+                    SendLogMessage("Binance Futures: lost create recovery aborted, order lookup failed", LogMessageType.Error);
+                    order.State = OrderStateType.Fail;
+                    MyOrderEvent?.Invoke(order);
+                    return;
+                }
+
+                if (recovered == null)
+                {
+                    CreateQuery(Method.POST, "/" + type_str_selector + "/v1/order", param, true);
+                    recovered = GetActualOrderQuery(order, recoveryStartMs, out lookupFailed);
+
+                    if (recovered == null && lookupFailed)
+                    {
+                        SendLogMessage("Binance Futures: lost create recovery repeat sent, verification lookup failed", LogMessageType.Error);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+
+            if (recovered != null)
+            {
+                order.NumberMarket = recovered.NumberMarket;
+                order.State = recovered.State;
+                MyOrderEvent?.Invoke(order);
+                return;
+            }
+
+            order.State = OrderStateType.Fail;
+            MyOrderEvent?.Invoke(order);
+        }
+
         public bool CancelOrder(Order order)
         {
             lock (_lockOrder)
             {
+                bool confirmed = false;
+
                 try
                 {
                     if (string.IsNullOrEmpty(order.NumberMarket))
@@ -3014,30 +3543,21 @@ namespace OsEngine.Market.Servers.Binance.Futures
                             order.State = OrderStateType.Cancel;
                             SendLogMessage("When revoking an order, we didn't find it on the exchange. we think it's already been revoked.",
                                 LogMessageType.Error);
-                            if (MyOrderEvent != null)
-                            {
-                                MyOrderEvent(order);
-                            }
+                            MyOrderEvent?.Invoke(order);
                             return true;
                         }
                         else if (onBoard.State == OrderStateType.Cancel)
                         {
                             order.TimeCancel = onBoard.TimeCallBack;
                             order.State = OrderStateType.Cancel;
-                            if (MyOrderEvent != null)
-                            {
-                                MyOrderEvent(order);
-                            }
+                            MyOrderEvent?.Invoke(order);
                             return true;
                         }
                         else if (onBoard.State == OrderStateType.Fail)
                         {
                             order.State = OrderStateType.Fail;
 
-                            if (MyOrderEvent != null)
-                            {
-                                MyOrderEvent(order);
-                            }
+                            MyOrderEvent?.Invoke(order);
                             return true;
                         }
 
@@ -3050,15 +3570,69 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     param.Add("symbol=", order.SecurityNameCode.ToUpper());
                     param.Add("&orderId=", order.NumberMarket);
 
-                    CreateQuery(Method.DELETE, "/" + type_str_selector + "/v1/order", param, true);
+                    _lastRequestUnknownOrder = false;
+
+                    string res = CreateQuery(Method.DELETE, "/" + type_str_selector + "/v1/order", param, true);
+
+                    confirmed = EvaluateCancelResponse(order, res);
 
                 }
                 catch (Exception ex)
                 {
                     SendLogMessage(ex.ToString(), LogMessageType.Error);
                 }
+
+                return confirmed;
             }
-            return true;
+        }
+
+        // Cancellation is confirmed only by an explicit CANCELED status in the DELETE response.
+        private bool EvaluateCancelResponse(Order order, string res)
+        {
+            if (string.IsNullOrEmpty(res))
+            {
+                if (_lastRequestUnknownOrder)
+                {
+                    SendLogMessage("Binance Futures: cancel not confirmed, order " + order.NumberUser
+                        + " reported unknown by the exchange", LogMessageType.Error);
+                    return false;
+                }
+
+                SendLogMessage("Binance Futures: cancel response missing, order " + order.NumberUser
+                    + " not confirmed", LogMessageType.Error);
+                return false;
+            }
+
+            try
+            {
+                OrderActionResponse cancelResponse =
+                    JsonConvert.DeserializeAnonymousType(res, new OrderActionResponse());
+
+                if (cancelResponse != null && cancelResponse.status == "CANCELED")
+                {
+                    return true;
+                }
+
+                if (cancelResponse != null
+                    && (cancelResponse.status == "FILLED" || cancelResponse.status == "PARTIALLY_FILLED"))
+                {
+                    order.State = cancelResponse.status == "FILLED" ? OrderStateType.Done : OrderStateType.Partial;
+                    MyOrderEvent?.Invoke(order);
+                    return false;
+                }
+
+                SendLogMessage("Binance Futures: cancel response status="
+                    + (cancelResponse == null ? "unparsed" : cancelResponse.status)
+                    + ", order " + order.NumberUser + " not confirmed", LogMessageType.Error);
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+                SendLogMessage("Binance Futures: cancel response not parsed, order " + order.NumberUser
+                    + " not confirmed", LogMessageType.Error);
+            }
+
+            return false;
         }
 
         public void ChangeOrderPrice(Order order, decimal newPrice)
@@ -3126,10 +3700,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
             for (int i = 0; i < ordersOnBoard.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(ordersOnBoard[i]);
-                }
+                MyOrderEvent?.Invoke(ordersOnBoard[i]);
             }
         }
 
@@ -3175,10 +3746,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 return OrderStateType.None;
             }
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(myOrder);
-            }
+            MyOrderEvent?.Invoke(myOrder);
 
             if (myOrder.State == OrderStateType.Done ||
                 myOrder.State == OrderStateType.Partial)
@@ -3187,10 +3755,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
                 for (int i = 0; myTrades != null && i < myTrades.Count; i++)
                 {
-                    if (MyTradeEvent != null)
-                    {
-                        MyTradeEvent(myTrades[i]);
-                    }
+                    MyTradeEvent?.Invoke(myTrades[i]);
                 }
             }
             return myOrder.State;
@@ -3303,6 +3868,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     }
                     newOrder.ServerType = ServerType.BinanceFutures;
                     newOrder.SecurityNameCode = orderOnBoardResp.symbol;
+                    newOrder.SecurityClassCode = GetSecurityClassCode(orderOnBoardResp.symbol);
                     newOrder.TimeCreate = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(orderOnBoardResp.time));
                     newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(orderOnBoardResp.updateTime));
 
@@ -3349,8 +3915,17 @@ namespace OsEngine.Market.Servers.Binance.Futures
             }
         }
 
-        private Order GetActualOrderQuery(Order oldOrder)
+        private Order GetActualOrderQuery(Order oldOrder, long startTimeMs = 0)
         {
+            bool lookupFailed;
+            return GetActualOrderQuery(oldOrder, startTimeMs, out lookupFailed);
+        }
+
+        // lookupFailed separates an explicit "no such order" from a dead lookup; the lost create recovery must not repeat POST on a dead lookup
+        private Order GetActualOrderQuery(Order oldOrder, long startTimeMs, out bool lookupFailed)
+        {
+            lookupFailed = false;
+
             try
             {
                 string endPoint = "/" + type_str_selector + "/v1/allOrders";
@@ -3365,17 +3940,29 @@ namespace OsEngine.Market.Servers.Binance.Futures
                     param.Add("&limit=", "500");
                 }
 
+                if (startTimeMs > 0)
+                {
+                    param.Add("&startTime=", startTimeMs.ToString());
+                }
+
                 //"symbol={symbol.ToUpper()}&recvWindow={recvWindow}"
 
                 string res = CreateQuery(Method.GET, endPoint, param, true);
 
                 if (string.IsNullOrEmpty(res))
                 {
+                    lookupFailed = true;
                     return null;
                 }
 
                 List<HistoryOrderReport> allOrders =
                     JsonConvert.DeserializeAnonymousType(res, new List<HistoryOrderReport>());
+
+                if (allOrders == null)
+                {
+                    lookupFailed = true;
+                    return null;
+                }
 
                 HistoryOrderReport orderOnBoard = null;
 
@@ -3416,6 +4003,9 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 newOrder.NumberMarket = orderOnBoard.orderId;
                 newOrder.NumberUser = oldOrder.NumberUser;
                 newOrder.SecurityNameCode = oldOrder.SecurityNameCode;
+                newOrder.SecurityClassCode = string.IsNullOrEmpty(oldOrder.SecurityClassCode)
+                    ? GetSecurityClassCode(oldOrder.SecurityNameCode)
+                    : oldOrder.SecurityClassCode;
                 // newOrder.State = OrderStateType.Cancel;
 
                 newOrder.Volume = oldOrder.Volume;
@@ -3451,6 +4041,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
             catch (Exception exception)
             {
                 SendLogMessage(exception.Message, LogMessageType.Error);
+                lookupFailed = true;
                 return null;
             }
         }
@@ -3488,7 +4079,7 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         #region 12 Queries
 
-        private string _queryHttpLocker = "queryHttpLocker";
+        private readonly object _queryHttpLocker = new object();
 
         RateGate _rateGate = new RateGate(1, TimeSpan.FromMilliseconds(100));
 
@@ -3672,6 +4263,11 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
                 string timeStamp = GetNonce();
 
+                // Last signed request context feeds the timestamp-rejection classifier
+                _lastSignedTimestampMs = long.Parse(timeStamp);
+                _lastSignedStampTickMs = Environment.TickCount64;
+                _lastSignedEndpoint = endpoint;
+
                 message += "timestamp=" + timeStamp;
 
                 if (fullUrl == "")
@@ -3705,7 +4301,16 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 }
             }
 
+            _lastExecStartMs = Environment.TickCount64;
             IRestResponse restResponse = _restClient.Execute(request);
+            _lastExecRttMs = Environment.TickCount64 - _lastExecStartMs;
+
+            // RestSharp не бросает при сетевом сбое: причина только в ErrorException, Content при этом "" — без проверки отказ уходит коллеру молчаливым пустым успехом
+
+            if (restResponse.ErrorException != null)
+            {
+                throw new Exception(endpoint + ". Network error: " + restResponse.ErrorException.GetType().Name + ": " + restResponse.ErrorException.Message, restResponse.ErrorException);
+            }
 
             UpdateUsedWeight(restResponse);
 
@@ -3748,7 +4353,12 @@ namespace OsEngine.Market.Servers.Binance.Futures
                 TryRegisterIpBan(response);
 
                 var error = JsonConvert.DeserializeAnonymousType(response, new ErrorMessage());
-                throw new Exception(error.msg);
+                // BUG-0345: carrying the exchange error code out; body without msg -> raw response instead of null-message exception
+                if (error == null || string.IsNullOrEmpty(error.msg))
+                {
+                    throw new Exception(response);
+                }
+                throw new Exception(error.code == 0 ? error.msg : error.code + ": " + error.msg);
             }
 
             return response;
@@ -3756,6 +4366,37 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         private string HandleHttpRequestException(Exception ex)
         {
+            // Any server response is an explicit rejection; only a request lost without response justifies the safe create repeat
+            if (!ex.Message.Contains("Network error"))
+            {
+                Interlocked.Exchange(ref _createResponseLost, 0);
+            }
+
+            if (IsTimestampMismatch(ex.ToString()))
+            {
+                // Comparison uses the same monotonic base that produced the signed timestamp; wall clock would call every positive offset "ahead"
+                long nowMs = _timeSynced
+                    ? TimeStampMs(_serverTimeAtSyncMs, _syncTickMs, Environment.TickCount64)
+                    : WallNowMs();
+                string cls = _lastSignedTimestampMs == 0
+                    ? "unknown"
+                    : (_lastSignedTimestampMs >= nowMs ? "ahead" : "outside");
+
+                SendLogMessage("Binance Futures: -1021 class=" + cls
+                    + " endpoint=" + _lastSignedEndpoint
+                    + " t_timestamp=" + _lastSignedTimestampMs
+                    + " t_serverEstimateMs=" + nowMs
+                    + " sendLagMs=" + (_lastExecStartMs - _lastSignedStampTickMs), LogMessageType.Error);
+
+                if (_timeSynced)
+                {
+                    _timeSynced = false;
+                    _pendingSyncSource = "forced-1021";
+                    SendLogMessage("Binance Futures: time base invalidated source=flag", LogMessageType.Error);
+                }
+
+                return null;
+            }
             if (ex.ToString().Contains("This listenKey does not exist"))
             {
                 RenewListenKey();
@@ -3763,50 +4404,194 @@ namespace OsEngine.Market.Servers.Binance.Futures
             }
             if (ex.ToString().Contains("Unknown order sent"))
             {
-                //SendLogMessage(ex.ToString(), LogMessageType.System);
+                _lastRequestUnknownOrder = true;
                 return null;
             }
 
+            _lastRestError = ex.Message;
             SendLogMessage(ex.ToString(), LogMessageType.Error);
             return null;
+        }
+
+        // Exact code token for the timestamp-outside-recv-window error; the -1021x family (-10210 and up) must not trip this branch
+        internal static readonly Regex TimestampMismatchPattern =
+            new Regex(@"(?<!\d)-1021(?!\d)", RegexOptions.Compiled);
+
+        internal static bool IsTimestampMismatch(string text)
+        {
+            return text != null && TimestampMismatchPattern.IsMatch(text);
         }
 
         private TimeSpan _serverTimeOffset = TimeSpan.Zero;
 
         private DateTime _lastServerTimeSync = DateTime.MinValue;
 
-        private string GetNonce()
+        private DateTime _lastTimeSyncFailLog = DateTime.MinValue;
+
+        private const long TimeSyncTtlMs = 300000;
+        private const long RttCutoffMs = 2000;
+        private const long DualClockForceMs = 2000;
+        private const long DualClockWarnMs = 500;
+        private const long TimeSyncRetryBackoffMs = 60000;
+        private const long TimeSyncMaxStaleMs = 900000;
+        private long _serverTimeAtSyncMs;
+        private long _syncTickMs;
+        private long _wallAtSyncMs;
+        private long _syncRetryAfterTickMs;
+        private volatile bool _timeSynced;
+        private volatile bool _clockDriftWarned;
+        private volatile bool _lastRequestUnknownOrder;
+        private long _lastExecRttMs;
+        private long _lastExecStartMs;
+        private long _lastSignedTimestampMs;
+        private long _lastSignedStampTickMs;
+        private string _lastSignedEndpoint = "";
+        private string _pendingSyncSource = "";
+        private int _createResponseLost;
+        private long _createLostAtMs;
+
+        internal static long ComputeTimeBaseMs(long serverTimeMs, long rttMs)
         {
-            if (_lastServerTimeSync == DateTime.MinValue
-                || _lastServerTimeSync.AddMinutes(5) < DateTime.UtcNow)
-            {
-                SyncServerTime();
-            }
-
-            // считаем timestamp локально по сохранённому смещению, без лишнего REST-запроса
-
-            DateTime serverNow = DateTime.UtcNow + _serverTimeOffset;
-
-            long timeStamp = (long)(serverNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
-
-            return (timeStamp + 500).ToString();
+            return serverTimeMs + rttMs / 2;
         }
 
-        private void SyncServerTime()
+        internal static long TimeStampMs(long baseMs, long syncTickMs, long nowTickMs)
         {
-            string resTime = CreateQuery(Method.GET, "/" + type_str_selector + "/v1/time", null, false);
+            return baseMs + (nowTickMs - syncTickMs);
+        }
 
-            if (string.IsNullOrEmpty(resTime))
+        private static long WallNowMs()
+        {
+            return (DateTime.UtcNow.Ticks - new DateTime(1970, 1, 1).Ticks) / TimeSpan.TicksPerMillisecond;
+        }
+
+        private string GetNonce()
+        {
+            if (_timeSynced && Environment.TickCount64 - _syncTickMs >= TimeSyncMaxStaleMs)
             {
+                // A base that no refresh has replaced within the stale cap is no longer trusted
+                _timeSynced = false;
+                _pendingSyncSource = "stale-cap";
+            }
+
+            if (_timeSynced)
+            {
+                CheckClockDrift();
+
+                if (_timeSynced && Environment.TickCount64 - _syncTickMs >= TimeSyncTtlMs
+                    && Environment.TickCount64 >= _syncRetryAfterTickMs)
+                {
+                    SyncServerTime("ttl");
+                }
+            }
+            else
+            {
+                string source = _pendingSyncSource;
+                _pendingSyncSource = "";
+                SyncServerTime(source.Length == 0 ? "on-demand" : source);
+            }
+
+            if (!_timeSynced)
+            {
+                throw new InvalidOperationException(
+                    "Binance Futures: signed request blocked, no time base (source=signed-blocked-no-base)");
+            }
+
+            return TimeStampMs(_serverTimeAtSyncMs, _syncTickMs, Environment.TickCount64).ToString();
+        }
+
+        // A wall-clock jump invalidates the sync estimate; monotonic drift alone never changes the signed timestamp.
+        private void CheckClockDrift()
+        {
+            long monoElapsed = Environment.TickCount64 - _syncTickMs;
+            long drift = Math.Abs(monoElapsed - (WallNowMs() - _wallAtSyncMs));
+
+            if (drift > DualClockForceMs)
+            {
+                if (Environment.TickCount64 >= _syncRetryAfterTickMs)
+                {
+                    SyncServerTime("forced-clockjump");
+                }
                 return;
             }
 
-            var result = JsonConvert.DeserializeAnonymousType(resTime, new BinanceTime());
+            if (drift >= DualClockWarnMs && !_clockDriftWarned)
+            {
+                _clockDriftWarned = true;
+                SendLogMessage("Binance Futures: clock drift detected, driftMs=" + drift, LogMessageType.System);
+            }
+        }
 
-            DateTime serverTime = new DateTime(1970, 1, 1).AddMilliseconds(result.serverTime);
+        private void SyncServerTime(string source)
+        {
+            string resTime = CreateQuery(Method.GET, "/" + type_str_selector + "/v1/time", null, false);
+            // Execute-only RTT: rate-gate and weight wait are not network latency and must not trip the cutoff
+            ApplyTimeResponse(resTime, _lastExecRttMs, source);
+        }
 
-            _serverTimeOffset = serverTime - DateTime.UtcNow;
+        // true = time base rebuilt. A failed or over-cutoff sync keeps any live base; staleness and the retry backoff bound the degradation.
+        // A response landing after Dispose must not resurrect the revoked base.
+        private bool ApplyTimeResponse(string resTime, long rttMs, string source)
+        {
+            if (_disposed) { return false; }
+
+            long serverTimeMs = 0;
+
+            if (!string.IsNullOrEmpty(resTime))
+            {
+                try
+                {
+                    var result = JsonConvert.DeserializeAnonymousType(resTime, new BinanceTime());
+                    if (result != null && result.serverTime > 0)
+                    {
+                        serverTimeMs = result.serverTime;
+                    }
+                }
+                catch (Exception)
+                {
+                    serverTimeMs = 0;
+                }
+            }
+
+            if (serverTimeMs == 0)
+            {
+                // A dead /time keeps a live base (master kept the stale offset); the backoff and the stale cap bound the degradation
+                _syncRetryAfterTickMs = Environment.TickCount64 + TimeSyncRetryBackoffMs;
+
+                if (_lastTimeSyncFailLog == DateTime.MinValue || _lastTimeSyncFailLog.AddMinutes(1) < DateTime.UtcNow)
+                {
+                    _lastTimeSyncFailLog = DateTime.UtcNow;
+                    SendLogMessage("Binance Futures: time sync failed, source=" + source
+                        + (_timeSynced ? ", stale base kept" : ""), LogMessageType.Error);
+                }
+
+                return false;
+            }
+
+            if (rttMs > RttCutoffMs)
+            {
+                _syncRetryAfterTickMs = Environment.TickCount64 + TimeSyncRetryBackoffMs;
+                SendLogMessage("Binance Futures: time sync response dropped, rttMs=" + rttMs + " source=" + source
+                    + (_timeSynced ? ", stale base kept" : ""), LogMessageType.Error);
+                return false;
+            }
+
+            long wallNowMs = WallNowMs();
+            _serverTimeAtSyncMs = ComputeTimeBaseMs(serverTimeMs, rttMs);
+            _syncTickMs = Environment.TickCount64;
+            _wallAtSyncMs = wallNowMs;
+            _serverTimeOffset = TimeSpan.FromMilliseconds(_serverTimeAtSyncMs - wallNowMs);
             _lastServerTimeSync = DateTime.UtcNow;
+            _timeSynced = true;
+            _clockDriftWarned = false;
+
+            SendLogMessage("Binance Futures: sync-applied source=" + source
+                + " rttMs=" + rttMs
+                + " rttHalfMs=" + rttMs / 2
+                + " offsetMs=" + (long)Math.Round(_serverTimeOffset.TotalMilliseconds)
+                + " syncedAtUtc=" + _lastServerTimeSync.ToString("HH:mm:ss.fff"), LogMessageType.System);
+
+            return true;
         }
 
         private string CreateSignature(string message)
@@ -3834,10 +4619,28 @@ namespace OsEngine.Market.Servers.Binance.Futures
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "BinanceFutures";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

@@ -26,7 +26,7 @@ namespace OsEngine.OsOptimizer.OptimizerEntity
             }
         }
 
-        private string _botLocker = "botLocker";
+        private readonly object _botLocker = new object();
 
         public BotPanel GetBot(string botType, string botName)
         {
@@ -42,7 +42,7 @@ namespace OsEngine.OsOptimizer.OptimizerEntity
                     }
 
                     if (_bots[i].NameStrategyUniq == botName &&
-                        _bots[i].GetNameStrategyType() == botType)
+                        (botType == _bots[i].GetNameStrategyType() || botType == _bots[i].FileName))
                     {
                         lock (_botLocker)
                         {

@@ -94,7 +94,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         public void Clear()
         {
             _valuesToFormula = new List<ValueSave>();
-            _chartMaster.Clear();
+            if (_chartMaster != null)
+            {
+                _chartMaster.Clear();
+            }
         }
 
         /// <summary>
@@ -102,36 +105,121 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void Delete()
         {
-            if (_ui != null)
-            {
-                _ui.Close();
+            if (_isDeleted)
+            {   // повторный вызов идемпотентен: состояние уже снято первым Delete
+                return;
             }
+            _isDeleted = true;  // tab deleted; late saves must not recreate its settings files
 
-            _chartMaster.Delete();
-            _chartMaster = null;
-
-            if (File.Exists(@"Engine\" + TabName + @"SpreadSet.txt"))
+            // Settings files are removed before any teardown call below: each of them can
+            // throw, and a tab deleted halfway must not leave its files (or live writers) behind
+            // BUG-0696 (OdTS A2): per-step guards (BotTabCluster pattern) — one failing step
+            // must not leave the rest un-torn-down (missed TabDeletedEvent = zombie subscribers)
+            // BUG-0761: the whole step sequence runs inside try, live members are released in
+            // finally — an exception escaping a step (incl. one rethrown by the log handler of a
+            // catch) must not leave a live _chartMaster or an AutoFormulaBuilder subscription on
+            // a deleted tab; SafeLog keeps the catch handlers themselves non-throwing
+            try
             {
-                File.Delete(@"Engine\" + TabName + @"SpreadSet.txt");
+                try
+                {
+                    if (AutoFormulaBuilder != null)
+                    {
+                        AutoFormulaBuilder.Delete();
+                    }
+                }
+                catch (Exception error)
+                {
+                    SafeLog(error);
+                }
+
+                try
+                {
+                    if (File.Exists(EnginePaths.Get(TabName + @"SpreadSet.txt")))
+                    {
+                        File.Delete(EnginePaths.Get(TabName + @"SpreadSet.txt"));
+                    }
+                }
+                catch (Exception error)
+                {
+                    SafeLog(error);
+                }
+
+                try
+                {
+                    if (_ui != null)
+                    {
+                        _ui.Close();
+                    }
+                }
+                catch (Exception error)
+                {
+                    SafeLog(error);
+                }
+
+                try
+                {
+                    _chartMaster.Delete();
+                }
+                catch (Exception error)
+                {
+                    SafeLog(error);
+                }
+
+                for (int i = 0; Tabs != null && i < Tabs.Count; i++)
+                {
+                    try
+                    {
+                        Tabs[i].Delete();
+                    }
+                    catch (Exception error)
+                    {
+                        SafeLog(error);
+                    }
+                }
+
+                try
+                {
+                    if (TabDeletedEvent != null)
+                    {
+                        TabDeletedEvent();
+                    }
+                }
+                catch (Exception error)
+                {
+                    SafeLog(error);
+                }
+
+                try
+                {
+                    if (UiSecuritiesSelection != null)
+                    {
+                        UiSecuritiesSelection.Close();
+                    }
+                }
+                catch (Exception error)
+                {
+                    SafeLog(error);
+                }
             }
-
-            for (int i = 0; Tabs != null && i < Tabs.Count; i++)
+            finally
             {
-                Tabs[i].Delete();
-            }
-
-            AutoFormulaBuilder.Delete();
-            AutoFormulaBuilder.LogMessageEvent -= SendNewLogMessage;
-            AutoFormulaBuilder = null;
-
-            if (TabDeletedEvent != null)
-            {
-                TabDeletedEvent();
-            }
-
-            if(UiSecuritiesSelection != null)
-            {
-                UiSecuritiesSelection.Close();
+                // BUG-0761: набор вызовов тот же, порядок меняется: освобождение идёт после
+                // TabDeletedEvent и UiSecuritiesSelection.Close(), _chartMaster non-null
+                // доживает до finally (у TabDeletedEvent Index-подписчиков нет)
+                try
+                {
+                    if (AutoFormulaBuilder != null)
+                    {
+                        AutoFormulaBuilder.LogMessageEvent -= SendNewLogMessage;
+                    }
+                }
+                catch (Exception error)
+                {
+                    SafeLog(error);
+                }
+                AutoFormulaBuilder = null;
+                _chartMaster = null;
             }
         }
 
@@ -441,7 +529,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary> 
         public void StartPaint(Grid grid, WindowsFormsHost host, Rectangle rectangle)
         {
-            _chartMaster.StartPaint(grid, host, rectangle);
+            if (_chartMaster != null)
+            {
+                _chartMaster.StartPaint(grid, host, rectangle);
+            }
         }
 
         /// <summary>
@@ -449,7 +540,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void StopPaint()
         {
-            _chartMaster.StopPaint();
+            if (_chartMaster != null)
+            {
+                _chartMaster.StopPaint();
+            }
         }
 
         /// <summary>
@@ -569,7 +663,7 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void DeleteSecurityTab(int index)
         {
-            if (Tabs == null || Tabs.Count <= index)
+            if (Tabs == null || index < 0 || Tabs.Count <= index)
             {
                 return;
             }
@@ -586,6 +680,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void Save()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             try
             {
                 if (_isLoaded)
@@ -593,7 +692,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                     return;
                 }
 
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + TabName + @"SpreadSet.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"SpreadSet.txt"), false))
                 {
                     string save = "";
                     for (int i = 0; i < Tabs.Count; i++)
@@ -609,10 +708,10 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
                 EventsIsOn = true;
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -623,14 +722,14 @@ namespace OsEngine.OsTrader.Panels.Tab
         {
             _isLoaded = true;
 
-            if (!File.Exists(@"Engine\" + TabName + @"SpreadSet.txt"))
+            if (!File.Exists(EnginePaths.Get(TabName + @"SpreadSet.txt")))
             {
                 _isLoaded = false;
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + TabName + @"SpreadSet.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"SpreadSet.txt")))
                 {
                     string[] save2 = reader.ReadLine().Split('#');
                     for (int i = 0; i < save2.Length - 1; i++)
@@ -665,12 +764,12 @@ namespace OsEngine.OsTrader.Panels.Tab
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
                 _eventsIsOn = true;
                 _isLoaded = false;
                 CalculationDepth = 1000;
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
 
             if (CalculationDepth == 0)
@@ -682,6 +781,8 @@ namespace OsEngine.OsTrader.Panels.Tab
         }
 
         bool _isLoaded = false;
+
+        private bool _isDeleted = false;
 
         /// <summary>
         /// one of the sources has been removed
@@ -807,6 +908,11 @@ namespace OsEngine.OsTrader.Panels.Tab
 
         public void RebuildHard()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             _normalizeCandles.Clear();
             AutoFormulaBuilder.RebuildHard();
 
@@ -818,9 +924,20 @@ namespace OsEngine.OsTrader.Panels.Tab
 
         private void FullRecalculateIndex()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             _valuesToFormula = new List<ValueSave>();
             Candles = new List<Candle>();
-            _chartMaster.Clear();
+
+            // capture into local: a concurrent Delete may null the field between check and deref (BUG-0696)
+            ChartCandleMaster chartMaster = _chartMaster;
+            if (chartMaster != null)
+            {
+                chartMaster.Clear();
+            }
 
             if (_startProgram == StartProgram.IsOsTrader)
             {
@@ -873,14 +990,20 @@ namespace OsEngine.OsTrader.Panels.Tab
                         }
                     }
 
-                    _chartMaster.SetCandles(Candles);
+                    if (chartMaster != null)
+                    {
+                        chartMaster.SetCandles(Candles);
+                    }
 
                     if (_startProgram == StartProgram.IsOsTrader)
                     {
                         Thread.Sleep(1000);
                     }
 
-                    _chartMaster.SetCandles(Candles);
+                    if (chartMaster != null)
+                    {
+                        chartMaster.SetCandles(Candles);
+                    }
 
                     if (SpreadChangeEvent != null && EventsIsOn == true)
                     {
@@ -922,6 +1045,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void BotTabIndex_NewCandlesChangeEvent(List<Candle> candles)
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             if (candles == null || candles.Count == 0)
             {
                 return;
@@ -2248,7 +2376,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             else if (type == LogMessageType.Error)
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 
@@ -2256,6 +2384,23 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// new log message event
         /// </summary>
         public event Action<string, LogMessageType> LogMessageEvent;
+
+        /// <summary>
+        /// log an error without letting a failing log pipeline escape the caller:
+        /// teardown catch-handlers must stay non-throwing (BUG-0761)
+        /// </summary>
+        internal void SafeLog(Exception error)
+        {
+            try
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+            catch (Exception logError)
+            {
+                // печать ОБЕ ошибки: исходную и сбой её доставки
+                System.Diagnostics.Debug.WriteLine(error + " | log delivery failed: " + logError);
+            }
+        }
 
         #endregion
     }
@@ -2279,6 +2424,8 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private string _botUniqName;
 
+        private bool _isDeleted = false;
+
         /// <summary>
         /// program that created the source
         /// </summary>
@@ -2299,14 +2446,14 @@ namespace OsEngine.OsTrader.Panels.Tab
                 return;
             }
 
-            if (!File.Exists(@"Engine\" + _botUniqName + @"IndexAutoFormulaSettings.txt"))
+            if (!File.Exists(EnginePaths.Get(_botUniqName + @"IndexAutoFormulaSettings.txt")))
             {
                 return;
             }
 
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + _botUniqName + @"IndexAutoFormulaSettings.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(_botUniqName + @"IndexAutoFormulaSettings.txt")))
                 {
                     Enum.TryParse(reader.ReadLine(), out _regime);
                     Enum.TryParse(reader.ReadLine(), out _dayOfWeekToRebuildIndex);
@@ -2321,9 +2468,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2332,6 +2479,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void Save()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             if (_startProgram == StartProgram.IsOsOptimizer)
             {
                 return;
@@ -2339,7 +2491,7 @@ namespace OsEngine.OsTrader.Panels.Tab
 
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + _botUniqName + @"IndexAutoFormulaSettings.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(_botUniqName + @"IndexAutoFormulaSettings.txt"), false))
                 {
                     writer.WriteLine(_regime.ToString());
                     writer.WriteLine(_dayOfWeekToRebuildIndex.ToString());
@@ -2354,9 +2506,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2365,11 +2517,20 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void Delete()
         {
+            _isDeleted = true;
+
             if (_startProgram != StartProgram.IsOsOptimizer)
             {
-                if (!File.Exists(@"Engine\" + _botUniqName + @"IndexAutoFormulaSettings.txt"))
+                try
                 {
-                    return;
+                    if (File.Exists(EnginePaths.Get(_botUniqName + @"IndexAutoFormulaSettings.txt")))
+                    {
+                        File.Delete(EnginePaths.Get(_botUniqName + @"IndexAutoFormulaSettings.txt"));
+                    }
+                }
+                catch (Exception error)
+                {
+                    _index.SafeLog(error);
                 }
             }
 
@@ -2624,6 +2785,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public bool TryRebuidFormula(DateTime timeCandle, bool isHardRebiuld)
         {
+            if (_isDeleted)
+            {
+                return false;
+            }
+
             if (_regime == IndexAutoFormulaBuilderRegime.Off)
             {
                 return false;
@@ -2738,7 +2904,7 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                 message += OsLocalization.Trader.Label397 + _index.UserFormula;
 
-                SendNewLogMessage(message, LogMessageType.Error);
+                SendNewLogMessage(message, LogMessageType.System);
             }
 
             return true;
@@ -3270,7 +3436,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             else if (type == LogMessageType.Error)
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 

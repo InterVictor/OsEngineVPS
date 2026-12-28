@@ -157,14 +157,14 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
 
                 if ((_socketSecurityStreamA != null || _socketSecurityStreamB != null))
                 {
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
                 else
                 {
@@ -178,7 +178,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -195,7 +195,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -445,7 +445,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                         {
                             SendLogMessage("MFIX Trade server connection lost. No response for too long", LogMessageType.Error);
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
                     else
@@ -541,7 +541,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
             {
                 if (_allSecuritiesLoaded)
                 {
-                    SecurityEvent(_securities);
+                    SecurityEvent?.Invoke(_securities);
                     return;
                 }
                 SendLogMessage("Securities not dowloaded. Wait, please", LogMessageType.System);
@@ -552,7 +552,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
 
 
@@ -577,7 +577,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
 
@@ -606,13 +606,13 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
         #region 6 Sockets creation
 
-        private string _socketLockerHistoricalReplay = "socketLockerMoexFixFastCurrencyHistoricalReplay";
-        private string _socketLockerInstruments = "socketLockerMoexFixFastCurrencyInstruments";
-        private string _socketLockerTradesSnapshots = "socketLockerMoexFixFastCurrencyTradeSnapshots";
-        private string _socketLockerTradesIncremental = "socketLockerMoexFixFastCurrencyTradesIncremental";
-        private string _socketLockerOrdersSnapshots = "socketLockerMoexFixFastCurrencyOrdersSnapshots";
-        private string _socketLockerOrdersIncremental = "socketLockerMoexFixFastCurrencyOrdersIncremental";
-        private string _socketLockerFXMFIXTrade = "_socketLockerFXMFIXTradeCurrency";
+        private readonly object _socketLockerHistoricalReplay = new object();
+        private readonly object _socketLockerInstruments = new object();
+        private readonly object _socketLockerTradesSnapshots = new object();
+        private readonly object _socketLockerTradesIncremental = new object();
+        private readonly object _socketLockerOrdersSnapshots = new object();
+        private readonly object _socketLockerOrdersIncremental = new object();
+        private readonly object _socketLockerFXMFIXTrade = new object();
         private TcpClient _fxMFIXTradeTcpClient;
         private NetworkStream _fxMFIXTradeStream;
         private MessageConstructor _fxMFIXTradeMessages;
@@ -821,7 +821,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             else
@@ -830,7 +830,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -849,7 +849,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             _msgSeqNum++;
@@ -1185,7 +1185,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -1221,7 +1221,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -1340,7 +1340,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
 
@@ -1405,13 +1405,13 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                         }
                                         else
                                         {
-                                            NewTradesEvent(trade);
+                                            NewTradesEvent?.Invoke(trade);
                                             WriteLogTrades($"Получен трейд в СИСТЕМУ: RptSeq: {RptSeqFromTrades}, Инструмент: {trade.SecurityNameCode}, {trade.Side}, Цена: {trade.Price}, Время: {trade.Time}, Объем: {trade.Volume}");
                                         }
                                     }
                                     else
                                     {
-                                        NewTradesEvent(trade);
+                                        NewTradesEvent?.Invoke(trade);
                                         WriteLogTrades($"Получен трейд в СИСТЕМУ: RptSeq: {RptSeqFromTrades}, Инструмент: {trade.SecurityNameCode}, {trade.Side}, Цена: {trade.Price}, Время: {trade.Time}, Объем: {trade.Volume}");
                                     }
                                 }
@@ -1533,7 +1533,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
                                     for (int k = 0; k < _trades.Count; k++)
                                     {
-                                        NewTradesEvent(_trades[k]);
+                                        NewTradesEvent?.Invoke(_trades[k]);
                                     }
                                 }
 
@@ -1545,7 +1545,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                     if (_waitingTrades[uniqueName][j].RptSeq <= _RptSeqFromSnapshot)
                                         continue;
 
-                                    NewTradesEvent(_waitingTrades[uniqueName][j].Trade);
+                                    NewTradesEvent?.Invoke(_waitingTrades[uniqueName][j].Trade);
                                 }
 
                                 _tradesSnapshotsByName[uniqueName].SnapshotWasApplied = true;
@@ -1637,7 +1637,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -1672,7 +1672,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -1793,7 +1793,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
 
@@ -2022,7 +2022,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
                                 marketDepth.SecurityNameCode = name;
                                 marketDepth.Time = DateTime.UtcNow;
-                                MarketDepthEvent(marketDepth);
+                                MarketDepthEvent?.Invoke(marketDepth);
 
                                 WriteLogOrders($"Первый стакан по инструменту {name} отправлен.");
 
@@ -2173,7 +2173,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
             _lastMdTime = marketDepth.Time;
 
-            MarketDepthEvent(marketDepth);
+            MarketDepthEvent?.Invoke(marketDepth);
         }
 
 
@@ -2601,7 +2601,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                 trade.Time = TransactionTime;
                 trade.Side = order.Side;
 
-                MyTradeEvent(trade);
+                MyTradeEvent?.Invoke(trade);
             }
 
             string ordReport = $"\n----------------------------\nExecType: {ExecType}\n" +
@@ -2625,7 +2625,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
             WriteLogFXMFIXTrade("Получен отчет по ордеру: " + ordReport);
 
-            MyOrderEvent(order);
+            MyOrderEvent?.Invoke(order);
         }
 
         /// Восстановление данных по TCP
@@ -2700,7 +2700,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -2716,7 +2716,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
                         }
@@ -2738,7 +2738,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
 
@@ -2793,7 +2793,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
 
@@ -2809,7 +2809,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
                             }
@@ -2831,7 +2831,7 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
 
@@ -3315,16 +3315,16 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
         #region 11 Log
 
-        private string _logLockTrade = "locker for trades stream ";
+        private readonly object _logLockTrade = new object();
         private StreamWriter _logFileTrades = new StreamWriter($"Engine\\Log\\FAST_Trades_{DateTime.Now:dd-MM-yyyy}.txt");
 
-        private string _logLockOrder = "locker for orders stream";
+        private readonly object _logLockOrder = new object();
         private StreamWriter _logFileOrders = new StreamWriter($"Engine\\Log\\FAST_Orders_{DateTime.Now:dd-MM-yyyy}.txt");
 
-        private string _logLockMFIX = "locker for incoming FIX";
+        private readonly object _logLockMFIX = new object();
         private StreamWriter _logFXMFIXMsg = new StreamWriter($"Engine\\Log\\IncomingMFIX_{DateTime.Now:dd-MM-yyyy}.txt", true);
 
-        private string _logLockRecover = "locker for Recover";
+        private readonly object _logLockRecover = new object();
         private StreamWriter _logFileRecover = new StreamWriter($"Engine\\Log\\DataRecoveryLog_{DateTime.Now:dd-MM-yyyy}.txt");
 
         private void WriteLogTrades(string message)
@@ -3367,7 +3367,28 @@ namespace OsEngine.Market.Servers.MoexFixFastCurrency
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "MoexFixFastCurrency";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         #endregion

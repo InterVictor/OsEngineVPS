@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Windows.Forms.Integration;
 using OsEngine.Entity;
+using OsEngine.IndicatorMarketDepth;
 using OsEngine.Indicators;
 using OsEngine.Logging;
 using OsEngine.Market;
@@ -55,7 +56,7 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private static List<BotTabScreener> _screeners = new List<BotTabScreener>();
 
-        private static string _screenersListLocker = "scrLocker";
+        private static readonly object _screenersListLocker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         /// <summary>
         /// Add a new tracking tab
@@ -124,15 +125,18 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                         if (curScreener._host != null)
                         {
-                            for (int i2 = 0; curScreener.Tabs != null &&
-                                 curScreener.Tabs.Count != 0 &&
-                                 i2 < curScreener.Tabs.Count; i2++)
+                            // snapshot: PaintLastBidAsk runs on the screener worker while
+                            // MCP TryReLoadTabs may mutate Tabs from another thread
+                            List<BotTabSimple> tabsSnapshot = new List<BotTabSimple>();
+                            curScreener.CopyTabsInto(tabsSnapshot);
+
+                            for (int i2 = 0; i2 < tabsSnapshot.Count; i2++)
                             {
                                 if(_screeners[i].LastTimeClick.AddSeconds(2) > DateTime.Now)
                                 {
                                     continue;
                                 }
-                                PaintLastBidAsk(_screeners[i].Tabs[i2], _screeners[i].SecuritiesDataGrid);
+                                PaintLastBidAsk(tabsSnapshot[i2], _screeners[i].SecuritiesDataGrid);
                             }
                         }
 
@@ -149,6 +153,26 @@ namespace OsEngine.OsTrader.Panels.Tab
                 }
 
             }
+        }
+
+        private static int CountTradingPositionsForDisplay(List<Position> positions)
+        {
+            int count = 0;
+
+            if (positions == null)
+            {
+                return count;
+            }
+
+            for (int i = 0; i < positions.Count; i++)
+            {
+                if (BotPanel.IsTradingPositionForDisplay(positions[i]))
+                {
+                    count++;
+                }
+            }
+
+            return count;
         }
 
         /// <summary>
@@ -195,8 +219,8 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                     decimal last = 0;
 
-                    int posCurr = tab.PositionsOpenAll.Count;
-                    int posTotal = tab.PositionsAll.Count;
+                    int posCurr = CountTradingPositionsForDisplay(tab.PositionsOpenAll);
+                    int posTotal = CountTradingPositionsForDisplay(tab.PositionsAll);
 
                     if (tab.CandlesAll != null && tab.CandlesAll.Count != 0)
                     {
@@ -295,6 +319,9 @@ namespace OsEngine.OsTrader.Panels.Tab
             LoadIndicators();
             ReloadIndicatorsOnTabs();
 
+            LoadMarketDepthIndicators();
+            ReloadMarketDepthIndicatorsOnTabs();
+
             if (startProgram != StartProgram.IsOsOptimizer)
             {
                 AddNewTabToWatch(this);
@@ -365,6 +392,28 @@ namespace OsEngine.OsTrader.Panels.Tab
         public List<BotTabSimple> Tabs = new List<BotTabSimple>();
 
         /// <summary>
+        /// Blocker of multi-threaded access to Tabs: the screener worker and MCP mutate it,
+        /// external readers must take an atomic snapshot via CopyTabsInto
+        /// </summary>
+        private readonly object _tabsLocker = new object();
+
+        /// <summary>
+        /// Atomic snapshot of Tabs into destination (for readers outside the screener)
+        /// </summary>
+        public void CopyTabsInto(List<BotTabSimple> destination)
+        {
+            if (destination == null)
+            {
+                return;
+            }
+
+            lock (_tabsLocker)
+            {
+                destination.AddRange(Tabs);
+            }
+        }
+
+        /// <summary>
         /// Unique robot name
         /// </summary>
         public string TabName { get; set; }
@@ -418,9 +467,14 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void SaveTabs()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + TabName + @"ScreenerTabSet.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"ScreenerTabSet.txt"), false))
                 {
                     string save = "";
                     for (int i = 0; i < Tabs.Count; i++)
@@ -435,9 +489,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -498,13 +552,13 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             _tabIsLoad = true;
 
-            if (!File.Exists(@"Engine\" + TabName + @"ScreenerTabSet.txt"))
+            if (!File.Exists(EnginePaths.Get(TabName + @"ScreenerTabSet.txt")))
             {
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + TabName + @"ScreenerTabSet.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"ScreenerTabSet.txt")))
                 {
                     string[] save2 = reader.ReadLine().Split('#');
                     for (int i = 0; i < save2.Length - 1; i++)
@@ -512,9 +566,13 @@ namespace OsEngine.OsTrader.Panels.Tab
                         BotTabSimple newTab = new BotTabSimple(save2[i], _startProgram);
                         newTab.Connector.SaveTradesInCandles = false;
 
-                        Tabs.Add(newTab);
+                        // lock only the list mutation; Subscribe/Update/Paint/raise stay outside (W-2)
+                        lock (_tabsLocker)
+                        {
+                            Tabs.Add(newTab);
+                        }
                         SubscribeOnTab(newTab);
-                        UpdateTabSettings(Tabs[Tabs.Count - 1]);
+                        UpdateTabSettings(newTab);
                         PaintNewRow();
 
                         if (NewTabCreateEvent != null)
@@ -577,6 +635,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
 
             ReloadIndicatorsOnTabs();
+            ReloadMarketDepthIndicatorsOnTabs();
             SetJournalsInPosViewer();
         }
 
@@ -585,6 +644,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void SaveSettings()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             if (_isLoadingSettings)
             {
                 // LoadSettings assigns CandleCreateMethodType, whose setter saves: that would rewrite the file it is
@@ -595,7 +659,7 @@ namespace OsEngine.OsTrader.Panels.Tab
 
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + TabName + @"ScreenerSet.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"ScreenerSet.txt"), false))
                 {
                     writer.WriteLine(PortfolioName);
                     writer.WriteLine(SecuritiesClass);
@@ -620,9 +684,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -631,9 +695,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private bool _isLoadingSettings;
 
+        private bool _isDeleted;
+
         public void LoadSettings()
         {
-            if (!File.Exists(@"Engine\" + TabName + @"ScreenerSet.txt"))
+            if (!File.Exists(EnginePaths.Get(TabName + @"ScreenerSet.txt")))
             {
                 _candleCreateMethodType = "Simple";
                 CandleSeriesRealization = CandleFactory.CreateCandleSeriesRealization("Simple");
@@ -645,7 +711,7 @@ namespace OsEngine.OsTrader.Panels.Tab
 
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + TabName + @"ScreenerSet.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"ScreenerSet.txt")))
                 {
                     PortfolioName = reader.ReadLine();
                     SecuritiesClass = reader.ReadLine();
@@ -714,13 +780,13 @@ namespace OsEngine.OsTrader.Panels.Tab
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
+                // Recovery runs before logging: a throwing log subscriber must not skip the fallback
                 _candleCreateMethodType = "Simple";
                 CandleSeriesRealization = CandleFactory.CreateCandleSeriesRealization("Simple");
                 CandleSeriesRealization.Init(_startProgram);
-
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
             finally
             {
@@ -733,6 +799,9 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void Delete()
         {
+            // tab deleted; late saves must not recreate its settings files
+            _isDeleted = true;
+
             if (_ui != null)
             {
                 _ui.Close();
@@ -757,24 +826,29 @@ namespace OsEngine.OsTrader.Panels.Tab
 
             try
             {
-                if (File.Exists(@"Engine\" + TabName + @"ScreenerSet.txt"))
+                if (File.Exists(EnginePaths.Get(TabName + @"ScreenerSet.txt")))
                 {
-                    File.Delete(@"Engine\" + TabName + @"ScreenerSet.txt");
+                    File.Delete(EnginePaths.Get(TabName + @"ScreenerSet.txt"));
                 }
 
-                if (File.Exists(@"Engine\" + TabName + @"ScreenerTabSet.txt"))
+                if (File.Exists(EnginePaths.Get(TabName + @"ScreenerTabSet.txt")))
                 {
-                    File.Delete(@"Engine\" + TabName + @"ScreenerTabSet.txt");
+                    File.Delete(EnginePaths.Get(TabName + @"ScreenerTabSet.txt"));
                 }
 
-                if (File.Exists(@"Engine\" + TabName + @"ScreenerIndicators.txt"))
+                if (File.Exists(EnginePaths.Get(TabName + @"ScreenerIndicators.txt")))
                 {
-                    File.Delete(@"Engine\" + TabName + @"ScreenerIndicators.txt");
+                    File.Delete(EnginePaths.Get(TabName + @"ScreenerIndicators.txt"));
+                }
+
+                if (File.Exists(EnginePaths.Get(TabName + @"ScreenerMarketDepthIndicators.txt")))
+                {
+                    File.Delete(EnginePaths.Get(TabName + @"ScreenerMarketDepthIndicators.txt"));
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // ignore
+                SafeLog(error);
             }
 
             if (_positionViewer != null)
@@ -794,6 +868,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                 {
                     ((TesterServer)servers[0]).TestingStartEvent -= BotTabScreener_TestingStartEvent;
                     ((TesterServer)servers[0]).TestingEndEvent -= BotTabScreener_TestingEndEvent;
+                    ((TesterServer)servers[0]).EndNextMinuteWithCandlesEvent -= BotTabScreener_EndNextMinuteWithCandlesEvent;
                 }
             }
 
@@ -823,9 +898,18 @@ namespace OsEngine.OsTrader.Panels.Tab
             {
                 List<Journal.Journal> journals = new List<Journal.Journal>();
 
-                for (int i = 0; i < Tabs.Count; i++)
+                // Tabs is mutated by the screener worker under _tabsLocker: snapshot via CopyTabsInto (BUG-0359)
+                List<BotTabSimple> tabs = new List<BotTabSimple>();
+                CopyTabsInto(tabs);
+
+                for (int i = 0; i < tabs.Count; i++)
                 {
-                    journals.Add(Tabs[i].GetJournal());
+                    Journal.Journal journal = tabs[i].GetJournal();
+                    // A tab deleted by the worker after the snapshot has no journal. A null in this list breaks every consumer that enumerates it
+                    if (journal != null)
+                    {
+                        journals.Add(journal);
+                    }
                 }
 
                 return journals;
@@ -844,13 +928,14 @@ namespace OsEngine.OsTrader.Panels.Tab
         {
             get
             {
-                if (Tabs == null ||
-                    Tabs.Count == 0)
+                // Tabs is mutated by the screener worker under _tabsLocker: snapshot via CopyTabsInto (BUG-0359)
+                List<BotTabSimple> tabs = new List<BotTabSimple>();
+                CopyTabsInto(tabs);
+
+                if (tabs.Count == 0)
                 {
                     return false;
                 }
-
-                List<BotTabSimple> tabs = Tabs;
 
                 for (int i2 = 0; i2 < tabs.Count; i2++)
                 {
@@ -1038,6 +1123,115 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void TryReLoadTabs()
         {
+            // called from the screener worker thread and from MCP; without the lock both
+            // run "create missing tabs" at once and TryCreateTab adds the same security twice.
+            // NeedToReloadTabs is re-checked inside, so the second caller exits after the first finishes
+            // The lock serializes data work only (BUG-0335). Synchronous UI marshalling under it
+            // deadlocks with the UI thread entering this method (Closed-callback in OptimizerUi):
+            // the holder waits for the dispatcher, the dispatcher thread waits for the lock.
+            // The UI plan is collected under the lock and executed outside it, in finally:
+            // an aborted reload must not leave the grid stale.
+            // Delta-2 (S1 FAIL): the plan covers every UI site reachable from the locked body -
+            // deleted-tab Clear (chart/grid/alerts painters), connector Delete (settings-dialog
+            // Close), the connector settings re-apply (synchronous reconnect marshal) and the
+            // indicator reload (chart paint). Nothing UI is called under the lock.
+            List<CandleEngine> chartsToClose = new List<CandleEngine>();
+            List<BotTabSimple> tabsToClear = new List<BotTabSimple>();
+            List<BotTabSimple> tabsToUpdate = new List<BotTabSimple>();
+            bool needRepaint = false;
+            bool indicatorsReload = false;
+
+            try
+            {
+                lock (_reloadTabsLocker)
+                {
+                    TryReLoadTabsLocked(chartsToClose, tabsToClear, tabsToUpdate, ref needRepaint, ref indicatorsReload);
+                }
+            }
+            finally
+            {
+                for (int i = 0; i < chartsToClose.Count; i++)
+                {
+                    chartsToClose[i].CloseGui();
+                }
+
+                // Deleted tabs are wiped here, not under the lock: Clear marshals synchronously
+                // to painted chart/grids/alerts UI. Delete() carries the connector settings-dialog
+                // Close - still a cross-thread call as on the base, deferral only removes it from
+                // under the lock, that behaviour is not redesigned. The deferred Delete should not
+                // wipe a recreated connector's settings file in the same pass: a dead tab's cause
+                // (security gone or switched off) is never re-created here (TryCreateTab checks IsOn).
+                // A cross-pass re-add inside the finally window can clobber Engine\<name>ConnectorPrime.txt;
+                // it is a cache and self-heals on restart.
+                for (int i = 0; i < tabsToClear.Count; i++)
+                {
+                    try
+                    {
+                        tabsToClear[i].Clear();
+                        tabsToClear[i].Delete();
+                    }
+                    catch (Exception error)
+                    {
+                        SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                        NeedToReloadTabs = true; // the base aborted the pass and retried on the next tick, parity
+                    }
+                }
+
+                // A concurrent reload may already own newer settings here - harmless, the next
+                // reload re-applies them; no "lost update" is promised.
+                for (int i = 0; i < tabsToUpdate.Count; i++)
+                {
+                    try
+                    {
+                        UpdateTabSettings(tabsToUpdate[i]);
+                    }
+                    catch (Exception error)
+                    {
+                        SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                        NeedToReloadTabs = true; // parity with the base abort
+                    }
+                }
+
+                if (indicatorsReload)
+                {
+                    try
+                    {
+                        ReloadIndicatorsOnTabs();
+                    }
+                    catch (Exception error)
+                    {
+                        SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                        NeedToReloadTabs = true; // parity with the base abort (R-1)
+                    }
+                }
+
+                if (needRepaint)
+                {
+                    // Residual risk: the repaint reads Tabs outside the lock and may catch a
+                    // parallel reload. RePaintSecuritiesGrid swallows the torn pass, and the grid
+                    // is re-stamped only when a later delete/create sets needRepaint; an
+                    // update-only reload leaves the torn view until then. The deferred repaint
+                    // also replaces append-only PaintNewRow on create: Rows.Clear repaints the
+                    // whole grid, so selection is lost and an in-place On/Off edit is cancelled
+                    // (columns ReadOnly=false :2037+); scroll is restored but flickers. Race class predates fix.
+                    RePaintSecuritiesGrid();
+                }
+            }
+        }
+
+        private object _reloadTabsLocker = new object();
+
+        // живой скринер-воркер (:140-144) дёргает TryReLoadTabs каждые 500 мс: Error о пропуске — только при смене причины
+        private string _lastSkipReason = null;
+
+        /// <param name="chartsToClose">chart windows to close after the lock is released (BUG-0335)</param>
+        /// <param name="tabsToClear">tabs deleted in this pass, wiped and removed outside the lock (BUG-0335)</param>
+        /// <param name="tabsToUpdate">tabs whose connector settings are (re-)applied outside the lock (BUG-0335)</param>
+        /// <param name="needRepaint">set when the securities grid must be redrawn after the lock</param>
+        /// <param name="indicatorsReload">set when the per-tab indicator reload must run after the lock (BUG-0335)</param>
+        private void TryReLoadTabsLocked(List<CandleEngine> chartsToClose, List<BotTabSimple> tabsToClear,
+            List<BotTabSimple> tabsToUpdate, ref bool needRepaint, ref bool indicatorsReload)
+        {
             try
             {
                 if (NeedToReloadTabs == false)
@@ -1047,47 +1241,80 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                 if (_tabIsLoad == false)
                 {
+                    if (_lastSkipReason != "tab load not finished")
+                    {
+                        _lastSkipReason = "tab load not finished";
+                        SendNewLogMessage("Screener tabs reload skipped: tab load not finished", LogMessageType.Error);
+                    }
                     return;
                 }
 
                 if (TabsReadyToLoad() == false
                     && Tabs.Count == 0)
                 {
+                    string reason = SecuritiesNames.Count == 0 ? "no securities"
+                        : String.IsNullOrEmpty(PortfolioName) ? "no portfolio name"
+                        : "server type is None";
+                    if (_lastSkipReason != reason)
+                    {
+                        _lastSkipReason = reason;
+                        SendNewLogMessage($"Screener tabs reload skipped: {reason}", LogMessageType.Error);
+                    }
                     return;
                 }
+
+                // прошли гейты: следующая остановка на гейте — снова новость
+                _lastSkipReason = null;
 
                 // 1 remove unwanted tabs
 
                 bool deleteSomeTabs = false;
+
+                // F3: the deferred close in the caller's finally raises ChartClosedEvent on the UI
+                // thread OUTSIDE this lock and RemoveAt's _chartEngines (RemoveAt :1748), so the live list
+                // can shrink mid-loop for the next lock holder. Index a local snapshot; the base
+                // serialized the close under the lock. No UI calls from this loop.
+                CandleEngine[] chartEnginesSnapshot = _chartEngines == null ? null : _chartEngines.ToArray();
               
                 for (int i = 0; i < Tabs.Count; i++)
                 {
-                    UpdateTabSettings(Tabs[i]);
-
-                    if (TabIsAlive(SecuritiesNames, TimeFrame, Tabs[i]) == false)
+                    // BUG-0335 delta-2: settings are not applied here (the base applied them, the call
+                    // marshals a synchronous reconnect - the S1 site). The alive verdict is taken on
+                    // prospective values (settingsWillSync), so keep/dead stays 1:1 with the base.
+                    // A dead tab is not queued at all: the base re-applied settings to it only to
+                    // destroy it a line later, that reconnect was pure busywork.
+                    if (TabIsAlive(SecuritiesNames, TimeFrame, Tabs[i], true) == false)
                     {
                         string chartName = Tabs[i].TabName + "_Engine";
 
-                        for (int i2 = 0; _chartEngines != null && i2 < _chartEngines.Count; i2++)
+                        for (int i2 = 0; chartEnginesSnapshot != null && i2 < chartEnginesSnapshot.Length; i2++)
                         {
-                            if (chartName == _chartEngines[i2].NameStrategyUniq)
+                            if (chartName == chartEnginesSnapshot[i2].NameStrategyUniq)
                             {
-                                _chartEngines[i2].CloseGui();
+                                // closing and wiping are deferred to the plan outside the lock
+                                // (BUG-0335), the engine itself stays in _chartEngines as before
+                                chartsToClose.Add(chartEnginesSnapshot[i2]);
                                 break;
                             }
                         }
 
-                        Tabs[i].Clear();
-                        Tabs[i].Delete();
-                        Tabs.RemoveAt(i);
+                        tabsToClear.Add(Tabs[i]);
+                        lock (_tabsLocker)
+                        {
+                            Tabs.RemoveAt(i);
+                        }
                         i--;
                         deleteSomeTabs = true;
+                    }
+                    else
+                    {
+                        tabsToUpdate.Add(Tabs[i]);
                     }
                 }
 
                 if (deleteSomeTabs)
                 {
-                    RePaintSecuritiesGrid();
+                    needRepaint = true;
                 }
 
                 // 2 update data in tabs
@@ -1101,28 +1328,54 @@ namespace OsEngine.OsTrader.Panels.Tab
                 IsLoadTabs = true;
                 for (int i = 0; i < SecuritiesNames.Count; i++)
                 {
-                    int tabCount = Tabs.Count;
+                    // TryCreateTab returns the created tab: no re-read of the just-added
+                    // element through the live list (W-4b)
+                    BotTabSimple createdTab = TryCreateTab(SecuritiesNames[i], TimeFrame, Tabs);
 
-                    TryCreateTab(SecuritiesNames[i], TimeFrame, Tabs);
-
-                    if (tabCount != Tabs.Count)
+                    if (createdTab != null)
                     {
-                        UpdateTabSettings(Tabs[Tabs.Count - 1]);
-                        PaintNewRow();
+                        // BUG-0335 delta-2: the (re-)apply marshals; queued, the final pass runs it
+                        // outside the lock. The raise below now sees the fresh tab before the full
+                        // re-apply; current subscribers read the creation-time fields only (W-1).
+                        tabsToUpdate.Add(createdTab);
+                        needRepaint = true; // the row is drawn by the deferred plan (BUG-0335)
 
+                        // W-1, contract for NewTabCreateEvent subscribers (the raise stays under the lock):
+                        // data-only here holds for current subscribers: BotPanel :2158/:2200 go to
+                        // journals, LoadTabToWatch :48-51 is an assignment. TestBotOption :262-266 /
+                        // TestBotFunding :171-175 marshal to UI under the raise, and item (2) below
+                        // IS their UI entry into this locker: MCP Apply parks the UI on this lock
+                        // (live base S4 stack: Monitor.Enter <- TryReLoadTabs <- ApplyBotConfigTabScreener),
+                        // so the AB-BA cycle stays closed for TestBot + MCP even on this fix. That is
+                        // the accepted residual W-1: either the subscriber does not marshal, or the
+                        // raise moves out of the lock. Not redesigned here.
+                        // UI entries into this lock: (1) OptimizerUi Closed-callback :1907-12;
+                        // (2) MCP config Apply*: RobotsApi.SetBotConfigTabScreener :2064-72 and
+                        // OptimizerApi :1050-56 marshal to the UI thread (MainWindow.GetDispatcher,
+                        // synchronous Invoke) and enter the lock ON the UI thread - with a non-UI
+                        // holder (static worker :140-43) that freezes OsTrader, not only the optimizer.
+                        // Both TryReLoadTabs and NewTabCreateEvent are public: a user robot with a
+                        // UI-blocking handler under the raise can close the deadlock cycle again.
                         if (NewTabCreateEvent != null)
                         {
-                            NewTabCreateEvent(Tabs[Tabs.Count - 1]);
+                            NewTabCreateEvent(createdTab);
                         }
 
                         if (NewTabCreateWithScreenerEvent != null)
                         {
-                            NewTabCreateWithScreenerEvent(Tabs[Tabs.Count - 1], this);
+                            NewTabCreateWithScreenerEvent(createdTab, this);
                         }
                     }
                 }
                 IsLoadTabs = false;
-                ReloadIndicatorsOnTabs();
+                // BUG-0335 delta-2: the reload paints indicators onto every already-painted chart
+                // (synchronous marshals), so it runs in the deferred plan. Market-depth indicators
+                // are data-only (verified: no marshals in the master), they stay.
+                if (_indicators.Count > 0)
+                {
+                    indicatorsReload = true;
+                }
+                ReloadMarketDepthIndicatorsOnTabs();
 
                 if (Tabs.Count != 0)
                 {
@@ -1138,7 +1391,10 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                 for (int i = 0; Tabs != null && i < Tabs.Count; i++)
                 {
-                    UpdateTabSettings(Tabs[i]);
+                    // BUG-0335 delta-2: re-apply is queued (the deletion loop already queued the
+                    // survivors, this pass re-queues them: UpdateTabSettings is idempotent, the
+                    // second run finds no difference and does not reconnect).
+                    tabsToUpdate.Add(Tabs[i]);
                 }
 
                 SaveTabs();
@@ -1243,11 +1499,6 @@ namespace OsEngine.OsTrader.Panels.Tab
                 tab.Connector.ServerUid = ServerUid;
             }
 
-            if (tab.Connector.EventsIsOn != _eventsIsOn)
-            {
-                tab.Connector.EventsIsOn = _eventsIsOn;
-            }
-
             tab.TimeFrameBuilder.MarketDepthBuildMaxSpread = MarketDepthBuildMaxSpread;
             tab.TimeFrameBuilder.MarketDepthBuildMaxSpreadIsOn = MarketDepthBuildMaxSpreadIsOn;
 
@@ -1263,16 +1514,16 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <summary>
         /// Try creating a tab with these options
         /// </summary>
-        private void TryCreateTab(ActivatedSecurity sec, TimeFrame frame, List<BotTabSimple> curTabs)
+        private BotTabSimple TryCreateTab(ActivatedSecurity sec, TimeFrame frame, List<BotTabSimple> curTabs)
         {
             if (sec.IsOn == false)
             {
-                return;
+                return null;
             }
 
             if (curTabs.Find(tab => tab.Connector.SecurityName == sec.SecurityName) != null)
             {
-                return;
+                return null;
             }
 
             string nameStart = curTabs.Count + " " + TabName;
@@ -1302,21 +1553,36 @@ namespace OsEngine.OsTrader.Panels.Tab
             newTab.Connector.TimeFrameBuilder.MarketDepthBuildMaxSpread = this.MarketDepthBuildMaxSpread;
             newTab.Connector.TimeFrameBuilder.MarketDepthBuildMaxSpreadIsOn = this.MarketDepthBuildMaxSpreadIsOn;
             newTab.Connector.SaveTradesInCandles = SaveTradesInCandles;
+            newTab.Connector.EventsIsOn = _eventsIsOn;
             newTab.CommissionType = CommissionType;
             newTab.CommissionValue = CommissionValue;
             newTab.IsCreatedByScreener = true;
 
-            curTabs.Add(newTab);
+            lock (_tabsLocker)
+            {
+                curTabs.Add(newTab);
+            }
 
             SubscribeOnTab(newTab);
+
+            return newTab;
         }
 
         /// <summary>
         /// Check if the tab exists
         /// </summary>
-        private bool TabIsAlive(List<ActivatedSecurity> securities, TimeFrame frame, BotTabSimple tab)
+        /// <summary>
+        /// Alive verdict for a tab against the settings that will be applied to it (BUG-0335 delta-2):
+        /// settingsWillSync means the connector re-apply runs later (deferred plan), so the checks
+        /// comparing fields that the re-apply overwrites (ServerFullName, TimeFrame, candle series
+        /// parameters) are evaluated as post-sync, i.e. always pass; no assignments are made here.
+        /// The candle-series type check stays live: SetSaveString never changes the CLR type, and a
+        /// type mismatch made the base verdict dead too.
+        /// </summary>
+        private bool TabIsAlive(List<ActivatedSecurity> securities, TimeFrame frame, BotTabSimple tab, bool settingsWillSync)
         {
-            if (StartProgram == StartProgram.IsOsTrader)
+            if (settingsWillSync == false
+                && StartProgram == StartProgram.IsOsTrader)
             {
                 if (tab.Connector.ServerFullName != ServerName)
                 {
@@ -1348,7 +1614,8 @@ namespace OsEngine.OsTrader.Panels.Tab
                 return false;
             }
 
-            if (tab.Connector.TimeFrame != frame)
+            if (settingsWillSync == false
+                && tab.Connector.TimeFrame != frame)
             {
                 return false;
             }
@@ -1362,30 +1629,33 @@ namespace OsEngine.OsTrader.Panels.Tab
                 return false;
             }
 
-            for (int i = 0; i < tab.TimeFrameBuilder.CandleSeriesRealization.Parameters.Count; i++)
+            if (settingsWillSync == false)
             {
-                ICandleSeriesParameter paramInTab = tab.TimeFrameBuilder.CandleSeriesRealization.Parameters[i];
-                ICandleSeriesParameter paramInScreener = CandleSeriesRealization.Parameters[i];
+                for (int i = 0; i < tab.TimeFrameBuilder.CandleSeriesRealization.Parameters.Count; i++)
+                {
+                    ICandleSeriesParameter paramInTab = tab.TimeFrameBuilder.CandleSeriesRealization.Parameters[i];
+                    ICandleSeriesParameter paramInScreener = CandleSeriesRealization.Parameters[i];
 
-                if (paramInTab.Type == CandlesParameterType.StringCollection
-                    && ((CandlesParameterString)paramInTab).ValueString != ((CandlesParameterString)paramInScreener).ValueString)
-                {
-                    return false;
-                }
-                else if (paramInTab.Type == CandlesParameterType.Int
-                    && ((CandlesParameterInt)paramInTab).ValueInt != ((CandlesParameterInt)paramInScreener).ValueInt)
-                {
-                    return false;
-                }
-                else if (paramInTab.Type == CandlesParameterType.Bool
-                    && ((CandlesParameterBool)paramInTab).ValueBool != ((CandlesParameterBool)paramInScreener).ValueBool)
-                {
-                    return false;
-                }
-                else if (paramInTab.Type == CandlesParameterType.Decimal
-                    && ((CandlesParameterDecimal)paramInTab).ValueDecimal != ((CandlesParameterDecimal)paramInScreener).ValueDecimal)
-                {
-                    return false;
+                    if (paramInTab.Type == CandlesParameterType.StringCollection
+                        && ((CandlesParameterString)paramInTab).ValueString != ((CandlesParameterString)paramInScreener).ValueString)
+                    {
+                        return false;
+                    }
+                    else if (paramInTab.Type == CandlesParameterType.Int
+                        && ((CandlesParameterInt)paramInTab).ValueInt != ((CandlesParameterInt)paramInScreener).ValueInt)
+                    {
+                        return false;
+                    }
+                    else if (paramInTab.Type == CandlesParameterType.Bool
+                        && ((CandlesParameterBool)paramInTab).ValueBool != ((CandlesParameterBool)paramInScreener).ValueBool)
+                    {
+                        return false;
+                    }
+                    else if (paramInTab.Type == CandlesParameterType.Decimal
+                        && ((CandlesParameterDecimal)paramInTab).ValueDecimal != ((CandlesParameterDecimal)paramInScreener).ValueDecimal)
+                    {
+                        return false;
+                    }
                 }
             }
 
@@ -1607,7 +1877,12 @@ namespace OsEngine.OsTrader.Panels.Tab
                 List<BotPanelJournal> panelsJournal = new List<BotPanelJournal>();
 
                 List<Journal.Journal> journals = new List<Journal.Journal>();
-                journals.Add(tab.GetJournal());
+                Journal.Journal journal = tab.GetJournal();
+                // Tab deleted by the worker after it was captured: keep null out of the journal window payload
+                if (journal != null)
+                {
+                    journals.Add(journal);
+                }
 
                 BotPanelJournal botPanel = new BotPanelJournal();
                 botPanel.BotName = tab.TabName;
@@ -1757,7 +2032,11 @@ namespace OsEngine.OsTrader.Panels.Tab
                     if (Tabs[i] != null)
                     {
                         Journal.Journal journal = Tabs[i].GetJournal();
-                        journals.Add(journal);
+                        // A tab deleted by the worker after it was captured has no journal: a null here reaches the viewer worker unguarded
+                        if (journal != null)
+                        {
+                            journals.Add(journal);
+                        }
                     }
                 }
 
@@ -2191,7 +2470,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             catch (Exception error)
             {
-                System.Windows.MessageBox.Show(error.ToString());
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2327,13 +2606,13 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void LoadIndicators()
         {
-            if (!File.Exists(@"Engine\" + TabName + @"ScreenerIndicators.txt"))
+            if (!File.Exists(EnginePaths.Get(TabName + @"ScreenerIndicators.txt")))
             {
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + TabName + @"ScreenerIndicators.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"ScreenerIndicators.txt")))
                 {
                     while (reader.EndOfStream == false)
                     {
@@ -2347,9 +2626,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2358,9 +2637,14 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void SaveIndicators()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + TabName + @"ScreenerIndicators.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"ScreenerIndicators.txt"), false))
                 {
                     for (int i = 0; i < _indicators.Count; i++)
                     {
@@ -2370,9 +2654,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2403,6 +2687,14 @@ namespace OsEngine.OsTrader.Panels.Tab
                     for (int i = 0; i < Tabs.Count; i++)
                     {
                         Aindicator newIndicator = IndicatorsFactory.CreateIndicatorByName(ind.Type, ind.Num + ind.Type + TabName, false);
+
+                        // Null means the script is missing or failed to compile. Break skips the record on every tab.
+                        if (newIndicator == null)
+                        {
+                            SendNewLogMessage("Error! Indicator '" + ind.Type + "' parameters not updated. Script not found or failed to compile. Indicator skipped on tab " + Tabs[i].TabName, LogMessageType.Error);
+                            break;
+                        }
+
                         newIndicator.CanDelete = ind.CanDelete;
 
                         try
@@ -2439,6 +2731,13 @@ namespace OsEngine.OsTrader.Panels.Tab
                         }
 
                         newIndicator = (Aindicator)Tabs[i].CreateCandleIndicator(newIndicator, ind.NameArea);
+
+                        // CreateCandleIndicator returns null when the chart master is not initialised on this tab.
+                        if (newIndicator == null)
+                        {
+                            continue;
+                        }
+
                         newIndicator.CanDelete = ind.CanDelete;
 
                         try
@@ -2510,6 +2809,14 @@ namespace OsEngine.OsTrader.Panels.Tab
             for (int i = 0; i < Tabs.Count; i++)
             {
                 Aindicator newIndicator = IndicatorsFactory.CreateIndicatorByName(ind.Type, ind.Num + ind.Type + TabName, false);
+
+                // CreateIndicatorByName returns null when the script is missing or fails to compile.
+                if (newIndicator == null)
+                {
+                    SendNewLogMessage("Error! Indicator '" + ind.Type + "' on tab " + Tabs[i].TabName + " was not created. Script not found or failed to compile. Indicator skipped", LogMessageType.Error);
+                    continue;
+                }
+
                 newIndicator.CanDelete = ind.CanDelete;
 
                 try
@@ -2704,7 +3011,21 @@ namespace OsEngine.OsTrader.Panels.Tab
             // создаём индикатор
 
             Aindicator newIndicator = IndicatorsFactory.CreateIndicatorByName(indFirst.GetType().Name, indFirst.Name, false);
+
+            // CreateCandleIndicator throws on a null argument. The factory already logged the failure.
+            if (newIndicator == null)
+            {
+                return;
+            }
+
             newIndicator = (Aindicator)tabsSecond.CreateCandleIndicator(newIndicator, indFirst.NameArea);
+
+            // CreateCandleIndicator returns null when the chart master is not initialised on this tab.
+            if (newIndicator == null)
+            {
+                return;
+            }
+
             newIndicator.Save();
 
 
@@ -2876,6 +3197,182 @@ namespace OsEngine.OsTrader.Panels.Tab
 
         #endregion
 
+        #region Creating / deleting / storing market depth indicators
+
+        /// <summary>
+        /// Создать стаканный индикатор для скринера.
+        /// Индикатор создаётся на каждой вкладке скринера (по каждой бумаге).
+        /// </summary>
+        /// <param name="num">Номер индикатора (уникальный в рамках скринера).</param>
+        /// <param name="type">Тип индикатора (имя класса, напр. "Spread", "Iceberg").</param>
+        /// <param name="param">Параметры индикатора в порядке объявления (без HistoryDepth).</param>
+        /// <param name="canDelete">Может ли пользователь удалить индикатор.</param>
+        public void CreateMarketDepthIndicator(int num, string type, List<string> param, bool canDelete)
+        {
+            try
+            {
+                if (_marketDepthIndicators.Find(ind => ind.Num == num) != null)
+                {
+                    NeedToReloadTabs = true;
+                    return;
+                }
+
+                IndicatorOnTabs indicator = new IndicatorOnTabs();
+                indicator.Num = num;
+                indicator.Type = type;
+                indicator.NameArea = "";
+                indicator.CanDelete = canDelete;
+
+                if (param != null)
+                {
+                    indicator.Parameters = param;
+                }
+
+                _marketDepthIndicators.Add(indicator);
+
+                SaveMarketDepthIndicators();
+                ReloadMarketDepthIndicatorsOnTabs();
+            }
+            catch (Exception ex)
+            {
+                SendNewLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void LoadMarketDepthIndicators()
+        {
+            if (!File.Exists(EnginePaths.Get(TabName + @"ScreenerMarketDepthIndicators.txt")))
+            {
+                return;
+            }
+
+            try
+            {
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"ScreenerMarketDepthIndicators.txt")))
+                {
+                    while (reader.EndOfStream == false)
+                    {
+                        string str = reader.ReadLine();
+
+                        IndicatorOnTabs ind = new IndicatorOnTabs();
+                        ind.SetFromStr(str);
+                        _marketDepthIndicators.Add(ind);
+                    }
+
+                    reader.Close();
+                }
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void SaveMarketDepthIndicators()
+        {
+            if (_isDeleted)
+            {
+                return;
+            }
+
+            try
+            {
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"ScreenerMarketDepthIndicators.txt"), false))
+                {
+                    for (int i = 0; i < _marketDepthIndicators.Count; i++)
+                    {
+                        writer.WriteLine(_marketDepthIndicators[i].GetSaveStr());
+                    }
+
+                    writer.Close();
+                }
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        /// <summary>
+        /// Стаканные индикаторы скринера
+        /// </summary>
+        public List<IndicatorOnTabs> _marketDepthIndicators = new List<IndicatorOnTabs>();
+
+        public void ReloadMarketDepthIndicatorsOnTabs()
+        {
+            for (int i = 0; i < _marketDepthIndicators.Count; i++)
+            {
+                CreateMarketDepthIndicatorOnTabs(_marketDepthIndicators[i]);
+            }
+        }
+
+        private void CreateMarketDepthIndicatorOnTabs(IndicatorOnTabs ind)
+        {
+            for (int i = 0; i < Tabs.Count; i++)
+            {
+                string name = ind.Num + ind.Type + TabName;
+
+                AMarketDepth newIndicator = Tabs[i].MarketDepthIndicators.CreateIndicator(ind.Type, name, ind.CanDelete);
+
+                if (newIndicator == null)
+                {
+                    continue;
+                }
+
+                SetMarketDepthIndicatorParameters(newIndicator, ind.Parameters);
+
+                newIndicator.Save();
+            }
+        }
+
+        private void SetMarketDepthIndicatorParameters(AMarketDepth indicator, List<string> parameters)
+        {
+            if (parameters == null || parameters.Count == 0)
+            {
+                return;
+            }
+
+            List<IParameterMarketDepth> userParams = new List<IParameterMarketDepth>();
+
+            for (int i = 0; i < indicator.Parameters.Count; i++)
+            {
+                if (indicator.Parameters[i].Name != "HistoryDepth")
+                {
+                    userParams.Add(indicator.Parameters[i]);
+                }
+            }
+
+            if (parameters.Count != userParams.Count)
+            {
+                return;
+            }
+
+            for (int i = 0; i < userParams.Count; i++)
+            {
+                IParameterMarketDepth param = userParams[i];
+                string value = parameters[i];
+
+                if (param.Type == MarketDepthParameterType.Int)
+                {
+                    ((ParameterMarketDepthInt)param).ValueInt = Convert.ToInt32(value);
+                }
+                else if (param.Type == MarketDepthParameterType.Decimal)
+                {
+                    ((ParameterMarketDepthDecimal)param).ValueDecimal = value.ToDecimal();
+                }
+                else if (param.Type == MarketDepthParameterType.Bool)
+                {
+                    ((ParameterMarketDepthBool)param).ValueBool = Convert.ToBoolean(value);
+                }
+                else if (param.Type == MarketDepthParameterType.String)
+                {
+                    ((ParameterMarketDepthString)param).ValueString = value;
+                }
+            }
+        }
+
+        #endregion
+
         #region Log
 
         /// <summary>
@@ -2889,7 +3386,20 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             else if (type == LogMessageType.Error)
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
+            }
+        }
+
+        // Teardown catch handlers stay non-throwing. A failing log pipeline is swallowed here.
+        private void SafeLog(Exception error)
+        {
+            try
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+            catch (Exception logError)
+            {
+                System.Diagnostics.Debug.WriteLine(error + " | log delivery failed: " + logError);
             }
         }
 
@@ -3083,9 +3593,10 @@ namespace OsEngine.OsTrader.Panels.Tab
             };
             tab.MyTradeEvent += (MyTrade trade) =>
             {
-                if (MyTradeEvent != null && EventsIsOn)
+                Action<MyTrade, BotTabSimple> handler = MyTradeEvent;
+                if (handler != null && EventsIsOn)
                 {
-                    MyTradeEvent(trade, tab);
+                    handler(trade, tab);
                 }
 
                 if (MyTradeWithScreenerEvent != null && EventsIsOn)
@@ -3095,9 +3606,10 @@ namespace OsEngine.OsTrader.Panels.Tab
             };
             tab.MyTradeEvent += (MyTrade trade) =>
             {
-                if (MyTradeEvent != null && EventsIsOn)
+                Action<MyTrade, BotTabSimple> handler = MyTradeEvent;
+                if (handler != null && EventsIsOn)
                 {
-                    MyTradeEvent(trade, tab);
+                    handler(trade, tab);
                 }
             };
             tab.OrderUpdateEvent += (Order order) =>

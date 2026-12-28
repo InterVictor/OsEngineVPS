@@ -152,6 +152,15 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
                 IRestResponse response = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("Connect error. Url: " + requestRest.Resource + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
                     CreatePublicWebSocketConnect();
@@ -205,7 +214,7 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -331,6 +340,15 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
                 }
 
                 IRestResponse responseMessage = client.Execute(requestRest);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetSecurities error. Url: " + requestStr + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -776,6 +794,15 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
                 IRestResponse responseMessage = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("CreateQueryCandles error. Url: " + requestStr + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseMessageRest<List<List<string>>> symbols = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseMessageRest<List<List<string>>>());
@@ -973,7 +1000,7 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
             _webSocketPrivate.ConnectAsync();
         }
 
-        private string _lockerCheckActivateionSockets = "lockerCheckActivateionSocketsKuCoinFutures";
+        private readonly object _lockerCheckActivateionSockets = new object();
 
         private void CheckActivationSockets()
         {
@@ -1081,7 +1108,7 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1165,7 +1192,7 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1366,6 +1393,8 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
                     _webSocketPublic.Add(newSocket);
                     webSocketPublic = newSocket;
                 }
+                // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                else { AbandonPublicSocket(newSocket); }
             }
 
             if (webSocketPublic != null)
@@ -1383,6 +1412,33 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
             if (_webSocketPrivate != null)
             {
                 _webSocketPrivate.SendAsync($"{{\"type\": \"subscribe\", \"privateChannel\": \"true\", \"topic\": \"/contract/position:{security.Name}\"}}");
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= _webSocketPublic_OnOpen;
+                socket.OnClose -= _webSocketPublic_OnClose;
+                socket.OnMessage -= _webSocketPublic_OnMessage;
+                socket.OnError -= _webSocketPublic_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1406,6 +1462,15 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
                 }
 
                 IRestResponse responseMessage = client.Execute(requestRest);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetFundingHistory error. Url: " + requestStr + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -1500,6 +1565,9 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
         private List<OpenInterestData> _openInterest = new List<OpenInterestData>();
 
+        // Guards _openInterest: written by ThreadExtendedData, read per trade by UpdateTrade
+        private readonly object _openInterestLocker = new object();
+
         private DateTime _timeLastUpdateExtendedData = DateTime.Now;
 
         private readonly RateGate _rateGateOpenInterest = new RateGate(1, TimeSpan.FromMilliseconds(350));
@@ -1567,6 +1635,15 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
                     IRestResponse responseMessage = client.Execute(requestRest);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                    {
+                        SendLogMessage("GetExtendedData error. Url: " + requestStr + ". ResponseStatus: "
+                            + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                            + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
                         ResponseMessageRest<ResponseSymbol> stateResponse = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseMessageRest<ResponseSymbol>());
@@ -1585,19 +1662,22 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
                                 bool isInArray = false;
 
-                                for (int j = 0; j < _openInterest.Count; j++)
+                                lock (_openInterestLocker)
                                 {
-                                    if (_openInterest[j].SecutityName == openInterestData.SecutityName)
+                                    for (int j = 0; j < _openInterest.Count; j++)
                                     {
-                                        _openInterest[j].OpenInterestValue = openInterestData.OpenInterestValue;
-                                        isInArray = true;
-                                        break;
+                                        if (_openInterest[j].SecutityName == openInterestData.SecutityName)
+                                        {
+                                            _openInterest[j].OpenInterestValue = openInterestData.OpenInterestValue;
+                                            isInArray = true;
+                                            break;
+                                        }
                                     }
-                                }
 
-                                if (isInArray == false)
-                                {
-                                    _openInterest.Add(openInterestData);
+                                    if (isInArray == false)
+                                    {
+                                        _openInterest.Add(openInterestData);
+                                    }
                                 }
                             }
 
@@ -1909,21 +1989,24 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
         private decimal GetOpenInterestValue(string securityNameCode)
         {
-            if (_openInterest.Count == 0
-                 || _openInterest == null)
+            lock (_openInterestLocker)
             {
+                if (_openInterest == null
+                    || _openInterest.Count == 0)
+                {
+                    return 0;
+                }
+
+                for (int i = 0; i < _openInterest.Count; i++)
+                {
+                    if (_openInterest[i].SecutityName == securityNameCode)
+                    {
+                        return _openInterest[i].OpenInterestValue.ToDecimal();
+                    }
+                }
+
                 return 0;
             }
-
-            for (int i = 0; i < _openInterest.Count; i++)
-            {
-                if (_openInterest[i].SecutityName == securityNameCode)
-                {
-                    return _openInterest[i].OpenInterestValue.ToDecimal();
-                }
-            }
-
-            return 0;
         }
 
         private MarketDepth UpdateDepth(string message)
@@ -2422,10 +2505,7 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
         {
             order.State = OrderStateType.Fail;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         public void GetAllActivOrders()
@@ -2446,10 +2526,7 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
                     continue;
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -2573,7 +2650,7 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
             if (orderOnMarket != null &&
                 MyOrderEvent != null)
             {
-                MyOrderEvent(orderOnMarket);
+                MyOrderEvent?.Invoke(orderOnMarket);
             }
 
             if (orderOnMarket.State == OrderStateType.Done
@@ -2797,6 +2874,15 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
                 IRestResponse response = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePrivateQueryOrders error. Url: " + _baseUrl + path + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 return response;
             }
             catch (Exception ex)
@@ -2836,6 +2922,15 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
                 }
 
                 IRestResponse response = client.Execute(requestRest);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePrivateQuery error. Url: " + _baseUrl + path + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 return response;
             }
@@ -2880,7 +2975,28 @@ namespace OsEngine.Market.Servers.KuCoin.KuCoinFutures
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "KuCoinFutures";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

@@ -181,6 +181,10 @@ namespace OsEngine.Candles.Series
 
         List<DateTime> _timesStartCandles = new List<DateTime>();
 
+        // SecondsShift, с которым построена сетка _timesStartCandles. Значение параметра может смениться без OnStateChange
+        // (SetSaveString у скринера и у загруженной вкладки только записывает значение), тогда сетка осталась бы старой
+        private int _builtSecondsShift = int.MinValue;
+
         private void CreateCandlesTimes()
         {
             _timesStartCandles = new List<DateTime>();
@@ -206,10 +210,82 @@ namespace OsEngine.Candles.Series
             {
                 _timesStartCandles[i] = _timesStartCandles[i].AddSeconds(SecondsShift.ValueInt);
             }
+
+            _builtSecondsShift = SecondsShift.ValueInt;
+        }
+
+        // Начало свечи, в которую попадает время. Сетка повторяется каждые сутки со сдвигом SecondsShift, поэтому интервал,
+        // которому принадлежит время, может начинаться в предыдущих или в следующих сутках (сдвиг > 0: [00:00, сдвиг) — хвост
+        // последней свечи прошлых суток; сдвиг < 0: интервал через полночь). Берём ближайший старт не позже времени.
+        private DateTime GetCandleStartTime(DateTime time)
+        {
+            if (_timesStartCandles.Count == 0)
+            {
+                return time;
+            }
+
+            // сетка равномерная: старт i-й свечи суток = сдвиг + i * таймфрейм (счёт от полуночи)
+            TimeSpan shift = _timesStartCandles[0] - new DateTime(2022, 1, 1, 0, 0, 0);
+
+            DateTime best = time;
+            bool found = false;
+
+            for (int d = -1; d <= 1; d++)
+            {
+                DateTime dayStart = time.Date.AddDays(d) + shift;
+
+                if (dayStart > time)
+                {
+                    continue;
+                }
+
+                long index = (time - dayStart).Ticks / _timeFrameSpan.Ticks;
+
+                if (index >= _timesStartCandles.Count)
+                {
+                    index = _timesStartCandles.Count - 1;
+                }
+
+                DateTime start = dayStart.AddTicks(index * _timeFrameSpan.Ticks);
+
+                if (found == false || start > best)
+                {
+                    best = start;
+                    found = true;
+                }
+            }
+
+            return best;
+        }
+
+        /// <summary>
+        /// Время, когда свеча должна закрыться: старт следующего интервала сетки. Нужно, чтобы серия закрывала свечу по времени сервера
+        /// (CandleSeries.SetNewTime), а не ждала первой сделки следующего интервала: на неликвидной бумаге её можно ждать до минуты.
+        /// Для свечи не на сетке (история с биржи с ровным временем после переподключения) - как в UpDateCandle: первый старт сетки
+        /// дальше полубара от её начала, но не раньше её начала + таймфрейм (при сдвиге меньше нуля такая свеча живёт до ровной границы).
+        /// </summary>
+        public DateTime GetCandleEndTime(Candle candle)
+        {
+            if (SecondsShift != null
+                && _builtSecondsShift != SecondsShift.ValueInt)
+            {
+                CreateCandlesTimes();
+            }
+
+            DateTime plainEnd = candle.TimeStart.Add(_timeFrameSpan);
+            DateTime gridEnd = GetCandleStartTime(candle.TimeStart.AddTicks(_timeFrameSpan.Ticks + _timeFrameSpan.Ticks / 2));
+
+            return gridEnd > plainEnd ? gridEnd : plainEnd;
         }
 
         public override void UpDateCandle(DateTime time, decimal price, decimal volume, bool canPushUp, Side side)
         {
+            if (SecondsShift != null
+                && _builtSecondsShift != SecondsShift.ValueInt)
+            {
+                CreateCandlesTimes();
+            }
+
             if (CandlesAll != null
                         && CandlesAll.Count > 0
                         && CandlesAll[CandlesAll.Count - 1] != null
@@ -226,23 +302,7 @@ namespace OsEngine.Candles.Series
                 // пришла первая сделка
                 CandlesAll = new List<Candle>();
 
-                DateTime timeNextCandle = time;
-
-                for(int i = 0;i < _timesStartCandles.Count-1;i++)
-                {
-                    DateTime curTime = _timesStartCandles[i];
-                    DateTime nextTime = _timesStartCandles[i+1];
-
-                    if(time.TimeOfDay >= curTime.TimeOfDay &&
-                        time.TimeOfDay < nextTime.TimeOfDay)
-                    {
-                        timeNextCandle = curTime;
-                        break;
-                    }
-                }
-
-                timeNextCandle = new DateTime(time.Year, time.Month, time.Day,
-                    timeNextCandle.Hour, timeNextCandle.Minute, timeNextCandle.Second, timeNextCandle.Millisecond);
+                DateTime timeNextCandle = GetCandleStartTime(time);
 
                 Candle candle = new Candle()
                 {
@@ -277,6 +337,42 @@ namespace OsEngine.Candles.Series
             {
                 // если пришли данные из новой свечки
 
+                // Последняя свеча может быть не на сетке сдвига: история с биржи после переподключения приходит с ровным временем
+                // (19:15:00). При сдвиге > 0 первая сделка в [19:30:00, 19:30:00 + сдвиг) попадает в интервал сетки 19:15:00 + сдвиг -
+                // это тот же период, вторая свеча за него стала бы дублем (роботы получали шаг ряда в секунды). Такую сделку
+                // дописываем в последнюю свечу, пока старт по сетке не уйдёт дальше полубара от её начала.
+                DateTime gridStart = GetCandleStartTime(time);
+
+                if (gridStart < CandlesAll[CandlesAll.Count - 1].TimeStart.AddTicks(TimeFrameSpan.Ticks / 2))
+                {
+                    Candle last = CandlesAll[CandlesAll.Count - 1];
+
+                    if (last.State == CandleState.Finished)
+                    {
+                        last.State = CandleState.Started;
+                    }
+
+                    last.Volume += volume;
+                    last.Close = price;
+
+                    if (last.High < price)
+                    {
+                        last.High = price;
+                    }
+
+                    if (last.Low > price)
+                    {
+                        last.Low = price;
+                    }
+
+                    if (canPushUp)
+                    {
+                        UpdateChangeCandle();
+                    }
+
+                    return;
+                }
+
                 if (CandlesAll[CandlesAll.Count - 1].State != CandleState.Finished)
                 {
                     // если последнюю свечку ещё не закрыли и не отправили
@@ -288,23 +384,7 @@ namespace OsEngine.Candles.Series
                     }
                 }
 
-                DateTime timeNextCandle = time;
-
-                for (int i = 0; i < _timesStartCandles.Count - 1; i++)
-                {
-                    DateTime curTime = _timesStartCandles[i];
-                    DateTime nextTime = _timesStartCandles[i+1];
-
-                    if (time.TimeOfDay >= curTime.TimeOfDay &&
-                        time.TimeOfDay < nextTime.TimeOfDay)
-                    {
-                        timeNextCandle = curTime;
-                        break;
-                    }
-                }
-
-                timeNextCandle = new DateTime(time.Year, time.Month, time.Day,
-                    timeNextCandle.Hour, timeNextCandle.Minute, timeNextCandle.Second, timeNextCandle.Millisecond);
+                DateTime timeNextCandle = GetCandleStartTime(time);
 
                 Candle newCandle = new Candle()
                 {

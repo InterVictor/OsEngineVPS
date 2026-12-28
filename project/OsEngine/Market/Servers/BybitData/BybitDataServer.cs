@@ -34,13 +34,78 @@ namespace OsEngine.Market.Servers.BybitData
     {
         #region 1 Constructor, Status, Connection
 
+        private const string TempRoot = @"Data\Temp\BybitDataTempFiles\";
+
+        private static readonly TimeSpan StaleRunAge = TimeSpan.FromMinutes(60);
+
+        // Non-readonly: .NET reflection cannot assign initonly static fields (FieldAccessException).
+        private static TimeSpan HttpHeadTimeout = TimeSpan.FromSeconds(30);
+        private static TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
+        private static TimeSpan GateTimeout = TimeSpan.FromSeconds(30);
+
         public BybitDataServerRealization()
         {
             ServerStatus = ServerConnectStatus.Disconnect;
 
-            if (!Directory.Exists(@"Data\Temp\BybitDataTempFiles\"))
+            if (!Directory.Exists(TempRoot))
             {
-                Directory.CreateDirectory(@"Data\Temp\BybitDataTempFiles\");
+                Directory.CreateDirectory(TempRoot);
+            }
+            else
+            {
+                PurgeStaleRuns();
+            }
+        }
+
+        // leftover run_* folders from interrupted runs, older than StaleRunAge.
+        // younger run_* may belong to a live run of another instance - skip.
+        // never throws: runs from ctor before LogMessageEvent is wired (B1 review-20261109-001)
+        private void PurgeStaleRuns()
+        {
+            try
+            {
+                foreach (string dir in Directory.GetDirectories(TempRoot, "run_*"))
+                {
+                    string[] files = Directory.GetFiles(dir, "*.*", SearchOption.AllDirectories);
+
+                    DateTime newest;
+                    if (files.Length == 0)
+                    {
+                        newest = Directory.GetLastWriteTime(dir);
+                    }
+                    else
+                    {
+                        newest = File.GetLastWriteTime(files[0]);
+                        foreach (string file in files)
+                        {
+                            DateTime writeTime = File.GetLastWriteTime(file);
+                            if (writeTime > newest)
+                            {
+                                newest = writeTime;
+                            }
+                        }
+                    }
+
+                    if (DateTime.Now - newest <= StaleRunAge)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Directory.Delete(dir, true);
+                    }
+                    catch (IOException ex)
+                    {
+                        SendLogMessage("Purge skipped busy run_ folder: " + Path.GetFileName(dir) + " " + ex.Message, LogMessageType.System);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // UnauthorizedAccessException (read-only files inside run_), DirectoryNotFoundException
+                // (race of two purges) — purge never breaks server construction, skip round only
+                SendLogMessage("Purge aborted: " + ex.Message, LogMessageType.System);
             }
         }
 
@@ -48,20 +113,27 @@ namespace OsEngine.Market.Servers.BybitData
         {
             ConfigureHttpClientForString();
 
-            HttpResponseMessage response = _httpClient.GetAsync(_mainFtpUrl).Result;
-
-            if (response.StatusCode == HttpStatusCode.OK)
+            try
             {
+                using CancellationTokenSource cts = new CancellationTokenSource(HttpHeadTimeout);
+                using HttpResponseMessage response = _httpClient.GetAsync(_mainFtpUrl, cts.Token).GetAwaiter().GetResult();
 
-                ServerStatus = ServerConnectStatus.Connect;
-                ConnectEvent();
+                if (response.StatusCode == HttpStatusCode.OK)
+                {
+
+                    ServerStatus = ServerConnectStatus.Connect;
+                    ConnectEvent?.Invoke();
+                }
+                else
+                {
+                    SendLogMessage($"Connect server error: {response.StatusCode}", LogMessageType.Error);
+                }
             }
-            else
+            catch (Exception ex)
             {
-                SendLogMessage($"Connect server error: {response.StatusCode}", LogMessageType.Error);
+                // No ConnectEvent emulation on failure: state stays Disconnect, host reconnects.
+                SendLogMessage("Connect server error: " + ex.Message, LogMessageType.Error);
             }
-
-            response.Dispose();
         }
 
         public void Dispose()
@@ -69,7 +141,7 @@ namespace OsEngine.Market.Servers.BybitData
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -109,9 +181,27 @@ namespace OsEngine.Market.Servers.BybitData
 
         List<Security> _securities = new List<Security>();
 
+        // reload не должен дописывать в список дубли — это бесконечная память; ключ тройной
+        // (NameId|Name|NameClass), как матчит слияние бумаг в AServer
+        private readonly HashSet<string> _knownSecurityKeys = new HashSet<string>();
+
+        private static string SecurityKey(Security security)
+        {
+            return security.NameId + "|" + security.Name + "|" + security.NameClass;
+        }
+
         public void GetSecurities()
         {
             SendLogMessage("Downloading the list of securities...", LogMessageType.System);
+
+            // набор ключей перестраивается от текущего списка на каждом входе, чтобы
+            // повторная загрузка не добавляла дубли
+            _knownSecurityKeys.Clear();
+
+            for (int i = 0; i < _securities.Count; i++)
+            {
+                _knownSecurityKeys.Add(SecurityKey(_securities[i]));
+            }
 
             string[] secCategories = { "spot", "linear", "inverse" };
 
@@ -136,29 +226,87 @@ namespace OsEngine.Market.Servers.BybitData
                 parametrs.Add("limit", "1000");
                 parametrs.Add("category", category);
 
-                HttpResponseMessage responseMessage = CreatePublicQuery(parametrs, HttpMethod.Get, "/v5/market/instruments-info");
-                string response_msg = responseMessage.Content.ReadAsStringAsync().Result;
+                // BUG-0578: итерация по nextPageCursor до пустого курсора. Первый запрос — без cursor.
+                int pageCount = 0;
+                const int MaxPages = 20;
+                HashSet<string> seenCursors = new HashSet<string>();
+                string nextCursor = "";
 
-                if (responseMessage.StatusCode == HttpStatusCode.OK)
+                while (true)
                 {
+                    if (pageCount > 0)
+                    {
+                        parametrs["cursor"] = nextCursor;
+                    }
+                    pageCount++;
+
+                    HttpResponseMessage responseMessage = CreatePublicQuery(parametrs, HttpMethod.Get, "/v5/market/instruments-info");
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage($"Securities error. category={category}, page={pageCount}: no http response", LogMessageType.Error);
+                        break;
+                    }
+                    using CancellationTokenSource cts = new CancellationTokenSource(HttpHeadTimeout);
+                    string response_msg = responseMessage.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult();
+
+                    // BUG-0578 постоянные page-логи: пагинация и любая обрезка должны быть видны в логе движка
+                    SendLogMessage($"Securities page category={category} http={(int)responseMessage.StatusCode} bytes={response_msg.Length} request_no={pageCount}", LogMessageType.System);
+
+                    if (responseMessage.StatusCode != HttpStatusCode.OK)
+                    {
+                        SendLogMessage($"Securities error. category={category}, page={pageCount}. Code: {responseMessage.StatusCode} || msg: {response_msg}", LogMessageType.Error);
+                        break;
+                    }
+
                     ByBitDataResponse<ListSymbols> responseSymbols = JsonConvert.DeserializeObject<ByBitDataResponse<ListSymbols>>(response_msg);
-
-                    if (responseSymbols != null
-                        && responseSymbols.retCode == "0"
-                        && responseSymbols.retMsg == "OK")
+                    if (responseSymbols == null)
                     {
-                        ConvertSecurities(responseSymbols, category);
+                        SendLogMessage($"Securities error. category={category}, page={pageCount}: response body is not a valid envelope", LogMessageType.Error);
+                        break;
                     }
-                    else
+                    if (responseSymbols.retCode != "0" || responseSymbols.retMsg != "OK")
                     {
-                        SendLogMessage($"Securities downloading error. Code: {responseSymbols.retCode}\n"
+                        SendLogMessage($"Securities downloading error. category={category}, page={pageCount}. Code: {responseSymbols.retCode}\n"
                             + $"Message: {responseSymbols.retMsg}", LogMessageType.Error);
+                        break;
                     }
+                    if (responseSymbols.result == null || responseSymbols.result.list == null)
+                    {
+                        SendLogMessage($"Securities error. category={category}, page={pageCount}: result is null or list is null in envelope", LogMessageType.Error);
+                        break;
+                    }
+
+                    string pageCursorRaw = responseSymbols.result.nextPageCursor;
+                    string pageCursor = pageCursorRaw ?? "";
+                    string cursorState = pageCursorRaw == null
+                        ? "NULL"
+                        : pageCursor.Length == 0 ? "EMPTY" : $"NONEMPTY len={pageCursorRaw.Length}";
+                    SendLogMessage($"Securities page category={category} request_no={pageCount} list_count={responseSymbols.result.list.Count} cursor={cursorState}", LogMessageType.System);
+
+                    if (pageCursor.Length > 0 && seenCursors.Contains(pageCursor))
+                    {
+                        SendLogMessage($"Securities pagination error. category={category}: API repeated cursor at page={pageCount}. Duplicate page not loaded, loaded pages kept", LogMessageType.Error);
+                        break;
+                    }
+
+                    ConvertSecurities(responseSymbols, category);
+
+                    SendLogMessage($"Securities page category={category} request_no={pageCount} added, total_loaded={_securities.Count}", LogMessageType.System);
+
+                    if (pageCursor.Length == 0)
+                    {
+                        break;
+                    }
+                    if (pageCount >= MaxPages)
+                    {
+                        SendLogMessage($"Securities pagination error. category={category}: page cap {MaxPages} reached, cursor still set. Loaded pages kept", LogMessageType.Error);
+                        break;
+                    }
+                    seenCursors.Add(pageCursor);
+                    nextCursor = pageCursor;
                 }
-                else
-                {
-                    SendLogMessage($"Securities error. Code: {responseMessage.StatusCode} || msg: {response_msg}", LogMessageType.Error);
-                }
+
+                SendLogMessage($"Securities category={category}: pages={pageCount}, total_loaded={_securities.Count}", LogMessageType.System);
             }
             catch (Exception ex)
             {
@@ -170,12 +318,43 @@ namespace OsEngine.Market.Servers.BybitData
         {
             try
             {
-                for (int i = 0; i < symbols.result.list.Count - 1; i++)
+                int fixedTrading = 0;   // FIX-0578
+                int fixedAdded = 0;     // FIX-0578
+                int fixedSkipped = 0;   // FIX-0578
+                int fixedVisited = 0;   // FIX-0578: real loop iterations, not list.Count echo
+                int fixedStepPrice = 0; // FIX-0578: real non-zero step counts on added securities
+                int fixedStepCost = 0;  // FIX-0578
+                int fixedStepVol = 0;   // FIX-0578
+                List<string> fixedSkipLoges = new List<string>(); // FIX-0578: emitted after the loop (bulk-skip spam guard)
+
+                // FIX-0578: was "Count - 1" — the last instrument of every category was dropped
+                for (int i = 0; i < symbols.result.list.Count; i++)
                 {
                     Symbol oneSec = symbols.result.list[i];
+                    fixedVisited++;
 
                     if (oneSec.status.ToLower() == "trading")
                     {
+                        fixedTrading++;
+
+                        // FIX-0578 (M1): nested filter objects can be null and step strings can be
+                        // empty or malformed. Bad data must skip THIS symbol with its name logged and
+                        // continue the loop: the outer try/catch would abort the whole category.
+                        // qtyStep absent (spot) falls back to basePrecision; qtyStep present but empty is bad data, no fallback (by TZ).
+                        string tickSize = oneSec.priceFilter?.tickSize;
+                        string qtyStep = oneSec.lotSizeFilter?.qtyStep;
+                        string basePrecision = oneSec.lotSizeFilter?.basePrecision;
+
+                        bool tickOk = TryParseStep(tickSize, out decimal priceStep);
+                        bool volOk = TryParseStep(qtyStep != null ? qtyStep : basePrecision, out decimal volumeStep);
+
+                        if (!tickOk || !volOk)
+                        {
+                            fixedSkipped++;
+                            fixedSkipLoges.Add($"FIX-0578 skip {oneSec.symbol}: tickSize={FmtStep(tickSize)} qtyStep={FmtStep(qtyStep)} basePrecision={FmtStep(basePrecision)}");
+                            continue;
+                        }
+
                         Security security = new Security();
                         security.NameFull = oneSec.symbol;
 
@@ -221,20 +400,68 @@ namespace OsEngine.Market.Servers.BybitData
                             security.NameClass = oneSec.contractType;
                         }
 
-                        security.PriceStep = 0;
-                        security.PriceStepCost = 0;
+                        // FIX-0578: real steps from instruments-info (was hardcoded 0, VolumeStep unset).
+                        // Linear contract in OsEngine is 1 base unit (Lot=1), so one price step costs one tickSize.
+                        security.PriceStep = priceStep;
+                        security.PriceStepCost = priceStep;
+                        security.VolumeStep = volumeStep;
                         security.State = SecurityStateType.Activ;
                         security.Exchange = ServerType.Bybit.ToString();
                         security.Lot = 1;
 
+                        if (!_knownSecurityKeys.Add(SecurityKey(security)))
+                        {
+                            continue; // дубль из предыдущего цикла загрузки
+                        }
+
                         _securities.Add(security);
+                        fixedAdded++;
+                        fixedStepPrice += security.PriceStep > 0 ? 1 : 0;
+                        fixedStepCost += security.PriceStepCost > 0 ? 1 : 0;
+                        fixedStepVol += security.VolumeStep > 0 ? 1 : 0;
                     }
                 }
+
+                // FIX-0578: skip log entries are emitted after the loop — N bad symbols must not spam mid-loop
+                for (int s = 0; s < fixedSkipLoges.Count; s++)
+                {
+                    SendLogMessage(fixedSkipLoges[s], LogMessageType.System);
+                }
+
+                // FIX-0578: retest-readable evidence per category — visited is the real iteration counter (off-by-one gone)
+                SendLogMessage($"FIX-0578 counters category={category} list.Count={symbols.result.list.Count} visited={fixedVisited} trading={fixedTrading} added={fixedAdded} skipped={fixedSkipped}",
+                    LogMessageType.System);
+                // FIX-0578: step counts read back from Security fields of added securities (real, not the added counter)
+                SendLogMessage($"FIX-0578 steps category={category} priceStep_nonzero={fixedStepPrice} priceStepCost_nonzero={fixedStepCost} volumeStep_nonzero={fixedStepVol}",
+                    LogMessageType.System);
             }
             catch (Exception ex)
             {
                 SendLogMessage($"Securities convert error. {ex.Message} {ex.StackTrace}", LogMessageType.Error);
             }
+        }
+
+        // FIX-0578: Bybit returns steps as strings; missing/empty/zero/malformed => false (caller skips the symbol with its name logged)
+        private static bool TryParseStep(string value, out decimal step)
+        {
+            step = 0;
+            return decimal.TryParse(value, System.Globalization.NumberStyles.Float,
+                       System.Globalization.CultureInfo.InvariantCulture, out step)
+                && step > 0;
+        }
+
+        // FIX-0578: distinguishes absent key from empty string in skip logs
+        private static string FmtStep(string value)
+        {
+            if (value == null)
+            {
+                return "<absent>";
+            }
+            if (value.Length == 0)
+            {
+                return "''";
+            }
+            return "'" + value + "'";
         }
 
         public event Action<List<Security>> SecurityEvent;
@@ -254,7 +481,7 @@ namespace OsEngine.Market.Servers.BybitData
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
 
@@ -297,7 +524,15 @@ namespace OsEngine.Market.Servers.BybitData
                 {
                     HttpResponseMessage responseMessage = RequestCandleHistoryWithRetries(parametrs, "/v5/market/kline");
 
-                    string response_msg = responseMessage.Content.ReadAsStringAsync().Result;
+                    if (responseMessage == null)
+                    {
+                        // A cut page must not look like a complete load: kept candles are a partial series.
+                        SendLogMessage($"Candle History error. No http response. symbol={security.Name}. Series truncated, loaded pages kept", LogMessageType.Error);
+                        break;
+                    }
+
+                    using CancellationTokenSource cts = new CancellationTokenSource(HttpHeadTimeout);
+                    string response_msg = responseMessage.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult();
 
                     if (responseMessage.StatusCode != HttpStatusCode.OK)
                     {
@@ -351,7 +586,15 @@ namespace OsEngine.Market.Servers.BybitData
             for (int i = 0; i < 3; i++)
             {
                 responseMessage = CreatePublicQuery(parameters, HttpMethod.Get, "/v5/market/kline");
-                string response_msg = responseMessage.Content.ReadAsStringAsync().Result;
+
+                if (responseMessage == null)
+                {
+                    // Timeout or gate refusal, already logged by CreatePublicQuery. Not a rate-limit 10006: no retry sleep.
+                    break;
+                }
+
+                using CancellationTokenSource cts = new CancellationTokenSource(HttpHeadTimeout);
+                string response_msg = responseMessage.Content.ReadAsStringAsync(cts.Token).GetAwaiter().GetResult();
 
                 if (responseMessage.Content != null
                     && !response_msg.Contains("\"retCode\":10006"))
@@ -436,8 +679,13 @@ namespace OsEngine.Market.Servers.BybitData
                 secGroup = "trading/";
             }
 
+            string runDir = null;
+
             try
             {
+                runDir = TempRoot + "run_" + Path.GetRandomFileName() + @"\";
+                Directory.CreateDirectory(runDir);
+
                 (List<string> archivesNames, DateTime earliest, DateTime latest) = ParseFilesByDate($"{_mainFtpUrl}{secGroup}{security.NameFull}/", startTime, endTime);
 
                 if (archivesNames != null && (earliest != DateTime.MinValue || latest != DateTime.MinValue))
@@ -473,19 +721,50 @@ namespace OsEngine.Market.Servers.BybitData
                 {
                     string archivePath = $"{_mainFtpUrl}{secGroup}{security.NameFull}/{archivesNames[i]}";
 
-                    string gzipArchivePath = DownloadGZipArchive(archivePath);
+                    string gzipArchivePath = DownloadGZipArchive(archivePath, runDir);
 
                     if (gzipArchivePath != null)
                     {
-                        string csvFilePath = GetSCVFileFromArchive(gzipArchivePath);
+                        string csvFilePath = GetSCVFileFromArchive(gzipArchivePath, runDir);
+
+                        if (csvFilePath == null)
+                        {
+                            SendLogMessage("Trades data downloading error: csv file path was null", LogMessageType.Error);
+                            continue;
+                        }
 
                         trades.AddRange(ParseCsvFileToTrades(csvFilePath, security));
 
                         SendLogMessage($"Load data. File: " + archivesNames[i], LogMessageType.System);
+
+                        // B2 review-20261109-001: own files die per archive — temp peak O(1 archive), not O(range)
+                        try
+                        {
+                            if (File.Exists(gzipArchivePath))
+                            {
+                                File.Delete(gzipArchivePath);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SendLogMessage("Per-archive gz cleanup skipped: " + ex.Message, LogMessageType.System);
+                        }
+
+                        try
+                        {
+                            if (File.Exists(csvFilePath))
+                            {
+                                File.Delete(csvFilePath);
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SendLogMessage("Per-archive csv cleanup skipped: " + ex.Message, LogMessageType.System);
+                        }
                     }
                     else
                     {
-                        SendLogMessage($"No data. File: " + archivesNames[i], LogMessageType.System);
+                        SendLogMessage($"No data. File: " + archivesNames[i], LogMessageType.Error);
                     }
                 }
 
@@ -503,25 +782,47 @@ namespace OsEngine.Market.Servers.BybitData
                 SendLogMessage($"Trades data downloading error: {error}", LogMessageType.Error);
                 return null;
             }
+            finally
+            {
+                // insurance cleanup: per-archive deletes cover the normal path; this runs on exception, null-returns and empty result
+                if (runDir != null)
+                {
+                    try
+                    {
+                        Directory.Delete(runDir, true);
+                    }
+                    catch (IOException ex)
+                    {
+                        SendLogMessage("Run temp folder cleanup failed (file busy): " + Path.GetFileName(runDir) + " " + ex.Message, LogMessageType.System);
+                    }
+                    catch (Exception ex)
+                    {
+                        SendLogMessage("Run temp folder cleanup error: " + ex, LogMessageType.Error);
+                    }
+                }
+            }
         }
 
-        private string DownloadGZipArchive(string path)
+        private string DownloadGZipArchive(string path, string runDir)
         {
             try
             {
-                string tempGzipPath = @"Data\Temp\ByBitDataTempFiles\" + Path.GetRandomFileName();
+                string tempGzipPath = runDir + Path.GetRandomFileName();
 
                 ConfigureHttpClientForFile();
 
-                using (HttpResponseMessage response = _httpClient.GetAsync(path).GetAwaiter().GetResult())
+                // One cap covers headers through body end. A cut transfer leaves a partial gz in runDir; the caller skips the day, the purge removes the file.
+                using CancellationTokenSource cts = new CancellationTokenSource(DownloadTimeout);
+
+                using (HttpResponseMessage response = _httpClient.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cts.Token).GetAwaiter().GetResult())
                 {
                     response.EnsureSuccessStatusCode();
 
-                    using (Stream contentStream = response.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+                    using (Stream contentStream = response.Content.ReadAsStreamAsync(cts.Token).GetAwaiter().GetResult())
 
                     using (FileStream fileStream = new FileStream(tempGzipPath, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
-                        contentStream.CopyTo(fileStream);
+                        contentStream.CopyToAsync(fileStream, 81920, cts.Token).GetAwaiter().GetResult();
                     }
                 }
 
@@ -529,35 +830,31 @@ namespace OsEngine.Market.Servers.BybitData
             }
             catch (Exception ex)
             {
-                SendLogMessage("Сouldn't upload zip archive.\n" + ex, LogMessageType.Error);
+                SendLogMessage($"Couldn't upload zip archive. File: {Path.GetFileName(path)}\n" + ex, LogMessageType.Error);
                 return null;
             }
         }
 
-        private string GetSCVFileFromArchive(string tempGzipPath)
+        private string GetSCVFileFromArchive(string tempGzipPath, string runDir)
         {
-            string extractPath = @"Data\Temp\ByBitDataTempFiles\";
+            ExtractGZip(tempGzipPath, runDir);
 
-            ExtractGZip(tempGzipPath, extractPath);
+            // known deterministic path — never enumerate the folder (a leftover from another run must not be read)
+            string csvFilePath = runDir + Path.GetFileName(tempGzipPath) + ".csv";
 
-            // search first CSV file in archive
-            string[] csvFiles = Directory.GetFiles(extractPath, "*.csv");
-
-            if (csvFiles.Length == 0)
+            if (!File.Exists(csvFilePath) || new FileInfo(csvFilePath).Length == 0)
             {
                 SendLogMessage("The CSV file was not found in the archive", LogMessageType.Error);
                 return null;
             }
-            else
-            {
-                string csvFilePath = csvFiles[0];
-                return csvFilePath;
-            }
+
+            return csvFilePath;
         }
 
         public void ExtractGZip(string gzPath, string extractPath)
         {
-            string csvFilePath = extractPath + "temp.csv";
+            // csv name is derived from the archive — caller knows the path without enumerating the folder
+            string csvFilePath = extractPath + Path.GetFileName(gzPath) + ".csv";
 
             try
             {
@@ -568,11 +865,34 @@ namespace OsEngine.Market.Servers.BybitData
                     decompressionStream.CopyTo(decompressedFileStream);
                 }
             }
-            catch (InvalidDataException ex)
+            catch (Exception ex)
             {
                 SendLogMessage($"Couldn't extract archive\n" + ex, LogMessageType.Error);
 
-                File.Delete(gzPath);
+                // remove gz and the partial csv BEFORE the caller checks it; a throw here must not kill the run
+                try
+                {
+                    if (File.Exists(gzPath))
+                    {
+                        File.Delete(gzPath);
+                    }
+                }
+                catch (Exception deleteError)
+                {
+                    SendLogMessage("Couldn't delete broken archive: " + deleteError.Message, LogMessageType.System);
+                }
+
+                try
+                {
+                    if (File.Exists(csvFilePath))
+                    {
+                        File.Delete(csvFilePath);
+                    }
+                }
+                catch (Exception deleteError)
+                {
+                    SendLogMessage("Couldn't delete partial csv after extraction failure: " + deleteError.Message, LogMessageType.System);
+                }
             }
         }
 
@@ -580,7 +900,18 @@ namespace OsEngine.Market.Servers.BybitData
         {
             ConfigureHttpClientForString();
 
-            string html = _httpClient.GetStringAsync(url).Result;
+            // Throw propagates to GetTickDataToSecurity: it logs and purges runDir in finally.
+            string html;
+            try
+            {
+                using CancellationTokenSource cts = new CancellationTokenSource(HttpHeadTimeout);
+                html = _httpClient.GetStringAsync(url, cts.Token).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage($"directory listing failed/timed out: {url} {ex.Message}", LogMessageType.Error);
+                throw;
+            }
 
             Regex regex = new Regex(@"<a href=""([^""]+)"">([^<]+)</a>");
             MatchCollection matches = regex.Matches(html);
@@ -668,16 +999,36 @@ namespace OsEngine.Market.Servers.BybitData
 
             string[] lines = File.ReadAllLines(csvFilePath);
 
+            int skippedTradesLines = 0;
+            bool firstSkipLogged = false;
+
             for (int i = 0; i < lines.Length; i++)
             {
+                if (lines[i].Trim().Length == 0)
+                    continue;
+
                 if (char.IsLetter(lines[i][0]))
                     continue;
 
                 string[] tradeParts = lines[i].Split(',', StringSplitOptions.RemoveEmptyEntries);
 
+                bool isSpot = security.SecurityType == SecurityType.CurrencyPair;
+
+                // short row would IndexOutOfRange below — skip with one log per file + counter
+                if ((isSpot && tradeParts.Length < 5) || (!isSpot && tradeParts.Length < 7))
+                {
+                    skippedTradesLines++;
+                    if (!firstSkipLogged)
+                    {
+                        SendLogMessage($"Skipping malformed trade line #{i} in {Path.GetFileName(csvFilePath)}", LogMessageType.Error);
+                        firstSkipLogged = true;
+                    }
+                    continue;
+                }
+
                 Trade trade = new Trade();
 
-                if (security.SecurityType == SecurityType.CurrencyPair)
+                if (isSpot)
                 {
                     string newId = DateTime.UtcNow.Ticks.ToString();
 
@@ -703,16 +1054,12 @@ namespace OsEngine.Market.Servers.BybitData
                 trades.Add(trade);
             }
 
-            string[] files = Directory.GetFiles(@"Data\Temp\ByBitDataTempFiles\");
-
-            if (files.Length > 0)
+            if (skippedTradesLines > 0)
             {
-                for (int i = 0; i < files.Length; i++)
-                {
-                    File.Delete(files[i]);
-                }
+                SendLogMessage($"Skipped {skippedTradesLines} malformed/short trade lines in {Path.GetFileName(csvFilePath)}", LogMessageType.System);
             }
 
+            // no folder cleanup here — own files are deleted per archive by the caller, run-folder finally is insurance
             return trades;
         }
 
@@ -729,13 +1076,24 @@ namespace OsEngine.Market.Servers.BybitData
 
         private string _restUrl = "https://api.bybit.com";
 
-        private string _httpClientLocker = "httpClientLocker";
+        // bug-0654: static turnstile for rate gate (was interned literal shared with Bybit; split in PR1, process-wide per class kept).
+        private static readonly object _httpClientLocker = new object();
 
         private HttpResponseMessage CreatePublicQuery(Dictionary<string, object> parameters, HttpMethod httpMethod, string uri)
         {
+            bool gatePassed;
+
             lock (_httpClientLocker)
             {
-                _rateGate.WaitToProceed();
+                // Bounded wait: _httpClientLocker is process-wide, an unbounded gate wait would block every caller.
+                gatePassed = _rateGate.WaitToProceed(GateTimeout);
+            }
+
+            if (!gatePassed)
+            {
+                // A gate timeout is not a rate-limit echo: single refusal upward, no retry loop.
+                SendLogMessage($"CreatePublicQuery: rate gate timeout {(int)GateTimeout.TotalMilliseconds}ms, request dropped. {uri}", LogMessageType.Error);
+                return null;
             }
 
             try
@@ -743,7 +1101,9 @@ namespace OsEngine.Market.Servers.BybitData
                 string jsonPayload = parameters.Count > 0 ? GenerateQueryString(parameters) : "";
 
                 HttpRequestMessage request = new HttpRequestMessage(httpMethod, _restUrl + uri + $"?{jsonPayload}");
-                HttpResponseMessage response = _httpClient?.SendAsync(request).Result;
+
+                using CancellationTokenSource cts = new CancellationTokenSource(HttpHeadTimeout);
+                HttpResponseMessage response = _httpClient?.SendAsync(request, cts.Token).GetAwaiter().GetResult();
 
                 if (response == null)
                 {
@@ -823,7 +1183,29 @@ namespace OsEngine.Market.Servers.BybitData
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            // ctor purge logs before AServer wires the event (registration happens after ctor) — guard like AServer.SendLogMessage
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "BybitData";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

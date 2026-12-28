@@ -163,6 +163,23 @@ namespace OsEngine.Market.Servers
         {
             set
             {
+                // One-time constructor seam: re-entry corrupts the parameter layout and double-starts workers.
+                if (_serverIsCreated)
+                {
+                    if (ReferenceEquals(value, _serverRealization))
+                    {
+                        SendLogMessage("ServerRealization is a one-time constructor seam. The same realization was set again on a created server, ignored. Server: " + ServerNameUnique, LogMessageType.Warning);
+                        return;
+                    }
+                    SendLogMessage("ServerRealization is a one-time constructor seam. Replacing the realization on a created server corrupts its state, recreate the server instead. Server: " + ServerNameUnique, LogMessageType.Error);
+                    throw new InvalidOperationException("AServer.ServerRealization is a one-time constructor seam, it cannot be re-assigned on a created server. Recreate the server to change the realization.");
+                }
+
+                if (value == null)
+                {
+                    throw new ArgumentNullException(nameof(value));
+                }
+
                 _serverConnectStatus = ServerConnectStatus.Disconnect;
                 _serverRealization = value;
                 _serverRealization.NewTradesEvent += ServerRealization_NewTradesEvent;
@@ -294,8 +311,6 @@ namespace OsEngine.Market.Servers
                 Log.Listen(this);
 
                 _serverStatusNeed = ServerConnectStatus.Disconnect;
-
-                _loadDataLocker = "lockerData_" + ServerType.ToString();
 
                 Task task1 = new Task(PrimeThreadArea);
                 task1.Start();
@@ -699,15 +714,82 @@ namespace OsEngine.Market.Servers
             return newParam;
         }
 
+#if DEBUG
+        /// <summary>
+        /// test seam, DEBUG-only: вызывается в SaveParam непосредственно перед Encrypt параметра Password (BUG-0167 T7)
+        /// </summary>
+        public static Action TestHookBeforePasswordEncrypt;
+#endif
+
+        // Leaf lock serializing SaveParam writers. Only file IO and Encrypt run inside, no UI.
+        private readonly object _paramsSaveLock = new object();
+
         /// <summary>
         /// save parameters
         /// </summary>
         private void SaveParam()
         {
+            // Serialized by _paramsSaveLock and atomic: a unique temp file replaces the target only on success.
+            string filePath = @"Engine\" + ServerNameUnique + @"Params.txt";
+            List<string> deferredLogs = new List<string>();
+
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + ServerNameUnique + @"Params.txt", false)
-                    )
+                bool encryptionActive = false;
+                for (int i = 0; i < ServerParameters.Count; i++)
+                {
+                    if (ServerParameters[i].Type == ServerParameterType.Password
+                        && ServerEncryptionMaster.GetStatus() == ServerEncryptionStatus.Encrypted)
+                    {
+                        encryptionActive = true;
+                        break;
+                    }
+                }
+
+                bool keyBlocked = false;
+                if (encryptionActive && ServerEncryptionMaster.IsUnlocked == false)
+                {
+                    // RequestUnlock can jump to the UI thread; the key prompt must stay outside the lock
+                    ServerEncryptionMaster.RequestUnlock();
+                    if (ServerEncryptionMaster.IsUnlocked == false)
+                    {
+                        // шифрование включено, но пароль не введён. Не перезаписываем файл открытыми значениями
+                        deferredLogs.Add("Encryption is enabled, but master password is not entered. Parameters are not saved. Server: " + ServerNameUnique);
+                        keyBlocked = true;
+                    }
+                }
+
+                if (keyBlocked == false)
+                {
+                    lock (_paramsSaveLock)
+                    {
+                        WriteEncryptedParams(filePath, deferredLogs);
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                // send to the log / отправить в лог
+                deferredLogs.Add(error.ToString());
+            }
+
+            FlushSaveParamLogs(deferredLogs);
+        }
+
+        // SaveParam critical section body, runs under _paramsSaveLock. Messages go to the deferred list.
+        private void WriteEncryptedParams(string filePath, List<string> deferredLogs)
+        {
+            string tempFilePath = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            bool committed = false;
+            // фолбэк Delete+Move: если и возврат копией не удался, .tmp — единственная копия данных, не чистить
+            bool tempIsOnlyCopy = false;
+
+            try
+            {
+                bool saveAborted = false;
+
+                using (FileStream stream = new FileStream(tempFilePath, FileMode.Create, FileAccess.Write))
+                using (StreamWriter writer = new StreamWriter(stream))
                 {
                     for (int i = 0; i < ServerParameters.Count; i++)
                     {
@@ -716,19 +798,30 @@ namespace OsEngine.Market.Servers
                         if (param.Type == ServerParameterType.Password
                             && ServerEncryptionMaster.GetStatus() == ServerEncryptionStatus.Encrypted)
                         {
-                            if (ServerEncryptionMaster.IsUnlocked == false)
-                            {
-                                ServerEncryptionMaster.RequestUnlock();
-                            }
-
+                            // key state is re-read under the lock: it may have dropped after the pre-lock prompt
                             if (ServerEncryptionMaster.IsUnlocked == false)
                             {
                                 // шифрование включено, но пароль не введён. Не перезаписываем файл открытыми значениями
-                                SendLogMessage("Encryption is enabled, but master password is not entered. Parameters are not saved. Server: " + ServerNameUnique, LogMessageType.Error);
-                                return;
+                                deferredLogs.Add("Encryption is enabled, but master password is not entered. Parameters are not saved. Server: " + ServerNameUnique);
+                                saveAborted = true;
+                                break;
                             }
 
+#if DEBUG
+                            // test seam, DEBUG-only: имитация падения ключа между проверкой IsUnlocked и Encrypt (BUG-0167 T7)
+                            TestHookBeforePasswordEncrypt?.Invoke();
+#endif
+
                             string encryptedValue = ServerEncryptionMaster.Encrypt(((ServerParameterPassword)param).Value);
+
+                            if (encryptedValue == null)
+                            {
+                                // ключ мог упасть между проверкой IsUnlocked и Encrypt: пустая шифрограмма молча теряла пароль
+                                deferredLogs.Add("Encryption failed, parameters are not saved. Server: " + ServerNameUnique);
+                                saveAborted = true;
+                                break;
+                            }
+
                             writer.WriteLine(param.Type + "^" + param.Name + "^" + encryptedValue);
                             continue;
                         }
@@ -736,13 +829,183 @@ namespace OsEngine.Market.Servers
                         writer.WriteLine(param.GetStringToSave());
                     }
 
-                    writer.Close();
+                    if (saveAborted == false)
+                    {
+                        writer.Flush();
+
+                        // сброс буферов ОС: на .tmp уже лежат полные данные до замены (BUG-0404)
+                        stream.Flush(true);
+                    }
+                }
+
+                if (saveAborted == false)
+                {
+                    if (File.Exists(filePath))
+                    {
+                        try
+                        {
+                            File.Replace(tempFilePath, filePath, null);
+                        }
+                        catch (Exception replaceError) when
+                        (
+                            replaceError is PlatformNotSupportedException
+                            || (replaceError is IOException
+                                && (System.Runtime.InteropServices.Marshal.GetHRForException(replaceError) & 0xFFFF) == 1)
+                        )
+                        {
+                            // Фолбэк томов без File.Replace (он документирован только для NTFS, ERROR_INVALID_FUNCTION):
+                            // база писала StreamWriter по любому тому, ломать там сейв — регрессия.
+                            // Delete+Move не атомарен — окно потери сознательный компромисс (BUG-0167, gap S-08).
+                            deferredLogs.Add("File.Replace unavailable, falling back to delete+move. Server: " + ServerNameUnique + ". " + replaceError.ToString());
+                            File.Delete(filePath);
+                            try
+                            {
+                                File.Move(tempFilePath, filePath);
+                            }
+                            catch (Exception moveError)
+                            {
+                                // цель уже удалена: в .tmp полные данные, вернём файл копией чтобы не остаться без него
+                                try
+                                {
+                                    File.Copy(tempFilePath, filePath);
+                                    deferredLogs.Add("File.Move after delete failed, file restored by copy. Server: " + ServerNameUnique + ". " + moveError.ToString());
+                                }
+                                catch (Exception copyError)
+                                {
+                                    tempIsOnlyCopy = true;
+                                    deferredLogs.Add("File.Move after delete failed, copy-back failed. Server: " + ServerNameUnique + ". " + copyError.ToString());
+                                }
+                                throw;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tempFilePath, filePath);
+                    }
+
+                    committed = true;
                 }
             }
-            catch (Exception)
+            finally
             {
-                // send to the log / отправить в лог
+                if (committed == false && tempIsOnlyCopy == false)
+                {
+                    try
+                    {
+                        if (File.Exists(tempFilePath))
+                        {
+                            try
+                            {
+                                File.Delete(tempFilePath);
+                            }
+                            catch (IOException)
+                            {
+                                // A scanner handle on a fresh temp file is usually released within milliseconds
+                                Thread.Sleep(100);
+                                File.Delete(tempFilePath);
+                            }
+                        }
+                    }
+                    catch (Exception cleanupError)
+                    {
+                        deferredLogs.Add(@"Cannot remove " + tempFilePath + @". " + cleanupError.ToString());
+                    }
+                }
             }
+        }
+
+        // Contract "SaveParam never throws": a throwing log subscriber must not escape the save call.
+        private void FlushSaveParamLogs(List<string> logs)
+        {
+            for (int i = 0; i < logs.Count; i++)
+            {
+                try
+                {
+                    SendLogMessage(logs[i], LogMessageType.Error);
+                }
+                catch (Exception logError)
+                {
+                    System.Diagnostics.Debug.WriteLine(logError.ToString());
+                }
+            }
+        }
+
+        /// <summary>
+        /// Delete stale orphaned Params.txt temp files from the given folder, return the deleted count.
+        /// The folder parameter is the test seam: callers pass the Engine folder explicitly.
+        /// </summary>
+        /// <param name="folder"> Folder holding the parameter files </param>
+        public static int SweepOrphanedParamTempFiles(string folder)
+        {
+            int deleted = 0;
+            List<string> deletedNames = new List<string>();
+            try
+            {
+                if (Directory.Exists(folder) == false)
+                {
+                    return 0;
+                }
+                foreach (string path in Directory.EnumerateFiles(folder, "*.tmp"))
+                {
+                    string name = Path.GetFileName(path);
+                    if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) == false
+                        || name.IndexOf("Params.txt.", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
+                    // A fresh temp may belong to a live neighbour writer, the ten-minute gate skips it silently
+                    if (DateTime.UtcNow - File.GetLastWriteTimeUtc(path) <= TimeSpan.FromMinutes(10))
+                    {
+                        continue;
+                    }
+                    string baseName = name.Substring(0, name.Length - ".tmp".Length);
+                    int guidDot = baseName.LastIndexOf('.');
+                    if (guidDot > 0 && baseName.Length - guidDot - 1 == 32 && IsLowerHexTail(baseName, guidDot + 1))
+                    {
+                        baseName = baseName.Substring(0, guidDot);
+                    }
+                    string target = Path.Combine(Path.GetDirectoryName(path), baseName);
+                    if (File.Exists(target) == false)
+                    {
+                        // A temp without target may be the only copy of the data, keep it and warn
+                        ServerMaster.SendNewLogMessage(OsLocalization.ConvertToLocString("Eng:Orphaned parameter temp file kept, target is absent_Ru:Осиротевший временный файл параметров оставлен, цель отсутствует_") + " " + name, LogMessageType.Warning);
+                        continue;
+                    }
+                    try
+                    {
+                        File.Delete(path);
+                        deleted++;
+                        deletedNames.Add(name);
+                    }
+                    catch (Exception deleteError) when (deleteError is IOException || deleteError is UnauthorizedAccessException)
+                    {
+                        ServerMaster.SendNewLogMessage(OsLocalization.ConvertToLocString("Eng:Cannot remove orphaned parameter temp file_Ru:Не удалось удалить осиротевший временный файл параметров_") + " " + name, LogMessageType.Warning);
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+            if (deleted > 0)
+            {
+                ServerMaster.SendNewLogMessage(string.Format(OsLocalization.ConvertToLocString("Eng:Removed {0} orphaned parameter temp files_Ru:Удалено {0} осиротевших временных файлов параметров_"), deleted) + ": " + string.Join(", ", deletedNames), LogMessageType.System);
+            }
+            return deleted;
+        }
+
+        private static bool IsLowerHexTail(string text, int start)
+        {
+            for (int i = start; i < text.Length; i++)
+            {
+                char c = text[i];
+                if ((c < '0' || c > '9') && (c < 'a' || c > 'f'))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>
@@ -763,16 +1026,22 @@ namespace OsEngine.Market.Servers
             }
 
 
-            if (!File.Exists(@"Engine\" + ServerNameUnique + @"Params.txt"))
+            string paramsPath = @"Engine\" + ServerNameUnique + @"Params.txt";
+
+            if (!File.Exists(paramsPath))
             {
                 return param;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + ServerNameUnique + @"Params.txt"))
+                using (StreamReader reader = new StreamReader(paramsPath))
                 {
+                    int lineNo = 0;
+                    bool rowErrorLogged = false;
+
                     while (reader.EndOfStream == false)
                     {
+                        lineNo++;
                         string save = reader.ReadLine();
 
                         string[] saveAr = save.Split('^');
@@ -816,7 +1085,25 @@ namespace OsEngine.Market.Servers
                             continue;
                         }
 
-                        oldParam.LoadFromStr(save);
+                        try
+                        {
+                            oldParam.LoadFromStr(save);
+                        }
+                        catch (Exception error)
+                        {
+                            // A broken row must not abort the scan; the parameters below it are still valid
+                            if (rowErrorLogged == false)
+                            {
+                                // one row error per read caps log volume when the file is rescanned per parameter
+                                rowErrorLogged = true;
+                                string rowErrorMessage = "Server parameters file " + paramsPath + ", line " + lineNo + ", type " + saveAr[0] + ", skipped. " + error.ToString();
+                                SendLogMessage(rowErrorMessage, LogMessageType.Error);
+                                // per-server log listeners attach after construction; the master channel is always live
+                                ServerMaster.SendNewLogMessage(ServerNameUnique + ": " + rowErrorMessage, LogMessageType.Error);
+                            }
+
+                            continue;
+                        }
 
                         if (oldParam.Name == param.Name &&
                             oldParam.Type == param.Type)
@@ -835,7 +1122,7 @@ namespace OsEngine.Market.Servers
             }
             catch (Exception error)
             {
-                SendLogMessage(error.ToString(), LogMessageType.Error);
+                SendLogMessage("Failed to read server parameters file " + paramsPath + ". " + error.ToString(), LogMessageType.Error);
             }
             return param;
         }
@@ -994,10 +1281,7 @@ namespace OsEngine.Market.Servers
         /// </summary>
         public void StartServer()
         {
-            if (UserWantsConnect != null)
-            {
-                UserWantsConnect();
-            }
+                UserWantsConnect?.Invoke();
 
             if (_serverStatusNeed == ServerConnectStatus.Connect)
             {
@@ -1014,10 +1298,77 @@ namespace OsEngine.Market.Servers
         /// </summary>
         public void StopServer()
         {
-            if (UserWantsDisconnect != null)
+            // bug-0809: before the change the stop was indistinguishable from an emergency disconnect
+            // (branch B logs Message9 in System only, Error is not emitted at all). The caller is logged
+            // before the flag, so that the test cycle, the UI and the MCP stop are told apart.
+            // skipFrames = 1 removes only StopServer itself, frame[0] is the direct caller
+            //
+            // bug-0809 (F1): the whole new logging runs under try. StopServer logged nothing before
+            // this change, so a throwing LogMessageEvent subscriber here would be a new failure mode:
+            // its exception would skip the flag write below and break the ServerMaster.AbortAll loop.
+            // Observability must never break the stop itself.
+            try
             {
-                UserWantsDisconnect();
+                string callerFrames = "<unavailable>";
+
+                try
+                {
+                    System.Diagnostics.StackTrace trace = new System.Diagnostics.StackTrace(1, false);
+
+                    System.Diagnostics.StackFrame[] frames = trace.GetFrames();
+
+                    if (trace.FrameCount != 0 && frames != null)
+                    {
+                        System.Text.StringBuilder callerBuilder = new System.Text.StringBuilder();
+
+                        for (int i = 0; i < frames.Length && i < 4; i++)
+                        {
+                            System.Reflection.MethodBase method = frames[i].GetMethod();
+
+                            if (method == null)
+                            {
+                                continue;
+                            }
+
+                            if (callerBuilder.Length != 0)
+                            {
+                                callerBuilder.Append(" -> ");
+                            }
+
+                            callerBuilder.Append(method.DeclaringType == null
+                                ? method.Name
+                                : method.DeclaringType.FullName + "." + method.Name);
+                        }
+
+                        if (callerBuilder.Length != 0)
+                        {
+                            callerFrames = callerBuilder.ToString();
+                        }
+                    }
+                }
+                catch (Exception error)
+                {
+                    // bug-0809: describing the caller must not break the stop, the exception goes into the line
+                    callerFrames = "<unavailable: " + error.GetType().Name + ">";
+                }
+
+                SendLogMessage("[StopServer] caller: " + callerFrames, LogMessageType.System);
+
+                if (ServerStatus == ServerConnectStatus.Connect || _subscribeSecurities.Count > 0)
+                {
+                    // Every StopServer call is intentional. Warning records the live stop without claiming a defect.
+                    SendLogMessage("[StopServer] intentional stop while connected/subscribed (status=" + ServerStatus
+                        + ", subscriptions=" + _subscribeSecurities.Count + ")", LogMessageType.Warning);
+                }
             }
+            catch (Exception error)
+            {
+                // bug-0809 (F1): the logging channel itself threw (subscriber of LogMessageEvent).
+                // Re-logging through the same channel is not safe, Trace is non-throwing. The stop continues.
+                System.Diagnostics.Trace.WriteLine("bug-0809 StopServer: stop logging skipped, stop continues. " + error);
+            }
+
+                UserWantsDisconnect?.Invoke();
             _serverStatusNeed = ServerConnectStatus.Disconnect;
         }
 
@@ -1048,10 +1399,7 @@ namespace OsEngine.Market.Servers
                     _serverConnectStatus = value;
                     SendLogMessage(_serverConnectStatus + " " + OsLocalization.Market.Message7, LogMessageType.Connect);
 
-                    if (ConnectStatusChangeEvent != null)
-                    {
-                        ConnectStatusChangeEvent(_serverConnectStatus.ToString());
-                    }
+                        ConnectStatusChangeEvent?.Invoke(_serverConnectStatus.ToString());
                 }
             }
         }
@@ -1242,10 +1590,7 @@ namespace OsEngine.Market.Servers
 
             ServerStatus = ServerConnectStatus.Disconnect;
 
-            if (NeedToReconnectEvent != null)
-            {
-                NeedToReconnectEvent();
-            }
+                NeedToReconnectEvent?.Invoke();
         }
 
         /// <summary>
@@ -1348,10 +1693,7 @@ namespace OsEngine.Market.Servers
 
                         if (_isNonTradingPeriodNow)
                         {
-                            if (ConnectStatusChangeEvent != null)
-                            {
-                                ConnectStatusChangeEvent(_serverConnectStatus.ToString());
-                            }
+                                ConnectStatusChangeEvent?.Invoke(_serverConnectStatus.ToString());
 
                             LastStartServerTime = DateTime.Now;
                             SendLogMessage(OsLocalization.Market.Message104, LogMessageType.System);
@@ -1387,6 +1729,11 @@ namespace OsEngine.Market.Servers
                             ServerRealization.Connect(null);
                         }
 
+                        // bug-0176 (#99): отмены, отправленные до обрыва, более не действительны.
+                        // Без сброса подавления NumberOfCalls молчаливый MUTED навсегда запрещает
+                        // переотправлять отмену по ордерам, оставшимся Active после реконнекта
+                        ResetCancelSuppressionAfterReconnect();
+
                         LastStartServerTime = DateTime.Now;
 
                         if (NeedToReconnectEvent != null)
@@ -1402,6 +1749,13 @@ namespace OsEngine.Market.Servers
                     if (ServerRealization.ServerStatus == ServerConnectStatus.Connect
                         && _serverStatusNeed == ServerConnectStatus.Disconnect)
                     {
+                        if (_subscribeSecurities.Count > 0)
+                        {
+                            // The gate allows only an intentional stop. Warning keeps it visible without claiming a defect.
+                            SendLogMessage("[StopServer] stop accepted with " + _subscribeSecurities.Count
+                                + " active subscriptions: no auto-reconnect until StartServer", LogMessageType.Warning);
+                        }
+
                         SendLogMessage(OsLocalization.Market.Message9, LogMessageType.System);
                         ServerRealization.Dispose();
                         DeleteCandleManager();
@@ -1428,13 +1782,26 @@ namespace OsEngine.Market.Servers
 
                     if (_securities == null || Securities.Count == 0)
                     {
-                        ServerRealization.GetSecurities();
+                        GetSecuritiesSerialized(true);
                     }
                 }
                 catch (Exception error)
                 {
                     SendLogMessage(OsLocalization.Market.Message11, LogMessageType.Error);
                     SendLogMessage(error.ToString(), LogMessageType.Error);
+
+                    // Воронка собирает ошибки всех коннекторов, цепочечная ошибка и здесь возможна.
+                    // Host на этом уровне неизвестен, поле машиностроки заполняется "-".
+                    if (TlsCertificateChainDiagnostics.IsCertificateChainFailure(error))
+                    {
+                        string chainCode = TlsCertificateChainDiagnostics.ClassifyChainFailure(null);
+                        string chainHuman = TlsCertificateChainDiagnostics.BuildHumanMessage(error, null);
+                        if (chainHuman != null)
+                        {
+                            SendLogMessage(chainHuman, LogMessageType.Error);
+                        }
+                        SendLogMessage(TlsCertificateChainDiagnostics.BuildMachineLine(chainCode, "-", "-", "-", null), LogMessageType.Error);
+                    }
                     ServerStatus = ServerConnectStatus.Disconnect;
 
                     try
@@ -1512,10 +1879,7 @@ namespace OsEngine.Market.Servers
         {
             try
             {
-                if (NeedToReconnectEvent != null)
-                {
-                    NeedToReconnectEvent();
-                }
+                    NeedToReconnectEvent?.Invoke();
             }
             catch (Exception ex)
             {
@@ -1527,8 +1891,40 @@ namespace OsEngine.Market.Servers
 
         #region Thread 2. Data forwarding operations
 
+        // Pause of a polling loop whose queues are empty. These loops used to call await Task.Delay(1) on every empty pass:
+        // a timer wake-up plus a thread pool work item about 500-1000 times per second per loop (~2000 wake-ups per second in
+        // total on Linux). The pause is 1 ms while the loop has work (more than 0.1 ms of work since the last pause) and grows
+        // to maxMs after a quiet period; data that arrives during the pause waits at most maxMs, then the loop drains the queues.
+        private sealed class IdleDelay
+        {
+            private readonly int _maxMs;
+            private int _emptyPasses;
+            private long _endTicks;
+
+            public IdleDelay(int maxMs)
+            {
+                _maxMs = maxMs;
+            }
+
+            public async Task Wait()
+            {
+                if (System.Diagnostics.Stopwatch.GetTimestamp() - _endTicks > System.Diagnostics.Stopwatch.Frequency / 10000)
+                {
+                    _emptyPasses = 0;
+                }
+
+                _emptyPasses++;
+
+                await Task.Delay(_emptyPasses < 20 ? 1 : _emptyPasses < 60 ? 2 : _maxMs);
+
+                _endTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+        }
+
         private async void HighPriorityDataThreadArea()
         {
+            IdleDelay idle = new IdleDelay(2);
+
             while (true)
             {
                 try
@@ -1554,10 +1950,7 @@ namespace OsEngine.Market.Servers
                         {
                             if (TestValue_CanSendOrdersUp)
                             {
-                                if (NewOrderIncomeEvent != null)
-                                {
-                                    NewOrderIncomeEvent(order);
-                                }
+                                NewOrderIncomeEvent?.Invoke(order);
 
                                 _ordersHub.SetOrderFromApi(order);
 
@@ -1582,10 +1975,7 @@ namespace OsEngine.Market.Servers
                             if (TestValue_CanSendOrdersUp
                                 && TestValue_CanSendMyTradesUp)
                             {
-                                if (NewMyTradeEvent != null)
-                                {
-                                    NewMyTradeEvent(myTrade);
-                                }
+                                    NewMyTradeEvent?.Invoke(myTrade);
 
                                 _ordersHub.SetMyTradeFromApi(myTrade);
 
@@ -1622,10 +2012,7 @@ namespace OsEngine.Market.Servers
 
                         while (_portfolioToSend.TryDequeue(out portfolio))
                         {
-                            if (PortfoliosChangeEvent != null)
-                            {
-                                PortfoliosChangeEvent(portfolio);
-                            }
+                                PortfoliosChangeEvent?.Invoke(portfolio);
                         }
                     }
 
@@ -1636,7 +2023,7 @@ namespace OsEngine.Market.Servers
                             return;
                         }
 
-                        await Task.Delay(1);
+                        await idle.Wait();
                     }
                 }
                 catch (Exception error)
@@ -1649,6 +2036,8 @@ namespace OsEngine.Market.Servers
 
         private async void MediumPriorityDataThreadArea()
         {
+            IdleDelay idle = new IdleDelay(3);
+
             while (true)
             {
                 try
@@ -1672,10 +2061,7 @@ namespace OsEngine.Market.Servers
                                 continue;
                             }
 
-                            if (NewTradeEvent != null)
-                            {
-                                NewTradeEvent(trades);
-                            }
+                                NewTradeEvent?.Invoke(trades);
 
                             if (_needToCheckDataFeedOnDisconnect != null
                                 && _needToCheckDataFeedOnDisconnect.Value)
@@ -1688,14 +2074,25 @@ namespace OsEngine.Market.Servers
 
                             if (_needToRemoveTradesFromMemory.Value == true && _allTrades != null)
                             {
-                                for (int i = 0; i < _allTrades.Length; i++)
+                                // Window swap must serialize with append and tick-load writers on this buffer.
+                                lock (_newTradesLocker)
                                 {
-                                    List<Trade> curTrades = _allTrades[i];
+                                    List<Trade>[] allTrades = _allTrades;
 
-                                    if (curTrades.Count > 100)
+                                    if (allTrades != null)
                                     {
-                                        curTrades = curTrades.GetRange(curTrades.Count - 101, 100);
-                                        _allTrades[i] = curTrades;
+                                        for (int i = 0; i < allTrades.Length; i++)
+                                        {
+                                            List<Trade> curTrades = allTrades[i];
+
+                                            if (curTrades == null
+                                                || curTrades.Count <= 100)
+                                            {
+                                                continue;
+                                            }
+
+                                            allTrades[i] = curTrades.GetRange(curTrades.Count - 100, 100);
+                                        }
                                     }
                                 }
                             }
@@ -1713,10 +2110,7 @@ namespace OsEngine.Market.Servers
                             {
                                 if (!_isNonTradingPeriodNow)
                                 {
-                                    if (NewMarketDepthEvent != null)
-                                    {
-                                        NewMarketDepthEvent(depth);
-                                    }
+                                        NewMarketDepthEvent?.Invoke(depth);
 
                                     if (_needToCheckDataFeedOnDisconnect != null
                                         && _needToCheckDataFeedOnDisconnect.Value)
@@ -1771,10 +2165,7 @@ namespace OsEngine.Market.Servers
                                         _securitiesFeedFlow.Enqueue(tradeTime);
                                     }
 
-                                    if (NewMarketDepthEvent != null)
-                                    {
-                                        NewMarketDepthEvent(list[i]);
-                                    }
+                                        NewMarketDepthEvent?.Invoke(list[i]);
                                 }
 
                                 SystemUsageAnalyzeMaster.MarketDepthClearingCount += 1;
@@ -1791,9 +2182,10 @@ namespace OsEngine.Market.Servers
                         {
                             if (_bidAskToSend.Count < 1000)
                             {
-                                if (!_isNonTradingPeriodNow && NewBidAskIncomeEvent != null)
+                                Action<decimal, decimal, Security> handler = NewBidAskIncomeEvent;
+                                if (!_isNonTradingPeriodNow && handler != null)
                                 {
-                                    NewBidAskIncomeEvent(bidAsk.Bid, bidAsk.Ask, bidAsk.Security);
+                                    handler(bidAsk.Bid, bidAsk.Ask, bidAsk.Security);
                                 }
                             }
                             else
@@ -1829,10 +2221,7 @@ namespace OsEngine.Market.Servers
                                 {
                                     if (_isNonTradingPeriodNow) break;
 
-                                    if (NewBidAskIncomeEvent != null)
-                                    {
-                                        NewBidAskIncomeEvent(list[i].Bid, list[i].Ask, list[i].Security);
-                                    }
+                                        NewBidAskIncomeEvent?.Invoke(list[i].Bid, list[i].Ask, list[i].Security);
                                 }
 
                                 SystemUsageAnalyzeMaster.BidAskClearingCount += 1;
@@ -1847,7 +2236,7 @@ namespace OsEngine.Market.Servers
                             return;
                         }
 
-                        await Task.Delay(1);
+                        await idle.Wait();
                     }
                 }
                 catch (Exception error)
@@ -1859,6 +2248,8 @@ namespace OsEngine.Market.Servers
 
         private async void LowPriorityDataThreadArea()
         {
+            IdleDelay idle = new IdleDelay(10);
+
             while (true)
             {
                 try
@@ -1877,10 +2268,7 @@ namespace OsEngine.Market.Servers
 
                         while (_securitiesToSend.TryDequeue(out security))
                         {
-                            if (SecuritiesChangeEvent != null)
-                            {
-                                SecuritiesChangeEvent(security);
-                            }
+                                SecuritiesChangeEvent?.Invoke(security);
                         }
                     }
                     if (!_newServerTime.IsEmpty)
@@ -1896,10 +2284,7 @@ namespace OsEngine.Market.Servers
 
                         if (time != DateTime.MinValue)
                         {
-                            if (TimeServerChangeEvent != null)
-                            {
-                                TimeServerChangeEvent(_serverTime);
-                            }
+                                TimeServerChangeEvent?.Invoke(_serverTime);
                         }
                     }
 
@@ -1911,10 +2296,7 @@ namespace OsEngine.Market.Servers
                         while (_candleSeriesToSend.TryDequeue(out series))
                         {
 
-                            if (NewCandleIncomeEvent != null)
-                            {
-                                NewCandleIncomeEvent(series);
-                            }
+                                NewCandleIncomeEvent?.Invoke(series);
                         }
                     }
 
@@ -1925,10 +2307,7 @@ namespace OsEngine.Market.Servers
 
                         while (_newsToSend.TryDequeue(out news))
                         {
-                            if (NewsEvent != null)
-                            {
-                                NewsEvent(news);
-                            }
+                                NewsEvent?.Invoke(news);
                         }
                     }
 
@@ -1976,10 +2355,7 @@ namespace OsEngine.Market.Servers
                             Funding data;
                             while (_fundingToSend.TryDequeue(out data))
                             {
-                                if (NewFundingEvent != null)
-                                {
-                                    NewFundingEvent(data);
-                                }
+                                    NewFundingEvent?.Invoke(data);
                             }
                         }
                         else
@@ -2000,10 +2376,7 @@ namespace OsEngine.Market.Servers
                             }
                             foreach (var val in lastData.Values)
                             {
-                                if (NewFundingEvent != null)
-                                {
-                                    NewFundingEvent(val);
-                                }
+                                    NewFundingEvent?.Invoke(val);
                             }
                         }
                     }
@@ -2016,10 +2389,7 @@ namespace OsEngine.Market.Servers
                             SecurityVolumes data;
                             while (_securityVolumesToSend.TryDequeue(out data))
                             {
-                                if (NewVolume24hUpdateEvent != null)
-                                {
-                                    NewVolume24hUpdateEvent(data);
-                                }
+                                    NewVolume24hUpdateEvent?.Invoke(data);
                             }
                         }
                         else
@@ -2040,10 +2410,7 @@ namespace OsEngine.Market.Servers
                             }
                             foreach (var val in lastData.Values)
                             {
-                                if (NewVolume24hUpdateEvent != null)
-                                {
-                                    NewVolume24hUpdateEvent(val);
-                                }
+                                    NewVolume24hUpdateEvent?.Invoke(val);
                             }
                         }
                     }
@@ -2055,7 +2422,7 @@ namespace OsEngine.Market.Servers
                             return;
                         }
 
-                        await Task.Delay(1);
+                        await idle.Wait();
                     }
                 }
                 catch (Exception error)
@@ -2265,6 +2632,11 @@ namespace OsEngine.Market.Servers
                     {
                         for (int i2 = 0; i2 < positions.Count; i2++)
                         {
+                            if (positions[i2] == null)
+                            {
+                                continue;
+                            }
+
                             curPortfolio.SetNewPosition(positions[i2]);
                         }
                     }
@@ -2296,12 +2668,48 @@ namespace OsEngine.Market.Servers
         }
         private List<Security> _securities = new List<Security>();
 
+        // Два замка со строгим порядком владения: загрузка-вход (_securitiesLoadLock) -> внутренние
+        // замки коннектора -> мерж (_securitiesMergeLock). Один замок (у 77d51805e) давал ABBA:
+        // коннекторы рейзят SecurityEvent транзитивно из-под СВОЕГО лока (TInvestServer
+        // _getSecuritiesLocker :769/:775 -> SendCurrentSecurities :963) — ReloadSecurities держит
+        // движковый замок и ждёт коннекторный, а тред Connect self-call (:2817, без входа через
+        // AServer) держит коннекторный и ждёт движковый; RateGate.WaitToProceed() = Timeout.Infinite
+        // парит Prime-тред навсегда. Теперь мерж берёт только _securitiesMergeLock и никогда не
+        // вызывает коннектор — мерж всегда во внутреннем замке, обратного ребра нет, цикл невозможен.
+        // Замок по ключу словаря не спасал бы: рвётся список _securities (Insert/Add под сдвигом).
+        private readonly object _securitiesLoadLock = new object();
+
+        /// <summary>
+        /// Замок тела мержа SecurityEvent и состояния _securities/_securitiesDictionary.
+        /// Порядок владения — см. комментарий над _securitiesLoadLock.
+        /// </summary>
+        private readonly object _securitiesMergeLock = new object();
+
         /// <summary>
         /// Request securities from server again.
         /// </summary>
         public void ReloadSecurities()
         {
-            ServerRealization.GetSecurities();
+            GetSecuritiesSerialized(false);
+            // Full blocking gen2 collect: without a natural gen2 trigger the reloaded payloads stay committed and working set plateaus.
+            GC.Collect(2, GCCollectionMode.Forced, true, true);
+        }
+
+        /// <summary>
+        /// Выгружает инструменты у коннектора под _securitiesLoadLock.
+        /// skipIfAlreadyLoaded — для цикла соединения: пока ждали замок, параллельная точка входа
+        /// (ReloadSecurities) могла уже завершить выгрузку.
+        /// </summary>
+        private void GetSecuritiesSerialized(bool skipIfAlreadyLoaded)
+        {
+            lock (_securitiesLoadLock)
+            {
+                if (skipIfAlreadyLoaded && _securities?.Count > 0)
+                {
+                    return;
+                }
+                ServerRealization.GetSecurities();
+            }
         }
         public bool SaveSecuritySettings(Security updated)
         {
@@ -2395,97 +2803,100 @@ namespace OsEngine.Market.Servers
         {
             try
             {
-                if (securities == null
-                    || securities.Count == 0)
+                lock (_securitiesMergeLock)
                 {
-                    return;
-                }
-
-                TryUpdateSecuritiesUserSettings(securities);
-
-                if (_securities == null
-                    && securities.Count > 5000)
-                {
-                    _securities = securities;
-                    _securitiesToSend.Enqueue(_securities);
-
-                    return;
-                }
-
-                if (_securities == null)
-                {
-                    _securities = new List<Security>();
-                }
-
-                for (int i = 0; i < securities.Count; i++)
-                {
-                    if (securities[i] == null)
+                    if (securities == null
+                        || securities.Count == 0)
                     {
-                        continue;
-                    }
-                    if (string.IsNullOrEmpty(securities[i].NameId))
-                    {
-                        SendLogMessage(OsLocalization.Market.Message13, LogMessageType.Error);
-                        continue;
-                    }
-                    if (string.IsNullOrEmpty(securities[i].Name))
-                    {
-                        SendLogMessage(OsLocalization.Market.Message98, LogMessageType.Error);
-                        continue;
+                        return;
                     }
 
-                    Security sec = _securities.Find(s =>
-                            s != null &&
-                            s.NameId == securities[i].NameId &&
-                            s.Name == securities[i].Name &&
-                            s.NameClass == securities[i].NameClass);
+                    TryUpdateSecuritiesUserSettings(securities);
 
-                    if (sec == null)
+                    if (_securities == null
+                        && securities.Count > 5000)
                     {
-                        bool isInArray = false;
+                        _securities = securities;
+                        _securitiesToSend.Enqueue(_securities);
 
-                        for (int i2 = 0; i2 < _securities.Count; i2++)
+                        return;
+                    }
+
+                    if (_securities == null)
+                    {
+                        _securities = new List<Security>();
+                    }
+
+                    for (int i = 0; i < securities.Count; i++)
+                    {
+                        if (securities[i] == null)
                         {
-                            if (_securities[i2].Name[0] > securities[i].Name[0])
+                            continue;
+                        }
+                        if (string.IsNullOrEmpty(securities[i].NameId))
+                        {
+                            SendLogMessage(OsLocalization.Market.Message13, LogMessageType.Error);
+                            continue;
+                        }
+                        if (string.IsNullOrEmpty(securities[i].Name))
+                        {
+                            SendLogMessage(OsLocalization.Market.Message98, LogMessageType.Error);
+                            continue;
+                        }
+
+                        Security sec = _securities.Find(s =>
+                                s != null &&
+                                s.NameId == securities[i].NameId &&
+                                s.Name == securities[i].Name &&
+                                s.NameClass == securities[i].NameClass);
+
+                        if (sec == null)
+                        {
+                            bool isInArray = false;
+
+                            for (int i2 = 0; i2 < _securities.Count; i2++)
                             {
-                                _securities.Insert(i2, securities[i]);
-                                isInArray = true;
-                                break;
+                                if (_securities[i2].Name[0] > securities[i].Name[0])
+                                {
+                                    _securities.Insert(i2, securities[i]);
+                                    isInArray = true;
+                                    break;
+                                }
+                            }
+
+                            if (isInArray == false)
+                            {
+                                _securities.Add(securities[i]);
+                            }
+
+                            Security mySecurity;
+
+                            if (_securitiesDictionary.TryGetValue(securities[i].Name, out mySecurity) == false)
+                            {
+                                _securitiesDictionary.Add(securities[i].Name, securities[i]);
                             }
                         }
-
-                        if (isInArray == false)
+                        else
                         {
-                            _securities.Add(securities[i]);
-                        }
-
-                        Security mySecurity;
-
-                        if (_securitiesDictionary.TryGetValue(securities[i].Name, out mySecurity) == false)
-                        {
-                            _securitiesDictionary.Add(securities[i].Name, securities[i]);
+                            sec.Lot = securities[i].Lot;
+                            sec.PriceStepCost = securities[i].PriceStepCost;
+                            sec.PriceStep = securities[i].PriceStep;
+                            sec.VolumeStep = securities[i].VolumeStep;
+                            sec.DecimalsVolume = securities[i].DecimalsVolume;
+                            sec.Decimals = securities[i].Decimals;
+                            sec.Strike = securities[i].Strike;
+                            sec.State = securities[i].State;
+                            sec.Expiration = securities[i].Expiration;
+                            sec.MarginBuy = securities[i].MarginBuy;
+                            sec.MarginSell = securities[i].MarginSell;
+                            sec.MinTradeAmount = securities[i].MinTradeAmount;
+                            sec.PriceLimitHigh = securities[i].PriceLimitHigh;
+                            sec.PriceLimitLow = securities[i].PriceLimitLow;
                         }
                     }
-                    else
-                    {
-                        sec.Lot = securities[i].Lot;
-                        sec.PriceStepCost = securities[i].PriceStepCost;
-                        sec.PriceStep = securities[i].PriceStep;
-                        sec.VolumeStep = securities[i].VolumeStep;
-                        sec.DecimalsVolume = securities[i].DecimalsVolume;
-                        sec.Decimals = securities[i].Decimals;
-                        sec.Strike = securities[i].Strike;
-                        sec.State = securities[i].State;
-                        sec.Expiration = securities[i].Expiration;
-                        sec.MarginBuy = securities[i].MarginBuy;
-                        sec.MarginSell = securities[i].MarginSell;
-                        sec.MinTradeAmount = securities[i].MinTradeAmount;
-                        sec.PriceLimitHigh = securities[i].PriceLimitHigh;
-                        sec.PriceLimitLow = securities[i].PriceLimitLow;
-                    }
+
+                    _securitiesToSend.Enqueue(_securities);
                 }
-
-                _securitiesToSend.Enqueue(_securities);
             }
             catch (Exception ex)
             {
@@ -2625,7 +3036,7 @@ namespace OsEngine.Market.Servers
         /// <summary>
         /// multithreaded access locker in StartThisSecurity
         /// </summary>
-        private string _lockerStarter = "lockerStarterAserver";
+        private readonly object _lockerStarter = new object();
 
         /// <summary>
         /// start uploading data on instrument
@@ -2785,7 +3196,7 @@ namespace OsEngine.Market.Servers
             _newsToSend.Enqueue(news);
         }
 
-        private string _lockerStartNews = "lockerStartNews";
+        private readonly object _lockerStartNews = new object();
 
         /// <summary>
         /// subscribe to news
@@ -3058,7 +3469,8 @@ namespace OsEngine.Market.Servers
         /// <summary>
         /// blocker of data request methods from multithreaded access
         /// </summary>
-        private string _loadDataLocker;
+        // bug-0654: init in declaration. Was null until ServerRealization setter ran -> lock(null) crash.
+        private readonly object _loadDataLocker = new object();
 
         /// <summary>
         /// interface for getting the last candlesticks for a security. 
@@ -3114,23 +3526,26 @@ namespace OsEngine.Market.Servers
 
                 List<CandleSeries> series = _candleManager.GetSeries(timeFrameBuilder, security);
 
-                List<Candle> myCandles = new List<Candle>();
+                List<Candle> myCandles = null;
 
                 for (int i = 0; i < series.Count; i++)
                 {
                     CandleSeries currentSeries = series[i];
+                    // a pending series must reload from the server. Its own cache copy is exactly the stale tail
                     if (currentSeries.IsStarted == true
+                        && currentSeries.HistoryPending == false
                         && currentSeries.CandlesAll != null
-                        && currentSeries.CandlesAll.Count > 0)
+                        && currentSeries.CandlesAll.Count > 0
+                        && (myCandles == null || currentSeries.CandlesAll.Count > myCandles.Count))
                     {
                         myCandles = currentSeries.CandlesAll;
-                        break;
                     }
                 }
 
                 if(myCandles == null 
-                    || myCandles.Count == 0)
+                    || myCandles.Count < candleCount)
                 {
+                    // a shallower cache must not mask the connector request
                     return null;
                 }
 
@@ -3406,7 +3821,7 @@ namespace OsEngine.Market.Servers
         /// <summary>
         /// array blocker with market depths against multithreaded access
         /// </summary>
-        private string _depthsArrayLocker = "depthsLocker";
+        private readonly object _depthsArrayLocker = new object();
 
         private Dictionary<string, BidAskSender> _lastBidAskValuesDictionary = new Dictionary<string, BidAskSender>();
 
@@ -3590,7 +4005,7 @@ namespace OsEngine.Market.Servers
         /// <summary>
         /// array blocker with trades against multithreaded access
         /// </summary>
-        private string _newTradesLocker = "tradesLocker";
+        private readonly object _newTradesLocker = new object();
 
         /// <summary>
         /// get trade history by security
@@ -3599,6 +4014,11 @@ namespace OsEngine.Market.Servers
         {
             try
             {
+                if (security == null)
+                {
+                    return null;
+                }
+
                 if (_allTrades == null)
                 {
                     return null;
@@ -3633,7 +4053,11 @@ namespace OsEngine.Market.Servers
             {
                 return;
             }
-            _allTrades = trades;
+            // Array replacement races append and trim; both hold this lock.
+            lock (_newTradesLocker)
+            {
+                _allTrades = trades;
+            }
         }
 
         /// <summary>
@@ -3662,9 +4086,6 @@ namespace OsEngine.Market.Servers
 
                 lock (_newTradesLocker)
                 {
-                    _tradesToSend.Enqueue(trade);
-
-
                     // save / сохраняем
                     if (_allTrades == null)
                     {
@@ -3729,6 +4150,8 @@ namespace OsEngine.Market.Servers
                             _allTrades = allTradesNew;
                         }
                     }
+
+                    _tradesToSend.Enqueue(trade);
                 }
             }
             catch (Exception error)
@@ -3807,7 +4230,7 @@ namespace OsEngine.Market.Servers
         {
             while (true)
             {
-                await Task.Delay(2000);
+                await Task.Delay(2000).ConfigureAwait(false);
 
                 if (IsDeleted == true)
                 {
@@ -3830,7 +4253,67 @@ namespace OsEngine.Market.Servers
                 }
 
                 _needToBeepOnTrade = false;
-                SystemSounds.Asterisk.Play();
+                TryStartTradeBeep();
+            }
+        }
+
+        internal static Action TradeBeepAction = () => SystemSounds.Asterisk.Play();
+
+        // Process-wide gate: N servers leak one stuck beep thread each on hung audio, capped to one total.
+        private static int _tradeBeepInFlight;
+
+        private static void TryStartTradeBeep()
+        {
+            if (Interlocked.CompareExchange(ref _tradeBeepInFlight, 1, 0) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                new Thread(RunTradeBeep) { IsBackground = true, Name = "TradeBeep" }.Start();
+            }
+            catch (Exception error)
+            {
+                Interlocked.Exchange(ref _tradeBeepInFlight, 0);
+                ReportTradeBeepError(error);
+            }
+        }
+
+        private static void ReportTradeBeepError(Exception error)
+        {
+            try
+            {
+                ServerMaster.SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+            catch (Exception logError)
+            {
+                // A failing logger must not crash the beep thread: the caller has already released the gate.
+                System.Diagnostics.Trace.WriteLine(logError.ToString());
+            }
+        }
+
+        private static void RunTradeBeep()
+        {
+            bool released = false;
+            try
+            {
+                TradeBeepAction();
+            }
+            catch (Exception error)
+            {
+                // The gate is released before the journal write: a blocked logger must not hold it.
+                Interlocked.Exchange(ref _tradeBeepInFlight, 0);
+                released = true;
+                ReportTradeBeepError(error);
+            }
+            finally
+            {
+                // Single release only: a second zero could clobber the gate newly owned by the next beep.
+                if (!released)
+                {
+                    Interlocked.Exchange(ref _tradeBeepInFlight, 0);
+                }
             }
         }
 
@@ -3861,6 +4344,8 @@ namespace OsEngine.Market.Servers
         /// </summary>
         private async void ExecutorOrdersThreadArea()
         {
+            IdleDelay idle = new IdleDelay(2);
+
             while (true)
             {
                 try
@@ -3872,7 +4357,7 @@ namespace OsEngine.Market.Servers
 
                     if (_ordersToExecute.IsEmpty == true)
                     {
-                        await Task.Delay(1);
+                        await idle.Wait();
                         continue;
                     }
 
@@ -3925,10 +4410,7 @@ namespace OsEngine.Market.Servers
                     //{
                     if (ServerRealization.CancelOrder(order.Order) == false)
                     {
-                        if (CancelOrderFailEvent != null)
-                        {
-                            CancelOrderFailEvent(order.Order);
-                        }
+                            CancelOrderFailEvent?.Invoke(order.Order);
                     }
                     /*else
                     {
@@ -3951,6 +4433,10 @@ namespace OsEngine.Market.Servers
                     && IsCanChangeOrderPrice)
                 {
                     ServerRealization.ChangeOrderPrice(order.Order, order.NewPrice);
+                }
+                else if (order.OrderSendType == OrderSendType.ChangePrice)
+                {
+                    SendLogMessage("AServer Error. Server " + ServerType + " does not support changing order price. Order " + order.Order.NumberUser + ", " + order.Order.Side + ", new price " + order.NewPrice, LogMessageType.Error);
                 }
             }
             catch (Exception error)
@@ -3980,7 +4466,7 @@ namespace OsEngine.Market.Servers
 
         private List<string> _cancelledOrdersNumbers = new List<string>();
 
-        private string _cancelledOrdersNumbersLocker = "_cancelledOrdersNumbersLocker";
+        private readonly object _cancelledOrdersNumbersLocker = new object();
 
         /// <summary>
         /// array for storing orders to be sent to the exchange
@@ -4049,10 +4535,7 @@ namespace OsEngine.Market.Servers
                     order.ServerName = this.ServerNameAndPrefix;
                 }
 
-                if (UserSetOrderOnExecute != null)
-                {
-                    UserSetOrderOnExecute(order);
-                }
+                    UserSetOrderOnExecute?.Invoke(order);
                 if (LastStartServerTime.AddSeconds(WaitTimeToTradeAfterFirstStart) > DateTime.Now)
                 {
                     order.State = OrderStateType.Fail;
@@ -4194,10 +4677,7 @@ namespace OsEngine.Market.Servers
         {
             try
             {
-                if (UserSetOrderOnCancel != null)
-                {
-                    UserSetOrderOnCancel(order);
-                }
+                    UserSetOrderOnCancel?.Invoke(order);
 
                 if (string.IsNullOrEmpty(order.NumberMarket))
                 {
@@ -4217,10 +4697,6 @@ namespace OsEngine.Market.Servers
 
                 lock (_cancelOrdersLocker)
                 {
-                    order.IsSendToCancel = true;
-                    order.CancellingTryCount++;
-                    order.LastCancelTryLocalTime = DateTime.Now;
-
                     for (int i = 0; i < _canceledOrders.Count; i++)
                     {
                         if (_canceledOrders[i].NumberMarket == order.NumberMarket)
@@ -4249,14 +4725,24 @@ namespace OsEngine.Market.Servers
                 {
                     saveOrder.NumberOfErrors++;
 
-                    /*if (saveOrder.NumberOfErrors <= 5)
+                    // one signal per suppression cycle: NumberOfErrors grows on every suppressed
+                    // call, so ==1 hits exactly once; reconnect clears _canceledOrders (bug-0178, #105)
+                    if (saveOrder.NumberOfErrors == 1
+                        && saveOrder.StatusCheckRequested == false)
                     {
+                        saveOrder.StatusCheckRequested = true;
+
                         SendLogMessage(
                         "AServer Error. You can't cancel order. There have already been five attempts to cancel order. "
                          + "NumberUser: " + order.NumberUser
                          + " NumberMarket: " + order.NumberMarket
                          , LogMessageType.Error);
-                    }*/
+
+                        CancelOrderFailEvent?.Invoke(order);
+
+                        // the hub re-checks the real state on its own thread, the grid thread returns now
+                        _ordersHub?.RequestOrderStatusCheck(order);
+                    }
 
                     return;
                 }
@@ -4264,6 +4750,13 @@ namespace OsEngine.Market.Servers
                 OrderAserverSender ord = new OrderAserverSender();
                 ord.Order = order;
                 ord.OrderSendType = OrderSendType.Cancel;
+
+                // fields move only on a real send: suppressed calls (mute branch above) must not
+                // inflate CancellingTryCount. No periodic re-send behind the grid gate: past the
+                // 60s window ShouldSkipCancellingOrder skips permanently (BUG-0630)
+                order.IsSendToCancel = true;
+                order.CancellingTryCount++;
+                order.LastCancelTryLocalTime = DateTime.Now;
 
                 _ordersToExecute.Enqueue(ord);
 
@@ -4278,7 +4771,33 @@ namespace OsEngine.Market.Servers
 
         List<OrderCounter> _canceledOrders = new List<OrderCounter>();
 
-        private string _cancelOrdersLocker = "_cancelOrdersLocker";
+        /// <summary>
+        /// Reconnect: cancels sent before the disconnect may have been lost.
+        /// Clearing _canceledOrders resets the NumberOfCalls suppression at this layer,
+        /// so an already-cancelled order can be sent once more. Re-sending through the
+        /// grid stays bounded by the stuck-cancel gate (TradeGrid.ShouldSkipCancellingOrder):
+        /// CancelOrder sets LastCancelTryLocalTime on real sends only (bug-0178, #105) and
+        /// past the 60s window the grid does not re-send periodically — the stuck branch skips
+        /// permanently until IsSendToCancel is cleared (follow-up BUG-0630). Terminal orders are
+        /// not cancelled anymore anyway, the grid does not see them
+        /// (bug-0176, #99)
+        /// </summary>
+        private void ResetCancelSuppressionAfterReconnect()
+        {
+            try
+            {
+                lock (_cancelOrdersLocker)
+                {
+                    _canceledOrders.Clear();
+                }
+            }
+            catch (Exception error)
+            {
+                SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private readonly object _cancelOrdersLocker = new object();
 
         /// <summary>
         /// cancel all orders from trading system
@@ -4417,6 +4936,10 @@ namespace OsEngine.Market.Servers
             message += "NumberMarket: " + order.NumberMarket + "\n";
 
             SendLogMessage(message, LogMessageType.Error);
+
+            order.ServerType = ServerType;
+            order.ServerName = ServerNameUnique;
+            _ordersToSend.Enqueue(order); // BUG-0123: терминальный статус роботу через штатный тред, хаб-тред не блокируем
         }
 
         private void _ordersHub_LostMyTradesEvent(Order order)
@@ -4453,6 +4976,8 @@ namespace OsEngine.Market.Servers
         {
             try
             {
+                // bug-0176 follow-up: stream-only reconnects keep ServerStatus Connect, so the reset on status change is not reached. This event is the standard "connection restored, re-check orders" signal (BUG-0631)
+                ResetCancelSuppressionAfterReconnect();
                 _ordersHub.ForceCheckOrdersAfterReconnect();
             }
             catch
@@ -4588,6 +5113,120 @@ namespace OsEngine.Market.Servers
             }
         }
 
+        /// <summary>
+        /// whether the connector can keep an emergency stop-market on the exchange (IServerExchangeStop)
+        /// умеет ли коннектор держать аварийный стоп-маркет на бирже (IServerExchangeStop)
+        /// </summary>
+        public bool ExchangeStopIsSupport
+        {
+            get { return _serverRealization is IServerExchangeStop; }
+        }
+
+        /// <summary>
+        /// place an emergency stop-market on the exchange that closes the position (see IServerExchangeStop)
+        /// поставить на бирже аварийный стоп-маркет, закрывающий позицию (см. IServerExchangeStop)
+        /// </summary>
+        public bool PlaceExchangeStop(string securityNameCode, Side positionDirection, decimal triggerPrice, decimal volume,
+            string clientId, out string exchangeId, out string message)
+        {
+            exchangeId = null;
+            IServerExchangeStop stop = _serverRealization as IServerExchangeStop;
+
+            if (stop == null)
+            {
+                message = "This connector cannot place stop orders on the exchange";
+                return false;
+            }
+
+            if (ServerStatus != ServerConnectStatus.Connect)
+            {
+                message = "Server is not connected";
+                return false;
+            }
+
+            try
+            {
+                bool ok = stop.PlaceExchangeStop(securityNameCode, positionDirection, triggerPrice, volume, clientId, out exchangeId, out message);
+                SendLogMessage("Exchange stop place " + securityNameCode + " " + positionDirection + " trigger " + triggerPrice
+                    + " volume " + volume + " id " + exchangeId + (ok ? " OK" : " FAIL: " + message),
+                    ok ? LogMessageType.Trade : LogMessageType.Error);
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+                message = ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// cancel an emergency stop on the exchange
+        /// снять аварийный стоп на бирже
+        /// </summary>
+        public bool CancelExchangeStop(string securityNameCode, string exchangeId, out string message)
+        {
+            IServerExchangeStop stop = _serverRealization as IServerExchangeStop;
+
+            if (stop == null)
+            {
+                message = "This connector cannot place stop orders on the exchange";
+                return false;
+            }
+
+            if (ServerStatus != ServerConnectStatus.Connect)
+            {
+                message = "Server is not connected";
+                return false;
+            }
+
+            try
+            {
+                bool ok = stop.CancelExchangeStop(securityNameCode, exchangeId, out message);
+                SendLogMessage("Exchange stop cancel " + securityNameCode + " id " + exchangeId + (ok ? " OK" : " FAIL: " + message),
+                    ok ? LogMessageType.Trade : LogMessageType.Error);
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+                message = ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// active emergency stops on the exchange; null if the request failed
+        /// активные аварийные стопы на бирже; null, если запрос не удался
+        /// </summary>
+        public List<ExchangeStopOrder> GetExchangeStops(string securityNameCode, out string message)
+        {
+            IServerExchangeStop stop = _serverRealization as IServerExchangeStop;
+
+            if (stop == null)
+            {
+                message = "This connector cannot place stop orders on the exchange";
+                return null;
+            }
+
+            if (ServerStatus != ServerConnectStatus.Connect)
+            {
+                message = "Server is not connected";
+                return null;
+            }
+
+            try
+            {
+                return stop.GetExchangeStops(securityNameCode, out message);
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+                message = ex.Message;
+                return null;
+            }
+        }
+
         public void ShowComparePositionsModuleDialog(string portfolioName)
         {
             ComparePositionsModuleUi myUi = null;
@@ -4648,10 +5287,7 @@ namespace OsEngine.Market.Servers
                 message = this.ServerNameUnique + " " + message;
             }
 
-            if (LogMessageEvent != null)
-            {
-                LogMessageEvent(message, type);
-            }
+            LogMessageEvent?.Invoke(message, type);
 
             if(message.Contains("ComparePositionsModule"))
             {
@@ -4778,10 +5414,7 @@ namespace OsEngine.Market.Servers
                     _dictAdditionalMarketData[data.SecurityName].TimeCreate = TimeManager.GetDateTimeFromTimeStamp(Convert.ToInt64(data.TimeCreate));
                 }
 
-                if (NewAdditionalMarketDataEvent != null)
-                {
-                    NewAdditionalMarketDataEvent(_dictAdditionalMarketData[data.SecurityName]);
-                }
+                    NewAdditionalMarketDataEvent?.Invoke(_dictAdditionalMarketData[data.SecurityName]);
             }
             catch (Exception ex)
             {
@@ -5044,10 +5677,7 @@ namespace OsEngine.Market.Servers
                     {
                         _isNonTradingPeriodNow = true;
 
-                        if (ConnectStatusChangeEvent != null)
-                        {
-                            ConnectStatusChangeEvent(_serverConnectStatus.ToString());
-                        }
+                            ConnectStatusChangeEvent?.Invoke(_serverConnectStatus.ToString());
                     }
                 }
                 else
@@ -5056,10 +5686,7 @@ namespace OsEngine.Market.Servers
                     {
                         _isNonTradingPeriodNow = false;
 
-                        if (ConnectStatusChangeEvent != null)
-                        {
-                            ConnectStatusChangeEvent(_serverConnectStatus.ToString());
-                        }
+                            ConnectStatusChangeEvent?.Invoke(_serverConnectStatus.ToString());
                     }
                 }
             }
@@ -5389,7 +6016,7 @@ namespace OsEngine.Market.Servers
 
         private void _leverageUi_Closed(object sender, EventArgs e)
         {
-            _leverageUi.Closed -= _securitiesUi_Closed;
+            _leverageUi.Closed -= _leverageUi_Closed;
             _leverageUi.SecurityLeverageDataEvent -= _leverageUi_SecurityLeverageDataEvent;
             _leverageUi = null;
         }
@@ -5420,6 +6047,9 @@ namespace OsEngine.Market.Servers
         public int NumberOfCalls;
 
         public int NumberOfErrors;
+
+        // one hub status probe per suppression cycle, reset with the registry
+        public bool StatusCheckRequested;
     }
 
     public class SecurityFlowTime

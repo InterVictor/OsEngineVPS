@@ -48,6 +48,11 @@
       <Link>VpsServer\osengine-update.sh</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- osengine-sysupdate: Ubuntu packages, kernel and planned reboot of the VPS -->
+    <None Update="RobotsVps\Provisioning\osengine-sysupdate.sh">
+      <Link>VpsServer\osengine-sysupdate.sh</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <!-- osengine-release: updates the terminals from the signed GitHub release (phone app); release-signers = its public key -->
     <None Update="RobotsVps\Provisioning\osengine-release.sh">
       <Link>VpsServer\osengine-release.sh</Link>

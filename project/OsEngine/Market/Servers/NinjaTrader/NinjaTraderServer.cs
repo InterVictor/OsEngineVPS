@@ -18,7 +18,7 @@ namespace OsEngine.Market.Servers.NinjaTrader
             ServerRealization = new NinjaTraderServerRealization();
 
             CreateParameterString("ServerAddress", "localhost");
-            CreateParameterPassword("Port", "11000");
+            CreateParameterInt("Port", 11000);
         }
     }
     
@@ -48,7 +48,7 @@ namespace OsEngine.Market.Servers.NinjaTrader
         {
             if (_client == null)
             {
-                _client = new NinjaTraderClient(((ServerParameterPassword)ServerParameters[1]).Value, ((ServerParameterString)ServerParameters[0]).Value);
+                _client = new NinjaTraderClient(((ServerParameterString)ServerParameters[0]).Value, ((ServerParameterInt)ServerParameters[1]).Value.ToString());
                 _client.Connected += ClientOnConnected;
                 _client.UpdateSecuritiesEvent += ClientOnUpdateSecuritiesEvent;
                 _client.Disconnected += ClientOnDisconnected;
@@ -174,26 +174,17 @@ namespace OsEngine.Market.Servers.NinjaTrader
 
         private void ClientOnMyOrderEvent(Order order)
         {
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         private void ClientOnMyTradeEvent(MyTrade myTrade)
         {
-            if (MyTradeEvent != null)
-            {
-                MyTradeEvent(myTrade);
-            }
+            MyTradeEvent?.Invoke(myTrade);
         }
 
         private void ClientOnNewTradesEvent(Trade trade)
         {
-            if (NewTradesEvent != null)
-            {
-                NewTradesEvent(trade);
-            }
+                NewTradesEvent?.Invoke(trade);
         }
 
         private void ClientOnUpdateMarketDepth(MarketDepth marketDepth)
@@ -206,10 +197,7 @@ namespace OsEngine.Market.Servers.NinjaTrader
 
         private void ClientOnUpdatePortfolio(List<Portfolio> portfolios)
         {
-            if (PortfolioEvent != null)
-            {
-                PortfolioEvent(portfolios);
-            }
+            PortfolioEvent?.Invoke(portfolios);
         }
 
         private void ClientOnDisconnected()
@@ -223,10 +211,7 @@ namespace OsEngine.Market.Servers.NinjaTrader
 
         private void ClientOnUpdateSecuritiesEvent(List<Security> securities)
         {
-            if (SecurityEvent != null)
-            {
-                SecurityEvent(securities);
-            }
+            SecurityEvent?.Invoke(securities);
         }
 
         private void ClientOnConnected()
@@ -302,10 +287,28 @@ namespace OsEngine.Market.Servers.NinjaTrader
         /// </summary>
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "NinjaTrader";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public void ResearchTradesToOrders(List<Order> orders)

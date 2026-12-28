@@ -187,8 +187,7 @@ namespace OsEngine.Charts.CandleChart
                     _host.Dispatcher.Invoke(new Action<Grid, WindowsFormsHost,Rectangle>(StartPaintPrimeChart),gridChart, host,rectangle);
                     return;
                 }
-                _host.Child = _chart;
-                _host.Child.Show();
+                ChartHostSafety.Attach(_host, _chart);
                 _isPaint = true;
 
                 if (_rectangle != null)
@@ -215,6 +214,25 @@ namespace OsEngine.Charts.CandleChart
         {
             try
             {
+                RunOnUi(() =>
+                {
+                    if (_chart != null)
+                    {
+                        _chart.Paint -= _chart_Paint;
+                    }
+                    _paintPurgeSubscribed = false;
+                    // стоп: очередь гасим вместе с отпиской — отложенные серии вернутся в коллекцию навсегда;
+                    // переиспользование драйна только после CreateChart
+                    if (_pendingSeriesRemovals != null)
+                    {
+                        _pendingSeriesRemovals.Clear();
+                    }
+                    if (_pendingAreaRemovals != null)
+                    {
+                        _pendingAreaRemovals.Clear();
+                    }
+                });
+
                 if (_host != null)
                 {
                     _host.Child = null;
@@ -231,10 +249,40 @@ namespace OsEngine.Charts.CandleChart
             }
         }
 
+        /// <summary>
+        /// to execute action on UI thread of chart host. Inline if host is not set: chart is detached, live WmPaint is impossible
+        /// выполнить действие в UI-потоке хоста чарта. Inline если хост ещё не назначен: чарт откреплён, живого WmPaint нет
+        /// </summary>
+        private void RunOnUi(Action action)
+        {
+            WindowsFormsHost host = _host;
+            if (host == null || host.Dispatcher.CheckAccess())
+            {
+                // хоста ещё нет — чарт откреплён и _isPaint выключен, живого WmPaint нет; inline сохраняет семантику master
+                action();
+                return;
+            }
+            host.Dispatcher.Invoke(action);
+        }
+
+        /// <summary>
+        /// whether current thread must marshal the call to UI thread. False if host is not set: master mutated inline in that window too
+        /// нужно ли маршалировать вызов в UI-поток. False если хост ещё не назначен: в том окне master мутировал inline
+        /// </summary>
+        private bool MustMarshalToUiThread()
+        {
+            WindowsFormsHost host = _host;
+            if (host == null)
+            {
+                return false;
+            }
+            return !host.Dispatcher.CheckAccess();
+        }
+
         public void ShowContextMenu(// TODO ContextMenu больше не поддерживается. Взамен используйте ContextMenuStrip. Подробности см. в https://docs.microsoft.com/en-us/dotnet/core/compatibility/winforms#removed-controls
 ContextMenuStrip menu)
         {
-           _chart.ContextMenuStrip = menu;
+           RunOnUi(() => { _chart.ContextMenuStrip = menu; });
         }
 
         /// <summary>
@@ -258,9 +306,9 @@ ContextMenuStrip menu)
                     return;
                 }
 
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action(ClearDataPointsAndSizeValue));
+                    RunOnUi(ClearDataPointsAndSizeValue);
                     return;
                 }
                 if (_areaSizes != null)
@@ -293,7 +341,7 @@ ContextMenuStrip menu)
 
                 if (FindSeriesByNameSafe("Deal_" + "BuySell") != null)
                 {
-                    _chart.Series.Remove(FindSeriesByNameSafe("Deal_" + "BuySell"));
+                    RemoveSeriesOnNextPaint(FindSeriesByNameSafe("Deal_" + "BuySell"));
                 }
 
                 for (int i = 0; _chart.Series != null && i < _chart.Series.Count; i++)
@@ -303,8 +351,8 @@ ContextMenuStrip menu)
                     if (_chart.Series[i].Name.Split('_')[0] == "Stop" ||
                         _chart.Series[i].Name.Split('_')[0] == "Profit")
                     {
-                        _chart.Series.Remove(_chart.Series[i]);
-                        i--;
+                        RemoveSeriesOnNextPaint(_chart.Series[i]);
+                        // отложенное удаление не укорачивает коллекцию: i-- вернул бы к той же серии и зациклил цикл
                     }
                 }
 
@@ -322,7 +370,7 @@ ContextMenuStrip menu)
 
                 if (needToBackChild)
                 {
-                    _host.Child = _chart;
+                    ChartHostSafety.Attach(_host, _chart);
                 }
                 _lastTimeClear = DateTime.Now;
             }
@@ -338,9 +386,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action(ClearSeries));
+                RunOnUi(ClearSeries);
                 return;
             }
             for (int i = 0; i < _chart.Series.Count; i++)
@@ -373,9 +421,9 @@ ContextMenuStrip menu)
                     return;
                 }
 
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action(ClearDelete));
+                    RunOnUi(ClearDelete);
                     return;
                 }
 
@@ -400,6 +448,16 @@ ContextMenuStrip menu)
 
                     _chart.Series.Clear();
                     _chart.ChartAreas.Clear();
+
+                    if (_pendingSeriesRemovals != null)
+                    {
+                        _pendingSeriesRemovals.Clear();
+                    }
+                    if (_pendingAreaRemovals != null)
+                    {
+                        _pendingAreaRemovals.Clear();
+                    }
+                    _paintPurgeSubscribed = false;
 
                     if (_host != null)
                     {
@@ -472,7 +530,7 @@ ContextMenuStrip menu)
             {
                 // if no one's subscribed to us and there's a mistake
                 // если никто на нас не подписан и происходит ошибка
-                System.Windows.MessageBox.Show(message);
+                Market.ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 
@@ -546,9 +604,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action(RefreshChartColor));
+                    RunOnUi(RefreshChartColor);
                     return;
                 }
 
@@ -614,14 +672,25 @@ ContextMenuStrip menu)
         {
             try
             {
-                if (_chart != null && _chart.InvokeRequired)
+                if (_chart != null && MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action(CreateChart));
+                    RunOnUi(CreateChart);
                     return;
                 }
 
                 _chart = new Chart();
                 _chart.SuppressExceptions = true;
+
+                // новый чарт: старая очередь указывает на прежнюю коллекцию, подписка — на прежний чарт
+                if (_pendingSeriesRemovals != null)
+                {
+                    _pendingSeriesRemovals.Clear();
+                }
+                if (_pendingAreaRemovals != null)
+                {
+                    _pendingAreaRemovals.Clear();
+                }
+                _paintPurgeSubscribed = false;
 
                 _chart.Series.Clear();
                 _chart.ChartAreas.Clear();
@@ -718,6 +787,12 @@ ContextMenuStrip menu)
         {
             try
             {
+                if (MustMarshalToUiThread())
+                {
+                    string areaResult = null;
+                    RunOnUi(() => { areaResult = CreateArea(nameArea, height); });
+                    return areaResult;
+                }
                 ChartArea area = FindAreaByNameSafe(nameArea);
 
                 if (area != null)
@@ -817,6 +892,12 @@ ContextMenuStrip menu)
         {
             try
             {
+                if (MustMarshalToUiThread())
+                {
+                    string nameResult = null;
+                    RunOnUi(() => { nameResult = CreateSeries(areaName, indicatorType, name); });
+                    return nameResult;
+                }
                 ChartArea area = GetChartArea(areaName);
 
                 Series newSeries = new Series(name);
@@ -948,6 +1029,11 @@ ContextMenuStrip menu)
         {
             try
             {
+                if (MustMarshalToUiThread())
+                {
+                    RunOnUi(() => DeleteIndicator(indicator));
+                    return;
+                }
 
                 for (int i = 0; i < 30; i++)
                 {
@@ -960,7 +1046,7 @@ ContextMenuStrip menu)
                             ClearLabelOnY2(mySeries.Name + "Label", mySeries.ChartArea, mySeries.Points[0].Color);
                         }
                         mySeries.Points.ClearFast();
-                        _chart.Series.Remove(FindSeriesByNameSafe(indicator.Name + i));
+                        RemoveSeriesOnNextPaint(FindSeriesByNameSafe(indicator.Name + i));
 
                         if (_labelSeries != null)
                         {
@@ -968,7 +1054,8 @@ ContextMenuStrip menu)
                             if (labelSeries != null)
                             {
                                 _labelSeries.Remove(labelSeries);
-                                _chart.Series.Remove(labelSeries);
+                                // The stale-name window is independent of the label re-add gate; removal must stay deferred.
+                                RemoveSeriesOnNextPaint(labelSeries);
                             }
                         }
                     }
@@ -1004,10 +1091,7 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                _chart.ChartAreas.Remove(FindAreaByNameSafe(indicator.NameArea));
-                ShowAreaOnChart();
-
-                _areaPositions = new List<ChartAreaPosition>();
+                RemoveAreaOnNextPaint(area);
             }
             catch (Exception error)
             {
@@ -1401,9 +1485,9 @@ ContextMenuStrip menu)
                     return;
                 }
 
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<List<Candle>>(PaintCandles), history);
+                    RunOnUi(() => PaintCandles(history));
                     return;
                 }
 
@@ -1546,9 +1630,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<List<Candle>, int>(RePaintToIndex), history, index);
+                RunOnUi(() => RePaintToIndex(history, index));
                 return;
             }
             Series candleSeries = FindSeriesByNameSafe("SeriesCandle");
@@ -1718,7 +1802,7 @@ ContextMenuStrip menu)
 
             if (FindSeriesByNameSafe("Cursor") != null)
             {
-                ReMoveSeriesSafe(FindSeriesByNameSafe("Cursor"));
+                RemoveSeriesOnNextPaint(FindSeriesByNameSafe("Cursor"));
             }
 
             PaintSeriesSafe(candleSeries);
@@ -2462,10 +2546,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<Series, Series[]>
-                        (PaintDealSafe), buySellSeries, profitStopOrderSeries);
+                    RunOnUi(() => PaintDealSafe(buySellSeries, profitStopOrderSeries));
                     return;
                 }
                 // 1 Drawing up deals
@@ -2568,8 +2651,8 @@ ContextMenuStrip menu)
                         if (isInArray == false)
                         {
                             ClearLabelOnY2(curSeries.Name + "Label", "Prime", curSeries.Color);
-                            ReMoveSeriesSafe(curSeries);
-                            j--;
+                            RemoveSeriesOnNextPaint(curSeries);
+                            // отложенное удаление не укорачивает коллекцию: j-- вернул бы к той же серии и зациклил цикл
                         }
                     }
                 }
@@ -2876,11 +2959,18 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<List<Series>>
-                    (PaintStopLimitsSafe), stopLimitsSeries);
+                RunOnUi(() => PaintStopLimitsSafe(stopLimitsSeries));
                 return;
+            }
+
+            List<Series> toRemove = new List<Series>();
+            HashSet<string> repaintedNames = new HashSet<string>();
+
+            for (int i = 0; stopLimitsSeries != null && i < stopLimitsSeries.Count; i++)
+            {
+                repaintedNames.Add(stopLimitsSeries[i].Name);
             }
 
             for (int i = 0; _chart.Series != null && i < _chart.Series.Count; i++)
@@ -2891,9 +2981,22 @@ ContextMenuStrip menu)
 
                 if (name == "StopLimit")
                 {
-                    ClearLabelOnY2(_chart.Series[i].Name + "Label", "Prime", _chart.Series[i].Color);
-                    _chart.Series.Remove(_chart.Series[i]);
-                    i--;
+                    toRemove.Add(_chart.Series[i]);
+                }
+            }
+
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                ClearLabelOnY2(toRemove[i].Name + "Label", "Prime", toRemove[i].Color);
+
+                // Series.Add throws on duplicates: repainted names swap in this call, gone names stay deferred.
+                if (repaintedNames.Contains(toRemove[i].Name))
+                {
+                    _chart.Series.Remove(toRemove[i]);
+                }
+                else
+                {
+                    RemoveSeriesOnNextPaint(toRemove[i]);
                 }
             }
 
@@ -3000,9 +3103,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<IChartElement>(ClearElem), element);
+                    RunOnUi(() => ClearElem(element));
                     return;
                 }
                 // If there is such a series on chart - delete
@@ -3013,7 +3116,7 @@ ContextMenuStrip menu)
 
                     if (mySeries != null)
                     {
-                        _chart.Series.Remove(mySeries);
+                        RemoveSeriesOnNextPaint(mySeries);
                         ClearLabelOnY2(mySeries.Name + "Label", mySeries.Name, mySeries.Color);
                     }
 
@@ -3026,7 +3129,7 @@ ContextMenuStrip menu)
 
                     if (mySeriesPoint != null)
                     {
-                        _chart.Series.Remove(mySeriesPoint);
+                        RemoveSeriesOnNextPaint(mySeriesPoint);
                     }
                 }
 
@@ -3089,19 +3192,20 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<Elements.Line>(PaintLineElemOnArea), lineElement);
+                RunOnUi(() => PaintLineElemOnArea(lineElement));
                 return;
             }
 
-            Series newSeries = FindSeriesByNameSafe(lineElement.UniqName);
+            Series newSeries = StripPendingMark(FindSeriesByNameSafe(lineElement.UniqName));
 
             if (newSeries == null)
             {
                 newSeries = new Series(lineElement.UniqName);
                 newSeries.ChartType = SeriesChartType.Line;
                 newSeries.BorderWidth = lineElement.LineWidth;
+                newSeries.BorderDashStyle = lineElement.LineDashStyle;
                 newSeries.Color = lineElement.Color;
                 newSeries.ChartArea = lineElement.Area;
                 newSeries.YAxisType = AxisType.Secondary;
@@ -3200,19 +3304,20 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<LineHorisontal>(PaintHorizontalLineOnArea), lineElement);
+                RunOnUi(() => PaintHorizontalLineOnArea(lineElement));
                 return;
             }
 
-            Series newSeries = FindSeriesByNameSafe(lineElement.UniqName);
+            Series newSeries = StripPendingMark(FindSeriesByNameSafe(lineElement.UniqName));
 
             if(newSeries == null)
             {
                 newSeries = new Series(lineElement.UniqName);
                 newSeries.ChartType = SeriesChartType.Line;
                 newSeries.BorderWidth = lineElement.LineWidth;
+                newSeries.BorderDashStyle = lineElement.LineDashStyle;
                 newSeries.Color = lineElement.Color;
                 newSeries.ChartArea = lineElement.Area;
                 newSeries.YAxisType = AxisType.Secondary;
@@ -3428,13 +3533,13 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<RectangleElement>(PaintRectangleElement), rectangle);
+                RunOnUi(() => PaintRectangleElement(rectangle));
                 return;
             }
 
-            Series newSeries = FindSeriesByNameSafe(rectangle.UniqName + "Points");
+            Series newSeries = StripPendingMark(FindSeriesByNameSafe(rectangle.UniqName + "Points"));
 
             if (newSeries == null)
             {
@@ -3851,9 +3956,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<AlertToChart>(RemoveAlert), alertToChart);
+                RunOnUi(() => RemoveAlert(alertToChart));
                 return;
             }
 
@@ -3924,6 +4029,12 @@ ContextMenuStrip menu)
                     {
                         if (_chart.Series[i2].Name == curLineSeries)
                         { // проверяем значение серии. Чтобы совпадала с серией в алерте
+
+                            // A marked-empty series is pending removal, not an alert on the chart.
+                            if (_chart.Series[i2].Points == null || _chart.Series[i2].Points.Count < 2)
+                            {
+                                return false;
+                            }
 
                             DataPoint firstPoint = _chart.Series[i2].Points[0];
                             DataPoint secondPoint = _chart.Series[i2].Points[1];
@@ -4002,9 +4113,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<AlertToChart>(PaintAlert), alert);
+                RunOnUi(() => PaintAlert(alert));
                 return;
             }
 
@@ -4084,6 +4195,12 @@ ContextMenuStrip menu)
                 }
                 if (_chart.Series.FindByName(alertSeries.Name) == null)
                 {
+                    _chart.Series.Add(alertSeries);
+                }
+                else
+                {
+                    // In-call swap: the name is re-added before messages run, so the stale-cache window never opens.
+                    _chart.Series.Remove(_chart.Series.FindByName(alertSeries.Name));
                     _chart.Series.Add(alertSeries);
                 }
 
@@ -4217,9 +4334,9 @@ ContextMenuStrip menu)
                     return;
                 }
 
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<IIndicator>(PaintIndicator), indicator);
+                    RunOnUi(() => PaintIndicator(indicator));
                     return;
                 }
 
@@ -4349,9 +4466,12 @@ ContextMenuStrip menu)
             &&
                 _host != null)
             {
-                PaintIndicator(indicator);
-                ReloadAreaSizes();
-                ResizeYAxisOnArea("Prime");
+                RunOnUi(() =>
+                {
+                    PaintIndicator(indicator);
+                    ReloadAreaSizes();
+                    ResizeYAxisOnArea("Prime");
+                });
             }
             else
             {
@@ -4392,9 +4512,9 @@ ContextMenuStrip menu)
                 return;
             }
 
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<IIndicator>(RePaintIndicator), indicatorCandle);
+                RunOnUi(() => RePaintIndicator(indicatorCandle));
                 return;
             }
 
@@ -4435,9 +4555,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<Series>(ClearIndicatorSeries), series);
+                    RunOnUi(() => ClearIndicatorSeries(series));
                     return;
                 }
                 series.Points.ClearFast();
@@ -5148,9 +5268,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<Series>(PaintSeriesSafe), series);
+                    RunOnUi(() => PaintSeriesSafe(series));
                     return;
                 }
                 if (FindSeriesByNameSafe(series.Name) == null)
@@ -5196,9 +5316,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<Series>(ReMoveSeriesSafe), series);
+                    RunOnUi(() => ReMoveSeriesSafe(series));
                     return;
                 }
                 if (FindSeriesByNameSafe(series.Name) == null)
@@ -5206,7 +5326,192 @@ ContextMenuStrip menu)
                     return;
                 }
 
+                RemoveSeriesOnNextPaint(series);
+            }
+            catch (Exception error)
+            {
+                SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        /// <summary>
+        /// series marked for deferred removal. Physically removed inside Chart.Paint, right after the
+        /// library re-aligns and drops them from the area cache. UI-only: очередь и дренаж исполняются
+        /// только на UI-потоке (RunOnUi, событие Paint) — locker не нужен.
+        /// серии, помеченные к отложенному удалению; удаляются внутри Chart.Paint, после align библиотеки
+        /// </summary>
+        private List<Series> _pendingSeriesRemovals = new List<Series>();
+
+        // Areas marked for deferred teardown; drained in _chart_Paint after the series pass. UI-only
+        private List<ChartArea> _pendingAreaRemovals = new List<ChartArea>();
+
+        /// <summary>
+        /// whether Paint is subscribed for the current _chart. UI-only
+        /// подписан ли Paint для текущего _chart
+        /// </summary>
+        private bool _paintPurgeSubscribed;
+
+        /// <summary>
+        /// to mark a series for removal on the next Chart.Paint instead of an immediate Series.Remove.
+        /// Immediate removal leaves the stale name in ChartAreaAxes._series until the next align: a mouse
+        /// click or move before that reaches Cursor.RoundPosition -> GetXAxesSeries and throws ArgumentException
+        /// "A chart element with the name ... could not be found" (crash #341). Clearing points keeps the name
+        /// resolvable; the next align excludes the empty series from the cache; the purge inside Paint removes
+        /// the object afterwards.
+        /// пометить серию к удалению на следующем Chart.Paint вместо немедленного Series.Remove: немедленное
+        /// удаление оставляет stale-имя в кэше области до следующего align, и мышь бросает ArgumentException (#341)
+        /// </summary>
+        private void RemoveSeriesOnNextPaint(Series series)
+        {
+            if (_chart == null || series == null)
+            {
+                return;
+            }
+
+            RunOnUi(() =>
+            {
+                // стенды строят painter через GetUninitializedObject — инициализатор поля не отработал
+                if (_pendingSeriesRemovals == null)
+                {
+                    _pendingSeriesRemovals = new List<Series>();
+                }
+
+                // The latest removal intent wins: re-marking empties the series again even while it is queued.
+                series.Points.ClearFast();
+
+                if (_pendingSeriesRemovals.Contains(series) == false)
+                {
+                    _pendingSeriesRemovals.Add(series);
+                }
+
+                if (!_paintPurgeSubscribed)
+                {
+                    _chart.Paint += _chart_Paint;
+                    _paintPurgeSubscribed = true;
+                }
+            });
+        }
+
+        // Latest paint wins over the queued removal: rebuild the guest through the create branch.
+        private Series StripPendingMark(Series series)
+        {
+            if (series != null && _pendingSeriesRemovals != null && _pendingSeriesRemovals.Contains(series))
+            {
                 _chart.Series.Remove(series);
+                return null;
+            }
+            return series;
+        }
+
+        // Defers area teardown to _chart_Paint; immediate ChartAreas.Remove breaks live pending series references
+        private void RemoveAreaOnNextPaint(ChartArea area)
+        {
+            if (_chart == null || area == null)
+            {
+                return;
+            }
+
+            RunOnUi(() =>
+            {
+                // Stands built via GetUninitializedObject bypass field initializers
+                if (_pendingAreaRemovals == null)
+                {
+                    _pendingAreaRemovals = new List<ChartArea>();
+                }
+
+                if (_pendingAreaRemovals.Contains(area))
+                {
+                    return;
+                }
+
+                _pendingAreaRemovals.Add(area);
+
+                if (!_paintPurgeSubscribed)
+                {
+                    _chart.Paint += _chart_Paint;
+                    _paintPurgeSubscribed = true;
+                }
+            });
+        }
+
+        /// <summary>
+        /// removes series and areas marked via RemoveSeriesOnNextPaint / RemoveAreaOnNextPaint. Fires inside
+        /// Paint, after the library align rebuilt the area cache. Series drain first; an area is torn down only
+        /// when no live series still references it, then the layout recomputes once.
+        /// </summary>
+        // A live series never references a missing area; series and areas exit only in _chart_Paint.
+        private void _chart_Paint(object sender, PaintEventArgs e)
+        {
+            try
+            {
+                List<Series> series = _pendingSeriesRemovals;
+                List<ChartArea> areas = _pendingAreaRemovals;
+
+                // Null operands are reachable through stands that bypass field initializers
+                if (_chart == null || series == null || areas == null || (series.Count == 0 && areas.Count == 0))
+                {
+                    return;
+                }
+
+                List<Series> batch = new List<Series>(series);
+                series.Clear();
+
+                foreach (Series marked in batch)
+                {
+                    if (marked == null || marked.Points.Count > 0)
+                    {
+                        // линия вернулась в обновлении данных — удаление отменено
+                        continue;
+                    }
+
+                    // дренаж строго по ссылке: одноимённая новая серия не должна попасть под удаление
+                    if (_chart.Series.Contains(marked))
+                    {
+                        _chart.Series.Remove(marked);
+                    }
+                }
+
+                List<ChartArea> areaBatch = new List<ChartArea>(areas);
+                areas.Clear();
+
+                bool areaTornDown = false;
+
+                foreach (ChartArea marked in areaBatch)
+                {
+                    if (marked == null)
+                    {
+                        continue;
+                    }
+
+                    bool referenced = false;
+
+                    foreach (Series live in _chart.Series)
+                    {
+                        // Any remaining series holds its area, including an unfilled series created after the marking
+                        if (live.ChartArea == marked.Name)
+                        {
+                            referenced = true;
+                            break;
+                        }
+                    }
+
+                    if (referenced)
+                    {
+                        continue;
+                    }
+
+                    if (_chart.ChartAreas.Contains(marked))
+                    {
+                        _chart.ChartAreas.Remove(marked);
+                        areaTornDown = true;
+                    }
+                }
+
+                if (areaTornDown)
+                {
+                    ShowAreaOnChart();
+                    _areaPositions = new List<ChartAreaPosition>();
+                }
             }
             catch (Exception error)
             {
@@ -5293,9 +5598,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<List<Candle>>(PaintSingleVolumePattern), candles);
+                RunOnUi(() => PaintSingleVolumePattern(candles));
                 return;
             }
             if (candles == null)
@@ -5330,9 +5635,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<int, int, string> (PaintInDifColor), indexStart, indexEnd, seriesName);
+                RunOnUi(() => PaintInDifColor(indexStart, indexEnd, seriesName));
                 return;
             }
             if (indexStart < 0 || indexEnd < 0)
@@ -5412,6 +5717,12 @@ ContextMenuStrip menu)
         {
             try
             {
+                if (MustMarshalToUiThread())
+                {
+                    RunOnUi(() => GoChartToTime(time));
+                    return;
+                }
+
                 if (_myCandles == null ||
                 _myCandles.Count < 50)
                 {
@@ -5555,17 +5866,23 @@ ContextMenuStrip menu)
 
                     if (labelSeries == null)
                     {
-                        labelSeries = new Series(series[i].Name + "label");
+                        // Reuse a label still pending removal: Series.Add throws on a duplicate name.
+                        labelSeries = _chart.Series.FindByName(series[i].Name + "label");
+
+                        if (labelSeries == null)
+                        {
+                            labelSeries = new Series(series[i].Name + "label");
+                            labelSeries.ChartArea = series[i].ChartArea;
+                            labelSeries.MarkerStyle = MarkerStyle.Diamond;
+                            labelSeries.MarkerSize = 10;
+                            labelSeries.ChartType = SeriesChartType.Point;
+                            labelSeries.XAxisType = AxisType.Primary;
+                            labelSeries.YAxisType = AxisType.Secondary;
+
+                            _chart.Series.Add(labelSeries);
+                        }
+
                         _labelSeries.Add(labelSeries);
-                        labelSeries.ChartArea = series[i].ChartArea;
-                        labelSeries.MarkerStyle = MarkerStyle.Diamond;
-                        labelSeries.MarkerSize = 10;
-                        labelSeries.ChartType = SeriesChartType.Point;
-                        labelSeries.XAxisType = AxisType.Primary;
-                        labelSeries.YAxisType = AxisType.Secondary;
-
-                        _chart.Series.Add(labelSeries);
-
                     }
 
                     labelSeries.Color = series[i].Points[index].Color;
@@ -5702,7 +6019,7 @@ ContextMenuStrip menu)
 
             for (int i = 0; i < _chart.ChartAreas.Count; i++)
             {
-                if ( !double.IsNaN(_chart.ChartAreas[i].CursorY.Position))
+                if (double.IsFinite(_chart.ChartAreas[i].CursorY.Position))
                 {
                     area = _chart.ChartAreas[i];
                     break;
@@ -5755,9 +6072,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<string, string, string, decimal, Color, bool>(PaintLabelOnY2), name, nameArea, label, positionOnY, color, isPrime);
+                RunOnUi(() => PaintLabelOnY2(name, nameArea, label, positionOnY, color, isPrime));
                 return;
             }
 
@@ -5768,9 +6085,24 @@ ContextMenuStrip menu)
                 return;
             }
 
-            double min = Convert.ToDouble(positionOnY);
+            double interval = area.AxisY2.Interval;
+            if (!double.IsFinite(interval) || Math.Abs(interval) > AxisBoundsGuard.DecimalSafeBound)
+            {
+                return;
+            }
 
-            double max = Convert.ToDouble(positionOnY + Convert.ToDecimal(area.AxisY2.Interval) / 20);
+            double min = Convert.ToDouble(positionOnY);
+            // Vendor sums FromPosition+ToPosition in decimal; keep the position below half the safe bound
+            if (!double.IsFinite(min) || Math.Abs(min) > AxisBoundsGuard.DecimalSafeBound / 2)
+            {
+                return;
+            }
+
+            double max = min + interval / 20;
+            if (!double.IsFinite(max) || Math.Abs(max) > AxisBoundsGuard.DecimalSafeBound)
+            {
+                return;
+            }
 
             try
             {
@@ -5855,9 +6187,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<string, string, Color>(ClearLabelOnY2), name, nameArea,color);
+                RunOnUi(() => ClearLabelOnY2(name, nameArea, color));
                 return;
             }
 
@@ -5923,9 +6255,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<string>(RePaintPrimeLines), areaName);
+                RunOnUi(() => RePaintPrimeLines(areaName));
                 return;
             }
 
@@ -5936,7 +6268,18 @@ ContextMenuStrip menu)
                 return;
             }
 
-            if(area.AxisY2.Interval == 0)
+            if (!double.IsFinite(area.AxisY2.Interval) || area.AxisY2.Interval <= 0)
+            {
+                return;
+            }
+
+            if (!AxisBoundsGuard.TryFiniteBounds(area.AxisY2.Minimum, area.AxisY2.Maximum, out _, out _))
+            {
+                return;
+            }
+
+            // Interval above the axis span is an invalid scale; the tail position then leaves the decimal range
+            if (area.AxisY2.Interval > area.AxisY2.Maximum - area.AxisY2.Minimum)
             {
                 return;
             }
@@ -6172,15 +6515,25 @@ ContextMenuStrip menu)
 
                         if (series.Name == "SeriesCandle")
                         {
+                            double lastClose = series.Points[realIndex].YValues[3];
+                            if (!double.IsFinite(lastClose) || Math.Abs(lastClose) > AxisBoundsGuard.DecimalSafeBound)
+                            {
+                                continue;
+                            }
+
                             PaintLabelOnY2(series.Name + "Label", series.ChartArea,
-                                (Math.Round(series.Points[realIndex].YValues[3], rounder)).ToString(_culture),
-                                (decimal)series.Points[realIndex].YValues[3], series.Points[realIndex].Color, true);
+                                (Math.Round(lastClose, rounder)).ToString(_culture),
+                                (decimal)lastClose, series.Points[realIndex].Color, true);
                         }
                         // RightLabel  Метки для Candle - High, Low, Close [справа] рисуем в цвете
                         else if (series.ChartTypeName == "Candlestick")
                         {
                             double[] yVals = series.Points[realIndex].YValues;
                             double selectedValue = yVals.FirstOrDefault(val => val != 0);
+                            if (!double.IsFinite(selectedValue) || Math.Abs(selectedValue) > AxisBoundsGuard.DecimalSafeBound)
+                            {
+                                continue;
+                            }
 
                             decimal closeVal = Convert.ToDecimal(selectedValue);
 
@@ -6190,7 +6543,13 @@ ContextMenuStrip menu)
                         }
                         else
                         {
-                            decimal value = Convert.ToDecimal(series.Points[realIndex].YValues[0]);
+                            double lastValue = series.Points[realIndex].YValues[0];
+                            if (!double.IsFinite(lastValue) || Math.Abs(lastValue) > AxisBoundsGuard.DecimalSafeBound)
+                            {
+                                continue;
+                            }
+
+                            decimal value = Convert.ToDecimal(lastValue);
 
                             value = (Math.Round(value, rounder));
 
@@ -7271,7 +7630,7 @@ ContextMenuStrip menu)
                 }
                 else
                 {
-                    if (_chart.ChartAreas[0].AxisX.ScaleView.Size == double.NaN)
+                    if (double.IsNaN(_chart.ChartAreas[0].AxisX.ScaleView.Size))
                     {
                         return;
                     }
@@ -7533,9 +7892,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action<string, bool>(ResizeYAxisOnArea), areaName,full);
+                    RunOnUi(() => ResizeYAxisOnArea(areaName, full));
                     return;
                 }
 
@@ -7730,8 +8089,17 @@ ContextMenuStrip menu)
                     return;
                 }
 
-                area.AxisY2.Maximum = max;
-                area.AxisY2.Minimum = min;
+                double safeMin;
+                double safeMax;
+
+                if (!AxisBoundsGuard.TryFiniteBounds(min, max, out safeMin, out safeMax))
+                {
+                    SendLogMessage("ResizeYAxisOnArea. Axis bounds rejected as not decimal-representable: min=" + min + " max=" + max, LogMessageType.Error);
+                    return;
+                }
+
+                area.AxisY2.Maximum = safeMax;
+                area.AxisY2.Minimum = safeMin;
 
                 int rounder = areaSize.Decimals + 2;
                 if (rounder > 15)
@@ -7823,7 +8191,7 @@ ContextMenuStrip menu)
                 double max = series.Points[x].YValues.Max();
 
                 if (max != 0 &&
-                    max != double.NaN &&
+                    !double.IsNaN(max) &&
                     max > currentLength.Ymax)
                 {
                     currentLength.Ymax = max;
@@ -7832,7 +8200,7 @@ ContextMenuStrip menu)
                 double min = series.Points[x].YValues.Min();
 
                 if (min != 0
-                    && min != double.NaN
+                    && !double.IsNaN(min)
                     && min < currentLength.Ymin)
                 {
                     currentLength.Ymin = min;
@@ -7972,9 +8340,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action(ResizeXAxis));
+                RunOnUi(ResizeXAxis);
 
                 return;
             }
@@ -8072,9 +8440,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action(ResizeTickArea));
+                RunOnUi(ResizeTickArea);
                 return;
             }
 
@@ -8137,9 +8505,17 @@ ContextMenuStrip menu)
                     return;
                 }
 
+                double safeMin;
+                double safeMax;
 
-                area.AxisY2.Maximum = maxResult;
-                area.AxisY2.Minimum = minResult;
+                if (!AxisBoundsGuard.TryFiniteBounds(minResult, maxResult, out safeMin, out safeMax))
+                {
+                    SendLogMessage("ResizeTickArea. Axis bounds rejected as not decimal-representable: min=" + minResult + " max=" + maxResult, LogMessageType.Error);
+                    return;
+                }
+
+                area.AxisY2.Maximum = safeMax;
+                area.AxisY2.Minimum = safeMin;
             }
             catch (Exception error)
             {
@@ -8159,9 +8535,9 @@ ContextMenuStrip menu)
                 {
                     return;
                 }
-                if (_chart.InvokeRequired)
+                if (MustMarshalToUiThread())
                 {
-                    _chart.Invoke(new Action(ClearZoom));
+                    RunOnUi(ClearZoom);
                     return;
                 }
 
@@ -8200,9 +8576,9 @@ ContextMenuStrip menu)
             {
                 return;
             }
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<int>(MoveChartToTheRightLogic), scaleSize);
+                RunOnUi(() => MoveChartToTheRightLogic(scaleSize));
 
                 return;
             }
@@ -8278,9 +8654,9 @@ ContextMenuStrip menu)
 
         private void ChangeOpenScaleSize(int value)
         {
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<int>(ChangeOpenScaleSize), value);
+                RunOnUi(() => ChangeOpenScaleSize(value));
                 return;
             }
 
@@ -8310,9 +8686,9 @@ ContextMenuStrip menu)
 
         public void SetAxisXPositionFromRight(int xPosition)
         {
-            if (_chart.InvokeRequired)
+            if (MustMarshalToUiThread())
             {
-                _chart.Invoke(new Action<int>(SetAxisXPositionFromRight), xPosition);
+                RunOnUi(() => SetAxisXPositionFromRight(xPosition));
                 return;
             }
 

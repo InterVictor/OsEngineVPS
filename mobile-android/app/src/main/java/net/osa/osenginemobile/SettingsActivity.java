@@ -158,7 +158,7 @@ public final class SettingsActivity extends Activity {
             buttons.addView(smallButton(getString(R.string.vps_connect_row), true, view ->
                 startActivity(new Intent(this, MainActivity.class).putExtra(MainActivity.EXTRA_VPS, id))));
             buttons.addView(smallButton(getString(R.string.vps_rename_button), false, view -> askRename(id)));
-            if (!TerminalKey.FIRST_VPS.equals(id))
+            if (ids.size() > 1)
                 buttons.addView(smallButton(getString(R.string.vps_remove_button), false, view -> askRemove(id)));
         }
         refreshUpdateVps();
@@ -171,9 +171,11 @@ public final class SettingsActivity extends Activity {
         button.setGravity(android.view.Gravity.CENTER);
         button.setTextColor(getColor(accent ? R.color.orange : R.color.text_primary));
         button.setBackgroundResource(R.drawable.restart_outline);
-        button.setPadding(dp(14), 0, dp(14), 0);
+        button.setPadding(dp(6), 0, dp(6), 0);
+        button.setSingleLine(true);
         button.setOnClickListener(listener);
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, dp(40));
+        // equal widths: the row of three buttons fits a narrow phone
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(40), 1f);
         params.topMargin = dp(6);
         params.rightMargin = dp(8);
         button.setLayoutParams(params);
@@ -223,7 +225,7 @@ public final class SettingsActivity extends Activity {
             .setPositiveButton(R.string.vps_remove_button, (dialog, which) -> {
                 RemoteSsh.close(id);
                 profile.remove(id);
-                if (updateVps.equals(id)) updateVps = TerminalKey.FIRST_VPS;
+                if (updateVps.equals(id)) updateVps = profile.ids().get(0);
                 renderVpsList();
             })
             .show();
@@ -232,8 +234,8 @@ public final class SettingsActivity extends Activity {
     /** the update section names its VPS, and lets the user pick another one when there are several */
     private void refreshUpdateVps() {
         TextView pick = findViewById(R.id.update_vps);
+        if (!profile.ids().contains(updateVps)) updateVps = profile.ids().get(0);
         if (profile.ids().size() < 2) { pick.setVisibility(View.GONE); return; }
-        if (!profile.ids().contains(updateVps)) updateVps = TerminalKey.FIRST_VPS;
         pick.setVisibility(View.VISIBLE);
         pick.setText(getString(R.string.vps_pick_for_update, profile.name(updateVps)));
     }

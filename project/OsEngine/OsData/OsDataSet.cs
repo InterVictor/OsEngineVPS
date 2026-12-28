@@ -8,7 +8,6 @@ using OsEngine.Language;
 using OsEngine.Logging;
 using OsEngine.Market;
 using OsEngine.Market.Servers;
-using OsEngine.Market.Servers.BitMartFutures.Json;
 using OsEngine.Market.Servers.Entity;
 using OsEngine.OsData.BinaryEntity;
 using OsEngine.OsTrader.Panels.Tab;
@@ -77,6 +76,33 @@ namespace OsEngine.OsData
             }
         }
 
+        /// <summary>
+        /// Applies the set date window to every security row and saves the set.
+        /// Rows keeping their own window lose it and return to following the set;
+        /// the set journal receives the number of cleared own windows.
+        /// </summary>
+        public int ApplyTimeWindowToAllSecurities()
+        {
+            int clearedOwnWindows = 0;
+
+            for (int i = 0; SecuritiesLoad != null && i < SecuritiesLoad.Count; i++)
+            {
+                if (SecuritiesLoad[i].TimeWindowFollowsSet == false)
+                {
+                    clearedOwnWindows++;
+                }
+
+                SecuritiesLoad[i].TimeWindowFollowsSet = true;
+                SecuritiesLoad[i].CopySettingsFromParam(BaseSettings);
+            }
+
+            SendNewLogMessage(OsLocalization.Data.Label111 + " " + clearedOwnWindows, LogMessageType.System);
+
+            Save();
+
+            return clearedOwnWindows;
+        }
+
         private void Load()
         {
             if (!File.Exists("Data\\" + SetName + @"\\Settings.txt"))
@@ -99,6 +125,9 @@ namespace OsEngine.OsData
                     {
                         SecuritiesLoad.Add(new SecurityToLoad());
                         SecuritiesLoad[SecuritiesLoad.Count - 1].Load(reader.ReadLine());
+                        SecuritiesLoad[SecuritiesLoad.Count - 1].TimeWindowFollowsSet =
+                            SecuritiesLoad[SecuritiesLoad.Count - 1].SettingsToLoadSecurities.TimeStart == BaseSettings.TimeStart
+                            && SecuritiesLoad[SecuritiesLoad.Count - 1].SettingsToLoadSecurities.TimeEnd == BaseSettings.TimeEnd;
                         SecuritiesLoad[SecuritiesLoad.Count - 1].NewLogMessageEvent += SendNewLogMessage;
                     }
 
@@ -149,6 +178,9 @@ namespace OsEngine.OsData
                     {
                         SecuritiesLoad.Add(new SecurityToLoad());
                         SecuritiesLoad[SecuritiesLoad.Count - 1].Load(reader.ReadLine(), "Set_" + setName);
+                        SecuritiesLoad[SecuritiesLoad.Count - 1].TimeWindowFollowsSet =
+                            SecuritiesLoad[SecuritiesLoad.Count - 1].SettingsToLoadSecurities.TimeStart == BaseSettings.TimeStart
+                            && SecuritiesLoad[SecuritiesLoad.Count - 1].SettingsToLoadSecurities.TimeEnd == BaseSettings.TimeEnd;
                         SecuritiesLoad[SecuritiesLoad.Count - 1].NewLogMessageEvent += SendNewLogMessage;
                     }
 
@@ -923,7 +955,7 @@ namespace OsEngine.OsData
             }
             else
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, type);
             }
         }
 
@@ -983,8 +1015,13 @@ namespace OsEngine.OsData
 
             SettingsToLoadSecurities.Source = param.Source;
             SettingsToLoadSecurities.SourceName = param.SourceName;
-            SettingsToLoadSecurities.TimeStart = param.TimeStart;
-            SettingsToLoadSecurities.TimeEnd = param.TimeEnd;
+
+            if (TimeWindowFollowsSet)
+            {
+                SettingsToLoadSecurities.TimeStart = param.TimeStart;
+                SettingsToLoadSecurities.TimeEnd = param.TimeEnd;
+            }
+
             SettingsToLoadSecurities.MarketDepthDepth = param.MarketDepthDepth;
             SettingsToLoadSecurities.NeedToUpdate = param.NeedToUpdate;
             SettingsToLoadSecurities.TfMarketDepthHistIsOn = param.TfMarketDepthHistIsOn;
@@ -994,6 +1031,33 @@ namespace OsEngine.OsData
         }
 
         public SettingsToLoadSecurity SettingsToLoadSecurities = new SettingsToLoadSecurity();
+
+        // Runtime flag derived at load: false when this row keeps a window different from the set.
+        public bool TimeWindowFollowsSet = true;
+
+        /// <summary>
+        /// Gives the row its own date window. The following flag is what spares this
+        /// window from set-level mass updates; loaders resynchronise through ActivateLoaders.
+        /// </summary>
+        public void SetOwnTimeWindow(DateTime from, DateTime to)
+        {
+            SettingsToLoadSecurities.TimeStart = from;
+            SettingsToLoadSecurities.TimeEnd = to;
+            TimeWindowFollowsSet = false;
+            ActivateLoaders();
+        }
+
+        /// <summary>
+        /// Returns the row to the set date window. The flag derivation at load sees the
+        /// window equality, so the next set-level update changes this row again.
+        /// </summary>
+        public void FollowSetTimeWindow(DateTime from, DateTime to)
+        {
+            SettingsToLoadSecurities.TimeStart = from;
+            SettingsToLoadSecurities.TimeEnd = to;
+            TimeWindowFollowsSet = true;
+            ActivateLoaders();
+        }
 
         public void Delete()
         {
@@ -1387,7 +1451,7 @@ namespace OsEngine.OsData
             }
             else
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, type);
             }
         }
 
@@ -1716,6 +1780,16 @@ namespace OsEngine.OsData
                 return;
             }
 
+            // BUG-0397 (review S1): негативное окно (TimeEnd < TimeStart) даёт interval<0, и цикл
+            // пиров шагнул бы в прошлое навсегда — break-гейты ниже проверяют только «>», гейтов
+            // отмены внутри while нет. Негативная ширина = пустой список пиров, как пустое окно.
+            // from==to не гейтим: интервал 0 завершает цикл сразу, вырожденный запрос гасит realEnd (T3).
+            if (TimeEnd < TimeStart)
+            {
+                DataPies = new List<DataPie>();
+                return;
+            }
+
             if (TimeFrame == TimeFrame.MarketDepth && MDType == MarketDepthsLoaderType.OnLine)
             {
                 Status = SecurityLoadStatus.Loading;
@@ -1755,7 +1829,9 @@ namespace OsEngine.OsData
                 }
                 else
                 {
-                    interval = new TimeSpan(0, 0, 0, 0);
+                    // BUG-0397: суб-дневное окно = один пир [TimeStart..TimeEnd].
+                    // Нулевой интервал давал вырожденный пир, а LoadTradeDataPieFromServer грузил за него сутки.
+                    interval = timeInSet;
                 }
             }
 
@@ -1877,6 +1953,10 @@ namespace OsEngine.OsData
 
         private string _saveStrCandleCount;
 
+        private DateTime _lastExitSaveErrorLogTime;
+
+        private int _lastExitSaveErrorCause;
+
         #endregion
 
         #region Candles
@@ -1984,10 +2064,18 @@ namespace OsEngine.OsData
             SendNewLogMessage("Try load sec: " + id + " " + SecName + " , tf: " + TimeFrame +
                 " , start: " + pie.Start.ToShortDateString() + " , end: " + pie.End.ToShortDateString(), LogMessageType.System);
 
+            // BUG-0437: хвостовой пир не берёт данные за границей окна; аналог клампа BUG-0397 в трейд-пути.
+            // Средние пиры сохраняют подкладку +23:59, пока она не выходит за TimeEnd.
+            DateTime realEnd = pie.End.AddHours(23).AddMinutes(59);
+            if (realEnd > TimeEnd)
+            {
+                realEnd = TimeEnd;
+            }
+
             List<Candle> candles =
                 server.GetCandleDataToSecurity(
                     id, SecClass, timeFrameBuilder,
-                    pie.Start, pie.End.AddHours(23).AddMinutes(59), pie.Start, false);
+                    pie.Start, realEnd, pie.Start, false);
 
             if (candles == null ||
                 candles.Count == 0)
@@ -1998,7 +2086,21 @@ namespace OsEngine.OsData
                 return;
             }
 
-            pie.SetNewCandlesInPie(candles);
+            pie.FilterEnd = realEnd;
+
+            if (pie.SetNewCandlesInPie(candles) == false)
+            {
+                return;
+            }
+
+            // The first candle of the response is checked; a connector returning candles from before
+            // the window start is out of contract and this signal does not cover it.
+            if (candles[0].TimeStart > pie.Start.Add(timeFrameBuilder.TimeFrameTimeSpan))
+            {
+                SendNewLogMessage("Candles partial. sec: " + id + " " + SecName + " , tf: " + TimeFrame +
+                    " , start: " + pie.Start.ToString() + " , first candle: " + candles[0].TimeStart.ToString() +
+                    " , end: " + pie.End.ToString(), LogMessageType.System);
+            }
 
             SendNewLogMessage("Candles Load Successfully. sec: " + id + " " + SecName + " , tf: " + TimeFrame +
 " , start: " + pie.Start.ToShortDateString() + " , end: " + pie.End.ToString(), LogMessageType.System);
@@ -2158,6 +2260,10 @@ namespace OsEngine.OsData
 
                 DataPies[i].CountTriesToLoadSet = DataPies[i].CountTriesToLoadSet + 1;
 
+                // BUG-0397: отмена (Regime Off, _isDeleted) проверяется между пир-вызовами; внутри
+                // GetTickDataToSecurity пагинация не прерывается — Off/Delete срабатывают на worker-тике
+                // (≤5с) + конец текущего вызова. Полная отмена = CancellationToken в подписи IServer,
+                // кросс-коннекторное изменение — отдельный баг.
                 LoadTradeDataPieFromServer(DataPies[i], server);
 
                 if (_isDeleted) { return; }
@@ -2196,9 +2302,17 @@ namespace OsEngine.OsData
             SendNewLogMessage("Try load sec: " + id + " " + SecName + " , tf: " + TimeFrame +
                 " , start: " + pie.Start.ToShortDateString() + " , end: " + pie.End.ToShortDateString(), LogMessageType.System);
 
+            // BUG-0397: хвостовой пир не берёт данные за границей окна; средние пиры сохраняют
+            // подкладку +1сут — она покрывает день, пропускаемый шагом тик-пиров (timeStart = timeNow.AddDays(1)).
+            DateTime realEnd = pie.End.AddDays(1);
+            if (realEnd > TimeEnd)
+            {
+                realEnd = TimeEnd;
+            }
+
             List<Trade> trades =
                 server.GetTickDataToSecurity(
-                    id, SecClass, pie.Start, pie.End.AddDays(1), pie.Start, false);
+                    id, SecClass, pie.Start, realEnd, pie.Start, false);
 
             if (trades == null ||
                 trades.Count == 0)
@@ -2209,7 +2323,12 @@ namespace OsEngine.OsData
                 return;
             }
 
-            pie.SetNewTradesInPie(trades);
+            pie.FilterEnd = realEnd;
+
+            if (pie.SetNewTradesInPie(trades) == false)
+            {
+                return;
+            }
 
             SendNewLogMessage("Trades Load Successfully. sec: " + id + " " + SecName + " , tf: " + TimeFrame +
 " , start: " + pie.Start.ToShortDateString() + " , end: " + pie.End.ToShortDateString(), LogMessageType.System);
@@ -2269,15 +2388,26 @@ namespace OsEngine.OsData
                 return;
             }
 
-            _saveStrCandleCount = curSaveStrObjectsCount;
+            string pathExitTempFile = _pathMyTempPieInTfFolder + "\\Exit_" + SecName.RemoveExcessFromSecurityName() + ".tmp";
+            bool tempIsOnlyCopy = false;
+
             try
             {
-                if (File.Exists(_pathMyTxtFile) == true)
+                bool tempWasRecreated = !Directory.Exists(_pathMyTempPieInTfFolder);
+
+                if (tempWasRecreated)
                 {
-                    File.Delete(_pathMyTxtFile);
+                    Directory.CreateDirectory(_pathMyTempPieInTfFolder);
+                }
+
+                // A sidecar left by a broken run would leak foreign trades into the new payload
+                if (File.Exists(pathExitTempFile))
+                {
+                    File.Delete(pathExitTempFile);
                 }
 
                 Trade lastTradeInLastPie = null;
+                int prevPieIndex = -1;
 
                 for (int i = 0; i < DataPies.Count; i++)
                 {
@@ -2292,23 +2422,108 @@ namespace OsEngine.OsData
                     if (lastTradeInLastPie != null
                         && curTrades[0].Time < lastTradeInLastPie.Time)
                     {
+                        // A rejected input is remembered as attempted: retry is meaningful only when pies change
+                        _saveStrCandleCount = curSaveStrObjectsCount;
+
                         if (NewLogMessageEvent != null)
                         {
-                            NewLogMessageEvent(SecName + " " + TimeFrame + " Connector error. Trade time in pie Out of order", LogMessageType.Error);
+                            NewLogMessageEvent(SecName + " " + TimeFrame + " Connector error. Trade time in pie Out of order. Pie " + prevPieIndex + " -> " + i + ", last " + lastTradeInLastPie.Time + ", first " + curTrades[0].Time + ", temp " + DataPies[i].TempFileName + ", prev temp " + DataPies[prevPieIndex].TempFileName, LogMessageType.Error);
                         }
                         return;
                     }
 
                     lastTradeInLastPie = curTrades[^1];
+                    prevPieIndex = i;
 
-                    using (StreamWriter writer = new StreamWriter(_pathMyTxtFile, true))
+                    using (FileStream stream = new FileStream(pathExitTempFile, FileMode.Append, FileAccess.Write))
+                    using (StreamWriter writer = new StreamWriter(stream))
                     {
                         for (int i2 = 0; i2 < curTrades.Count; i2++)
                         {
                             writer.WriteLine(curTrades[i2].GetSaveString());
                         }
+
+                        writer.Flush();
+
+                        // OS buffers must reach the sidecar before the target is replaced
+                        stream.Flush(true);
                     }
                 }
+
+                // An empty payload has nothing to publish: previous file stays, no success log
+                if (prevPieIndex < 0)
+                {
+                    // A recreated Temp folder means an external wipe: stay silent until data arrives again
+                    if (!tempWasRecreated)
+                    {
+                        LogExitSaveErrorDebounced(typeof(FileNotFoundException).Name.GetHashCode(),
+                            SecName + " " + TimeFrame + " Exit save skipped: sidecar FileNotFound, payload empty. Previous file kept");
+                    }
+
+                    return;
+                }
+
+                // Sidecar and target share one volume: both paths come from the same OsData storage root
+                if (File.Exists(_pathMyTxtFile))
+                {
+                    try
+                    {
+                        File.Replace(pathExitTempFile, _pathMyTxtFile, null);
+                    }
+                    catch (Exception replaceError) when
+                    (
+                        replaceError is PlatformNotSupportedException
+                        || (replaceError is IOException
+                            && (System.Runtime.InteropServices.Marshal.GetHRForException(replaceError) & 0xFFFF) == 1)
+                    )
+                    {
+                        // Volumes without File.Replace support keep delete+move; the loss window is a known trade-off
+                        if (NewLogMessageEvent != null)
+                        {
+                            NewLogMessageEvent(SecName + " " + TimeFrame + " File.Replace unavailable, using delete+move. " + replaceError.ToString(), LogMessageType.Error);
+                        }
+
+                        File.Delete(_pathMyTxtFile);
+
+                        try
+                        {
+                            File.Move(pathExitTempFile, _pathMyTxtFile);
+                        }
+                        catch (Exception moveError)
+                        {
+                            // The target is already deleted: copy the sidecar back to avoid losing the file
+                            try
+                            {
+                                File.Copy(pathExitTempFile, _pathMyTxtFile);
+
+                                if (NewLogMessageEvent != null)
+                                {
+                                    NewLogMessageEvent(SecName + " " + TimeFrame + " File.Move failed, target restored by copy. " + moveError.ToString(), LogMessageType.Error);
+                                }
+                            }
+                            catch (Exception copyError)
+                            {
+                                // Copy-back failed: the sidecar is the only copy of data, never remove it
+                                tempIsOnlyCopy = true;
+
+                                if (NewLogMessageEvent != null)
+                                {
+                                    NewLogMessageEvent(SecName + " " + TimeFrame + " File.Move failed and copy-back failed. " + copyError.ToString(), LogMessageType.Error);
+                                }
+                            }
+
+                            throw;
+                        }
+                    }
+                }
+                else
+                {
+                    File.Move(pathExitTempFile, _pathMyTxtFile);
+                }
+
+                _saveStrCandleCount = curSaveStrObjectsCount;
+                _lastExitSaveErrorCause = 0;
+                _lastExitSaveErrorLogTime = DateTime.MinValue;
 
                 if (NewLogMessageEvent != null)
                 {
@@ -2318,12 +2533,49 @@ namespace OsEngine.OsData
             catch (Exception error)
             {
                 if (_isDeleted) { return; }
-                if (NewLogMessageEvent != null)
+
+                LogExitSaveErrorDebounced(error.HResult ^ error.GetType().Name.GetHashCode(),
+                    SecName + " " + TimeFrame + " Target " + _pathMyTxtFile + ". " + error.ToString());
+            }
+            finally
+            {
+                // No outcome may leave the sidecar behind: the next run would append into it
+                if (!tempIsOnlyCopy && File.Exists(pathExitTempFile))
                 {
-                    NewLogMessageEvent(error.ToString(), LogMessageType.Error);
+                    try
+                    {
+                        File.Delete(pathExitTempFile);
+                    }
+                    catch (Exception cleanupError)
+                    {
+                        if (!_isDeleted)
+                        {
+                            LogExitSaveErrorDebounced(cleanupError.HResult ^ cleanupError.GetType().Name.GetHashCode(),
+                                SecName + " " + TimeFrame + " Cannot remove " + pathExitTempFile + ". " + cleanupError.ToString());
+                        }
+                    }
                 }
             }
 
+        }
+
+        // Repeats of one cause are throttled: a persistent transient failure must not flood the log
+        private void LogExitSaveErrorDebounced(int cause, string text)
+        {
+            DateTime now = DateTime.Now;
+
+            if (_lastExitSaveErrorCause == cause && (now - _lastExitSaveErrorLogTime).TotalMinutes < 1)
+            {
+                return;
+            }
+
+            _lastExitSaveErrorCause = cause;
+            _lastExitSaveErrorLogTime = now;
+
+            if (NewLogMessageEvent != null)
+            {
+                NewLogMessageEvent(text, LogMessageType.Error);
+            }
         }
 
         #endregion
@@ -2473,7 +2725,10 @@ namespace OsEngine.OsData
 
             (DateTime earlyFileDate, DateTime lateFileDate) = CheckMDTimeInSet(marketDepthFiles);
 
-            pie.SaveMarketDepthInfoPieInTempFile(earlyFileDate, lateFileDate, marketDepthFiles.Count);
+            if (pie.SaveMarketDepthInfoPieInTempFile(earlyFileDate, lateFileDate, marketDepthFiles.Count) == false)
+            {
+                return;
+            }
 
             pie.UpDateStatus();
 
@@ -2693,6 +2948,7 @@ namespace OsEngine.OsData
                 MarketDepthSource.Clear();
                 MarketDepthSource.Delete();
                 MarketDepthSource.MarketDepthUpdateEvent -= MarketDepthSource_MarketDepthUpdateEvent;
+                MarketDepthSource.NewTickEvent -= MarketDepthSource_NewTickEvent;
                 MarketDepthSource.LogMessageEvent -= SendNewLogMessage;
                 MarketDepthSource = null;
             }
@@ -2718,6 +2974,7 @@ namespace OsEngine.OsData
             MarketDepthSource.TimeFrameBuilder.TimeFrame = TimeFrame.MarketDepth;
 
             MarketDepthSource.MarketDepthUpdateEvent += MarketDepthSource_MarketDepthUpdateEvent;
+            MarketDepthSource.NewTickEvent += MarketDepthSource_NewTickEvent;
             MarketDepthSource.LogMessageEvent += SendNewLogMessage;
 
             Task.Run(() => UpdateMarketDataAsync());
@@ -2726,7 +2983,7 @@ namespace OsEngine.OsData
             //worker.Start();
         }
 
-        private void CreateHeader(BinaryWriter writer, MarketDepth md)
+        private void CreateHeader(BinaryWriter writer, DateTime firstEventTime)
         {
             try
             {
@@ -2736,18 +2993,19 @@ namespace OsEngine.OsData
                 WriteString(writer, "OsEngine");
                 WriteString(writer, $"VolumeStep:{_volumeStep}");
 
-                long startTicks = DateTime.UtcNow.Ticks;
+                _lastTimeStamp = TimeManager.GetTimeStampMillisecondsFromStartTime(firstEventTime);
 
-                _lastTimeStamp = TimeManager.GetTimeStampMillisecondsFromStartTime(md.Time);
+                writer.Write(firstEventTime.Ticks);
 
-                writer.Write(startTicks);
-
-                byte streamCount = (byte)1;
+                byte streamCount = (byte)2;
                 writer.Write(streamCount);
 
                 string instrumentCode = $"{_serverType.ToString()}:{_secName}:{_secClass}:1:{_priceStep}";
 
                 writer.Write(GetStreamId(StreamType.Quotes));
+                WriteString(writer, instrumentCode);
+
+                writer.Write(GetStreamId(StreamType.Deals));
                 WriteString(writer, instrumentCode);
 
                 writer.Flush();
@@ -2793,7 +3051,7 @@ namespace OsEngine.OsData
             }
         }
 
-        private void WriteFrameHeader(DataBinaryWriter writer, DateTime time, ref long lastTimeStamp, StreamType streamType)
+        private void WriteFrameHeader(DataBinaryWriter writer, DateTime time, ref long lastTimeStamp, byte streamIndex)
         {
             try
             {
@@ -2804,6 +3062,7 @@ namespace OsEngine.OsData
                 _lastFrameDateTime = time;
 
                 writer.WriteGrowing(diff);
+                writer.Write(streamIndex);
             }
             catch (Exception ex)
             {
@@ -2815,15 +3074,15 @@ namespace OsEngine.OsData
 
         #region Thread converter
 
-        private void CreateStream(MarketDepth md)
+        private void CreateStream(DateTime firstEventTime)
         {
             _fileStream = new FileStream(_filePath, FileMode.Create, FileAccess.Write);
             _binaryWriter = new DataBinaryWriter(_fileStream);
 
-            CreateHeader(_binaryWriter, md);
+            CreateHeader(_binaryWriter, firstEventTime);
         }
 
-        private async void UpdateMarketDataAsync()
+        private void UpdateMarketDataAsync()
         {
             while (true)
             {
@@ -2839,68 +3098,76 @@ namespace OsEngine.OsData
 
                         OffStream();
 
-                        await Task.Delay(500);
-                        //Thread.Sleep(500);
+                        Thread.Sleep(500);
                         continue;
                     }
 
-                    if (MarketDepthQueue.IsEmpty == false)
+                    object item;
+
+                    if (MarketDepthQueue.TryDequeue(out item))
                     {
-                        MarketDepth md = null;
+                        if (item == null) continue;
 
-                        if (MarketDepthQueue.TryDequeue(out md))
+                        DateTime eventTime = item is MarketDepth
+                            ? ((MarketDepth)item).Time
+                            : ((Trade)item).Time;
+
+                        if (_lastFrameDateTime.Date != eventTime.Date)
                         {
-                            if (md != null)
+                            _filePath = _pathSecurityFolder + "\\" + SecName.RemoveExcessFromSecurityName() + "." + DateTime.UtcNow.ToString("yyyy-MM-dd") + ".Both.qsh";
+
+                            bool fileExist = File.Exists(_filePath);
+
+                            if (fileExist == false)
                             {
-                                MarketDepth marketDepth = md;
+                                _lastMarketDepth = null;
+                                _lastMarketDepthPrice = 0;
+                                _lastTimeStamp = 0;
+                                _dealsStream = new DealsStream();
 
-                                if (marketDepth == null) continue;
-
-                                if (_lastFrameDateTime.Date != marketDepth.Time.Date)
-                                {
-                                    _filePath = _pathSecurityFolder + "\\" + SecName.RemoveExcessFromSecurityName() + "." + DateTime.UtcNow.ToString("yyyy-MM-dd") + ".Quotes" + ".qsh";
-
-                                    bool fileExist = File.Exists(_filePath);
-
-                                    if (fileExist == false)
-                                    {
-                                        _lastMarketDepth = null;
-                                        _lastMarketDepthPrice = 0;
-                                        _lastTimeStamp = 0;
-
-                                        OffStream();
-                                        CreateStream(marketDepth);
-                                    }
-                                    else if (_lastMarketDepth == null
-                                        && fileExist == true)
-                                    {
-                                        OffStream();
-                                        ReadBinaryFile();
-                                    }
-                                }
-
-                                if (_fileStream == null)
-                                {
-                                    _fileStream = new FileStream(_filePath, FileMode.Append, FileAccess.Write);
-                                }
-
-                                if (_binaryWriter == null)
-                                {
-                                    _binaryWriter = new DataBinaryWriter(_fileStream);
-                                }
-
-                                if (_lastMarketDepth == null)
-                                {
-                                    WriteFrameHeader(_binaryWriter, marketDepth.Time, ref _lastTimeStamp, StreamType.Quotes);
-                                    WriteFirstMarketDepthData(_binaryWriter, marketDepth);
-
-                                    _lastMarketDepth = marketDepth;
-                                }
-                                else
-                                {
-                                    WriteSecondMarketDepthData(_binaryWriter, marketDepth);
-                                }
+                                OffStream();
+                                CreateStream(eventTime);
                             }
+                            else if (_lastMarketDepth == null
+                                && fileExist == true)
+                            {
+                                OffStream();
+                                ReadBinaryFile();
+                            }
+                        }
+
+                        if (_fileStream == null)
+                        {
+                            _fileStream = new FileStream(_filePath, FileMode.Append, FileAccess.Write);
+                        }
+
+                        if (_binaryWriter == null)
+                        {
+                            _binaryWriter = new DataBinaryWriter(_fileStream);
+                        }
+
+                        if (item is MarketDepth)
+                        {
+                            MarketDepth marketDepth = (MarketDepth)item;
+
+                            if (_lastMarketDepth == null)
+                            {
+                                WriteFrameHeader(_binaryWriter, marketDepth.Time, ref _lastTimeStamp, (byte)0);
+                                WriteFirstMarketDepthData(_binaryWriter, marketDepth);
+
+                                _lastMarketDepth = marketDepth;
+                            }
+                            else
+                            {
+                                WriteSecondMarketDepthData(_binaryWriter, marketDepth);
+                            }
+                        }
+                        else if (item is Trade)
+                        {
+                            Trade trade = (Trade)item;
+
+                            WriteFrameHeader(_binaryWriter, trade.Time, ref _lastTimeStamp, (byte)1);
+                            _dealsStream.Write(_binaryWriter, trade, _priceStep, _volumeStep);
                         }
                     }
                 }
@@ -2911,6 +3178,7 @@ namespace OsEngine.OsData
                     _lastMarketDepth = null;
                     _lastMarketDepthPrice = 0;
                     _lastTimeStamp = 0;
+                    _dealsStream = new DealsStream();
 
                     OffStream();
                 }
@@ -2954,7 +3222,7 @@ namespace OsEngine.OsData
 
                 if (changes.Count > 0)
                 {
-                    WriteFrameHeader(writer, md.Time, ref _lastTimeStamp, StreamType.Quotes);
+                    WriteFrameHeader(writer, md.Time, ref _lastTimeStamp, (byte)0);
                     WriteChangesToFile(writer, changes);
                     _lastMarketDepth = md;
                 }
@@ -3220,24 +3488,29 @@ namespace OsEngine.OsData
 
                             int streamCount = dataReader.ReadByte();
 
-                            if (streamCount != 1) return false;
+                            if (streamCount != 2) return false;
 
-                            StreamType streamType = (StreamType)dataReader.ReadByte();
-                            if (streamType != StreamType.Quotes) return false;
-                            string securityName = dataReader.ReadString();
-
-                            string[] step = securityName.Split(':');
-
-                            double priceStep = 1;
-                            if (step.Length == 5)
+                            for (int i = 0; i < streamCount; i++)
                             {
-                                if (double.TryParse(step[4].Replace(',', '.'), NumberStyles.Float, NumberFormatInfo.InvariantInfo, out priceStep))
+                                StreamType streamType = (StreamType)dataReader.ReadByte();
+                                string securityName = dataReader.ReadString();
+
+                                if (streamType == StreamType.Quotes)
                                 {
-                                    _priceStep = (decimal)priceStep;
+                                    string[] step = securityName.Split(':');
+
+                                    double priceStep = 1;
+                                    if (step.Length == 5)
+                                    {
+                                        if (double.TryParse(step[4].Replace(',', '.'), NumberStyles.Float, NumberFormatInfo.InvariantInfo, out priceStep))
+                                        {
+                                            _priceStep = (decimal)priceStep;
+                                        }
+                                        else return false;
+                                    }
+                                    else return false;
                                 }
-                                else return false;
                             }
-                            else return false;
 
                             break;
 
@@ -3247,6 +3520,7 @@ namespace OsEngine.OsData
                     }
 
                     MarketDepth marketDepth = new MarketDepth();
+                    _dealsStream = new DealsStream();
 
                     try
                     {
@@ -3255,10 +3529,19 @@ namespace OsEngine.OsData
                             _lastTimeStamp = dataReader.ReadGrowing(_lastTimeStamp);
                             DateTime time = TimeManager.GetDateTimeFromStartTimeMilliseconds(_lastTimeStamp);
 
-                            marketDepth.SetMarketDepthFromBinaryFile(dataReader, _priceStep, _volumeStep, _lastTimeStamp);
-                            marketDepth.Time = time;
-                            _lastMarketDepth = marketDepth;
-                            _lastMarketDepthPrice = marketDepth.LastBinaryPrice;
+                            byte streamIndex = dataReader.ReadByte();
+
+                            if (streamIndex == 0)
+                            {
+                                marketDepth.SetMarketDepthFromBinaryFile(dataReader, _priceStep, _volumeStep, _lastTimeStamp);
+                                marketDepth.Time = time;
+                                _lastMarketDepth = marketDepth;
+                                _lastMarketDepthPrice = marketDepth.LastBinaryPrice;
+                            }
+                            else if (streamIndex == 1)
+                            {
+                                _dealsStream.Read(dataReader, _priceStep, _volumeStep);
+                            }
                         }
                     }
                     catch (EndOfStreamException)
@@ -3351,7 +3634,9 @@ namespace OsEngine.OsData
 
         public BotTabSimple MarketDepthSource;
 
-        private ConcurrentQueue<MarketDepth> MarketDepthQueue = new ConcurrentQueue<MarketDepth>();
+        private ConcurrentQueue<object> MarketDepthQueue = new ConcurrentQueue<object>();
+
+        private DealsStream _dealsStream = new DealsStream();
 
         public event Action<string, LogMessageType> NewLogMessageEvent;
 
@@ -3412,6 +3697,17 @@ namespace OsEngine.OsData
             MarketDepthQueue.Enqueue(md);
         }
 
+        private void MarketDepthSource_NewTickEvent(Trade trade)
+        {
+            if (_isDeleted == true) return;
+
+            if (IsLoad == false) return;
+
+            trade.Time = DateTime.UtcNow;
+
+            MarketDepthQueue.Enqueue(trade);
+        }
+
         #endregion
 
         #region Log
@@ -3426,7 +3722,7 @@ namespace OsEngine.OsData
             }
             else
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, type);
             }
         }
 
@@ -3603,6 +3899,11 @@ namespace OsEngine.OsData
 
         public string _pathMyTempPieInTfFolder;
 
+        // BUG-0418: край запроса этого пирога (кламплен к TimeEnd в лоадере). Фильтр записи temp
+        // режется им, а не подкладкой End+1сут: граница окна держится не только запросом.
+        // MinValue — лоадер не задал, фильтр сохраняет прежний потолок End+1сут (обратная совместимость).
+        public DateTime FilterEnd;
+
         public int CountTriesToLoadSet
         {
             get
@@ -3774,7 +4075,17 @@ namespace OsEngine.OsData
                     return _tempFileName;
                 }
 
-                _tempFileName = Start.ToString("yyyyMMdd") + "_" + End.ToString("yyyyMMdd") + ".txt";
+                // BUG-0417: окно внутри одного календарного дня получает имена с HHmmss.
+                // Без времени все суб-дневные окна одного дня делили один temp-файл:
+                // дофиксовый (до 0397) или чужой остаток маскировал незавершённую закачку.
+                if (End.Date == Start.Date)
+                {
+                    _tempFileName = Start.ToString("yyyyMMdd_HHmmss") + "_" + End.ToString("yyyyMMdd_HHmmss") + ".txt";
+                }
+                else
+                {
+                    _tempFileName = Start.ToString("yyyyMMdd") + "_" + End.ToString("yyyyMMdd") + ".txt";
+                }
 
                 return _tempFileName;
             }
@@ -3819,12 +4130,23 @@ namespace OsEngine.OsData
             }
         }
 
+        // Temp-папка может быть удалена извне после ctor загрузчика — воссоздаём перед каждой записью temp
+        private void EnsureTempFolderExists()
+        {
+            if (!Directory.Exists(_pathMyTempPieInTfFolder))
+            {
+                Directory.CreateDirectory(_pathMyTempPieInTfFolder);
+            }
+        }
+
         private void SavePieSettings()
         {
             string pathToTempFile = _pathMyTempPieInTfFolder + "\\" + "Settings_" + TempFileName;
 
             try
             {
+                EnsureTempFolderExists();
+
                 using (StreamWriter writer = new StreamWriter(pathToTempFile, false))
                 {
 
@@ -3832,18 +4154,22 @@ namespace OsEngine.OsData
 
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage("Error. Pie settings save failed. " + error.ToString(), LogMessageType.Error);
             }
         }
 
         #region Candles
 
-        public void SetNewCandlesInPie(List<Candle> candles)
+        public bool SetNewCandlesInPie(List<Candle> candles)
         {
-            SaveCandleDataPieInTempFile(candles);
+            if (SaveCandleDataPieInTempFile(candles) == false)
+            {
+                return false;
+            }
             UpDateStatus();
+            return true;
         }
 
         public CandlePieStatusInfo LoadCandlesPieStatus()
@@ -3963,13 +4289,17 @@ namespace OsEngine.OsData
             return candles;
         }
 
-        private void SaveCandleDataPieInTempFile(List<Candle> candles)
+        private bool SaveCandleDataPieInTempFile(List<Candle> candles)
         {
             string pathToTempFile = _pathMyTempPieInTfFolder + "\\" + TempFileName;
 
             try
             {
-                DateTime realEnd = End.AddDays(1);
+                EnsureTempFolderExists();
+
+                // BUG-0418: лоадер выставил край запроса (FilterEnd) — он строже подкладки End+1сут
+                // и ровно равен краю, с которым данные запрашивались; MinValue — старый потолок.
+                DateTime realEnd = FilterEnd != DateTime.MinValue ? FilterEnd : End.AddDays(1);
 
                 using (StreamWriter writer = new StreamWriter(pathToTempFile, false))
                 {
@@ -3989,10 +4319,13 @@ namespace OsEngine.OsData
                     }
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage("Error. Candle pie save failed. " + error.ToString(), LogMessageType.Error);
+                return false;
             }
+
+            return true;
         }
 
         #endregion
@@ -4090,19 +4423,27 @@ namespace OsEngine.OsData
             return trades;
         }
 
-        public void SetNewTradesInPie(List<Trade> trades)
+        public bool SetNewTradesInPie(List<Trade> trades)
         {
-            SaveTradesDataPieInTempFile(trades);
+            if (SaveTradesDataPieInTempFile(trades) == false)
+            {
+                return false;
+            }
             UpDateStatus();
+            return true;
         }
 
-        private void SaveTradesDataPieInTempFile(List<Trade> trades)
+        private bool SaveTradesDataPieInTempFile(List<Trade> trades)
         {
             string pathToTempFile = _pathMyTempPieInTfFolder + "\\" + TempFileName;
 
             try
             {
-                DateTime realEnd = End.AddDays(1);
+                EnsureTempFolderExists();
+
+                // BUG-0418: лоадер выставил край запроса (FilterEnd) — он строже подкладки End+1сут
+                // и ровно равен краю, с которым данные запрашивались; MinValue — старый потолок.
+                DateTime realEnd = FilterEnd != DateTime.MinValue ? FilterEnd : End.AddDays(1);
 
                 using (StreamWriter writer = new StreamWriter(pathToTempFile, false))
                 {
@@ -4122,10 +4463,13 @@ namespace OsEngine.OsData
                     }
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage("Error. Trades pie save failed. " + error.ToString(), LogMessageType.Error);
+                return false;
             }
+
+            return true;
         }
 
         #endregion
@@ -4170,12 +4514,14 @@ namespace OsEngine.OsData
             return info;
         }
 
-        public void SaveMarketDepthInfoPieInTempFile(DateTime realStart, DateTime realEnd, int qshFilesCount)
+        public bool SaveMarketDepthInfoPieInTempFile(DateTime realStart, DateTime realEnd, int qshFilesCount)
         {
             string pathToTempFile = _pathMyTempPieInTfFolder + "\\" + TempFileName;
 
             try
             {
+                EnsureTempFolderExists();
+
                 string start = realStart.ToString("yyyy-MM-dd");
                 string end = realEnd.ToString("yyyy-MM-dd");
 
@@ -4183,10 +4529,13 @@ namespace OsEngine.OsData
 
                 File.WriteAllText(pathToTempFile, pieInfo);
             }
-            catch
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage("Error. Market depth pie info save failed. " + error.ToString(), LogMessageType.Error);
+                return false;
             }
+
+            return true;
         }
 
         #endregion
@@ -4382,7 +4731,7 @@ namespace OsEngine.OsData
             }
             else
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, type);
             }
         }
 
@@ -4468,7 +4817,7 @@ namespace OsEngine.OsData
             }
             else
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, type);
             }
         }
 

@@ -202,37 +202,37 @@ namespace OsEngine.OsTrader.Panels.Tab
         {
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + TabName + @"ClusterOnOffSet.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"ClusterOnOffSet.txt"), false))
                 {
                     writer.WriteLine(EventsIsOn);
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
         private void Load()
         {
-            if (!File.Exists(@"Engine\" + TabName + @"ClusterOnOffSet.txt"))
+            if (!File.Exists(EnginePaths.Get(TabName + @"ClusterOnOffSet.txt")))
             {
                 return;
             }
 
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + TabName + @"ClusterOnOffSet.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"ClusterOnOffSet.txt")))
                 {
                     _eventsIsOn = Convert.ToBoolean(reader.ReadLine());
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
                 _eventsIsOn = true;
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -321,17 +321,60 @@ namespace OsEngine.OsTrader.Panels.Tab
         private HorizontalVolume _horizontalVolume;
 
         /// <summary>
+        /// Tab is already deleted; Delete must stay idempotent (BUG-0696)
+        /// </summary>
+        private bool _isDeleted = false;
+
+        /// <summary>
         /// Remove tab and all child structures
         /// </summary>
         public void Delete()
         {
-            _chartMaster.Delete();
-            _horizontalVolume.Delete();
-            CandleConnector.Delete();
-
-            if(TabDeletedEvent != null)
+            if (_isDeleted)
             {
-                TabDeletedEvent();
+                return;
+            }
+            _isDeleted = true;
+
+            // BUG-0696: per-step guards — a throw in chartMaster.Delete must not leave
+            // CandleConnector subscribed (event-storm into a dead chart)
+            try
+            {
+                _chartMaster.Delete();
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+
+            try
+            {
+                _horizontalVolume.Delete();
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+
+            try
+            {
+                CandleConnector.Delete();
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+
+            try
+            {
+                if (TabDeletedEvent != null)
+                {
+                    TabDeletedEvent();
+                }
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -340,6 +383,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void Clear()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             _horizontalVolume.Clear();
             _chartMaster.Clear();
         }
@@ -368,6 +416,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void StopPaint()
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             _chartMaster.StopPaint();
         }
 
@@ -376,6 +429,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary> 
         public void StartPaint(WindowsFormsHost host, Rectangle rectangle)
         {
+            if (_isDeleted)
+            {
+                return;
+            }
+
             _chartMaster.StartPaint(host, rectangle);
         }
 
@@ -587,7 +645,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             else if (type == LogMessageType.Error)
             {
-                System.Windows.MessageBox.Show(message);
+                Market.ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 

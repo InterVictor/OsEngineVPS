@@ -106,7 +106,7 @@ namespace OsEngine.Market.Servers.BCS
 
         public bool DataFeedTfMarketDepthCanLoad
         {
-            get { return false; }
+            get { return true; }
         }
         #endregion
 
@@ -259,7 +259,7 @@ namespace OsEngine.Market.Servers.BCS
 
         public int AsyncOrderSending_RateGateLimitMls
         {
-            get { return 10; }
+            get { return 100; }
         }
 
         public bool IsSupports_AsyncCandlesStarter
@@ -269,7 +269,7 @@ namespace OsEngine.Market.Servers.BCS
 
         public int AsyncCandlesStarter_RateGateLimitMls
         {
-            get { return 10; }
+            get { return 500; }
         }
 
         public string[] IpAddressServer
@@ -306,13 +306,15 @@ namespace OsEngine.Market.Servers.BCS
         {
             get
             {
-                // по спеке API для обычных заявок доступен только Day (timeInForce=1) и FOK(2),
-                // GTD(3) - только для алгоритмических заявок и коннектором не используется
+                // коннектор не отправляет срок жизни заявки брокеру (продуктовое решение);
+                // список UI — только Specified; сохранённые Day и GTC отказываются коннектором,
+                // тихая подмена Specified выключена, чтобы отказ был виден пользователю
                 return new OrderLifeTimePermission
                 {
                     GtcIsReady = false,
                     SpecifiedIsReady = true,
-                    DayIsReady = true
+                    DayIsReady = false,
+                    SilentFallbackToSpecified = false
                 };
             }
         }

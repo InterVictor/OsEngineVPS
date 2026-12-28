@@ -123,6 +123,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 try { if (File.Exists(SettingsFileFor(id))) File.Delete(SettingsFileFor(id)); } catch { /* the entry is gone, a leftover file is harmless */ }
             }
 
+            VpsSshKeyFile.RemoveConfig(id);
             Changed?.Invoke();
         }
 

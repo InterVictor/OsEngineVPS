@@ -1832,6 +1832,11 @@ namespace OsEngine.Language
           "Eng:First, connect the bot to the portfolio to avoid deleting the quoted currency._" +
           "Ru:Сначала подключите бота к портфелю, чтобы избежать удаления котируемой валюты._");
 
+        // Запись выдаёт TlsCertificateChainDiagnostics при ошибке цепочки TLS-сертификатов
+        public string Message114 => OsLocalization.ConvertToLocString(
+            "Eng:TLS certificate chain is not trusted. Russian Trusted Root CA or Russian Trusted Sub CA may be located in the Disallowed store. To fix, run certlm.msc, remove both Russian Trusted certificates from the Disallowed Certificates store, import the root certificate to Trusted Root Certification Authorities, import the sub CA certificate to Intermediate Certification Authorities and restart the terminal_" +
+            "Ru:Цепочка TLS-сертификатов не доверена. Возможно, корни НУЦ Минцифры Russian Trusted Root CA или Russian Trusted Sub CA лежат в хранилище Недоверенные сертификаты. Для исправления запустите certlm.msc, удалите оба сертификата НУЦ из хранилища Недоверенные сертификаты, импортируйте корневой сертификат в Доверенные корневые центры сертификации, сертификат суб-ЦА в Промежуточные цепочки сертификации и перезапустите терминал_");
+
         public string TitleTester => OsLocalization.ConvertToLocString(
             "Eng:Exchange emulator_" +
             "Ru:Эмулятор биржи_");
@@ -1988,6 +1993,14 @@ namespace OsEngine.Language
             "Eng:Other_" +
             "Ru:Другое_");
 
+        public string UseCreditMargin => OsLocalization.ConvertToLocString(
+            "Eng:Use credit (margin)_" +
+            "Ru:Использовать кредит (плечо)_");
+
+        public string UseCreditMarginDescription => OsLocalization.ConvertToLocString(
+            "Eng:Allow the use of broker credit (leverage) when placing orders. Applies to instruments for which the broker allows credit (opmask usecredit). Not applicable to FORTS._" +
+            "Ru:Разрешить использование кредита брокера (плеча) при выставлении заявок. Действует для инструментов, по которым брокер разрешает кредит (opmask usecredit). Не применяется на FORTS._");
+
         public string UseStockDescription => OsLocalization.ConvertToLocString(
             "Eng:Load stocks into the securities list and allow trading them._" +
             "Ru:Загружать акции в список бумаг и разрешить торговлю ими._");
@@ -2027,6 +2040,10 @@ namespace OsEngine.Language
         public string FullLogConnector => OsLocalization.ConvertToLocString(
             "Eng:Full logging of user's orders and trades_" +
             "Ru:Полное логирование ордеров и трейдов пользователя_");
+
+        public string FullLogConnectorDescription => OsLocalization.ConvertToLocString(
+            "Eng:Logs all connector events including every order and trade update_" +
+            "Ru:Полное логирование всех событий коннектора включая все обновления ордеров и сделок_");
 
         public string ReconnectingAfterNoneOrder => OsLocalization.ConvertToLocString(
             "Eng:Reconnecting after a None order_" +
@@ -2079,6 +2096,46 @@ namespace OsEngine.Language
         public string TelegramAuthTitle => OsLocalization.ConvertToLocString(
            "Eng:Telegram authorization_" +
            "Ru:Telegram авторизация_");
+
+        public string ServerParamTelegramChannels => OsLocalization.ConvertToLocString(
+           "Eng:Telegram channel IDs_" +
+           "Ru:ID каналов Telegram_");
+
+        public string ServerParamTelegramChannelsDescription => OsLocalization.ConvertToLocString(
+           "Eng:Comma separated channel IDs. Channel ID starts with -100, group ID starts with minus. Example. -1001234567890, -123456789_" +
+           "Ru:ID каналов через запятую. ID канала начинается с -100, ID группы с минуса. Пример. -1001234567890, -123456789_");
+
+        public string ServerParamTelegramApiId => OsLocalization.ConvertToLocString(
+           "Eng:API ID_" +
+           "Ru:API ID_");
+
+        public string ServerParamTelegramApiIdDescription => OsLocalization.ConvertToLocString(
+           "Eng:API ID of your Telegram application. Get it at my.telegram.org_" +
+           "Ru:API ID вашего приложения Telegram. Получить на my.telegram.org_");
+
+        public string ServerParamTelegramApiHash => OsLocalization.ConvertToLocString(
+           "Eng:API Hash_" +
+           "Ru:API Hash_");
+
+        public string ServerParamTelegramApiHashDescription => OsLocalization.ConvertToLocString(
+           "Eng:API Hash of your Telegram application. Get it at my.telegram.org_" +
+           "Ru:API Hash вашего приложения Telegram. Получить на my.telegram.org_");
+
+        public string ServerParamTelegramPhone => OsLocalization.ConvertToLocString(
+           "Eng:Phone number_" +
+           "Ru:Номер телефона_");
+
+        public string ServerParamTelegramPhoneDescription => OsLocalization.ConvertToLocString(
+           "Eng:Phone number of the Telegram account in international format_" +
+           "Ru:Номер телефона аккаунта Telegram в международном формате_");
+
+        public string ServerParamTelegramMaxMissedNewsAge => OsLocalization.ConvertToLocString(
+           "Eng:Max missed news age, hours (0 = all)_" +
+           "Ru:Макс. возраст пропущенных новостей, часов (0 = все)_");
+
+        public string ServerParamTelegramMaxMissedNewsAgeDescription => OsLocalization.ConvertToLocString(
+           "Eng:News older than this number of hours are not sent to robots after reconnect. Zero disables the filter_" +
+           "Ru:Новости старше указанного количества часов не отправляются роботам после переподключения. Ноль отключает фильтр_");
 
         public string LeverageButton => OsLocalization.ConvertToLocString(
            "Eng:Set leverage_" +
@@ -2339,5 +2396,13 @@ namespace OsEngine.Language
         public string Label375 => OsLocalization.ConvertToLocString(
         "Eng:Number of order book levels. 5 - 5 levels updated every 100 ms (low load). 400 - up to 400 levels with incremental updates on every change (high CPU load)_" +
         "Ru:Количество уровней стакана. 5 - 5 уровней с обновлением раз в 100 мс (низкая нагрузка). 400 - до 400 уровней с инкрементальными обновлениями на каждое изменение (высокая нагрузка на ЦП)_");
+
+        public string Label376 => OsLocalization.ConvertToLocString(
+         "Eng:Test period is not set. Set the start and end dates of the test period in Tester settings._" +
+         "Ru:Период тестирования не задан. Укажите даты начала и окончания периода тестирования в настройках Тестера._");
+
+        public string Label377 => OsLocalization.ConvertToLocString(
+         "Eng:Test period was corrected to the data available. Available period from {0} to {1}_" +
+         "Ru:Период тестирования скорректирован по имеющимся данным. Доступный период с {0} по {1}_");
     }
 }

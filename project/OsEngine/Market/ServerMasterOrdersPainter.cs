@@ -1366,7 +1366,12 @@ namespace OsEngine.Market
 
                             if (tabToSave != null)
                             {
-                                tabToSave.GetJournal().Save();
+                                Journal.Journal journal = tabToSave.GetJournal();
+                                // Tab deleted in parallel: an NRE here would skip the order-table cleanup and repaint below
+                                if (journal != null)
+                                {
+                                    journal.Save();
+                                }
                             }
                         }
 
@@ -1477,9 +1482,10 @@ namespace OsEngine.Market
 
         private void SendNewLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler != null)
             {
-                LogMessageEvent(message, type);
+                handler(message, type);
             }
             else if (type == LogMessageType.Error)
             {

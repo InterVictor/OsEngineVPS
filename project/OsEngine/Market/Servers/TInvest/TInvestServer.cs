@@ -1,4 +1,4 @@
-/*
+﻿/*
  *Your rights to use the code are governed by this license https://github.com/AlexWan/OsEngine/blob/master/LICENSE
  *Ваши права на использование кода регулируются данной лицензией http://o-s-a.net/doc/license_simple_engine.pdf
 */
@@ -7,6 +7,7 @@ using OsEngine.Entity;
 using OsEngine.Language;
 using OsEngine.Logging;
 using OsEngine.Market.Servers.Entity;
+using OsEngine.Market.Servers.TInvest.Entity;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -64,7 +65,11 @@ namespace OsEngine.Market.Servers.TInvest
             ServerParameterBool ignoreMorningAuction = CreateParameterBoolean(OsLocalization.Market.IgnoreMorningAuctionTrades, true);
             ignoreMorningAuction.Comment = OsLocalization.Market.IgnoreMorningAuctionTradesDescription;
 
-            CreateParameterBoolean(OsLocalization.Market.FullLogConnector, false);
+            ServerParameterBool fullLog = CreateParameterBoolean(OsLocalization.Market.FullLogConnector, false);
+            fullLog.Comment = OsLocalization.Market.FullLogConnectorDescription;
+
+            ServerParameterEnum depthParam = CreateParameterEnum(OsLocalization.Market.ServerParam13, "10", new List<string> { "10", "20", "50", "100" });
+            depthParam.Comment = OsLocalization.Market.SetDepthLevelsDescription;
         }
 
         private void UseSector_ValueChange()
@@ -97,6 +102,7 @@ namespace OsEngine.Market.Servers.TInvest
             worker4.Start();
 
             Thread worker6 = new Thread(LastPricesPoller);
+            worker6.Name = "LastPricesPollerTInvest";
             worker6.IsBackground = true;
             worker6.Start();
 
@@ -109,11 +115,21 @@ namespace OsEngine.Market.Servers.TInvest
             worker8.Name = "NewsPollerTInvest";
             worker8.IsBackground = true;
             worker8.Start();
+
+            Thread worker9 = new Thread(StopOrderExecutionsReader);
+            worker9.Name = "StopOrderExecutionsReaderTInvest";
+            worker9.IsBackground = true;
+            worker9.Start();
         }
 
         public void Connect(WebProxy proxy)
         {
             _proxy = proxy;
+
+            // флаг «идёт Dispose» снимаем здесь, а не в конце Dispose:
+            // между Dispose и Connect ридеры не должны реагировать
+            // на исключения от уже убитых стримов
+            _isDisposedNow = false;
 
             try
             {
@@ -133,9 +149,38 @@ namespace OsEngine.Market.Servers.TInvest
                     // ignore
                 }
 
-                _pollSubscribedSecurities.Clear();
+                lock (_pollLocker)
+                {
+                    _pollSubscribedSecurities.Clear();
+                }
+                _subscribeRetryCounts.Clear();
+
+                // death accounting is session-bound: each Connect starts a fresh escalation budget
+                lock (_ordersStreamReconnectLocker)
+                {
+                    _ordersStreamReconnectFails = 0;
+                    _ordersReconnectLossCounted = false;
+                    _ordersReconnectedUtc = DateTime.MinValue;
+                }
+
+                // reconcile state is session-bound: after Connect the server has confirmed nothing yet
+                _reconcileEverAcked.Clear();
+                _reconcileResubLastTryUtc.Clear();
+
+                // сброс троттлинга портфелей: первая загрузка после Connect
+                // обязана пройти, иначе при быстром реконнекте портфели останутся пустыми
+                _lastTimeGetPortfolio = DateTime.MinValue;
+
+                // настройки маржи на договоре могли измениться за время дисконнекта — 30051 обнаружим заново
+                _marginDisabledAccounts.Clear();
+
                 _marketDataStreams = new List<MarketDataStreamWrapper>();
-                _securityStreamMap = new Dictionary<string, MarketDataStreamWrapper>();
+                _securityStreamMap = new ConcurrentDictionary<string, MarketDataStreamWrapper>();
+
+                // кэш расписаний за день чистим так же заменой инстанса: записанная с ошибкой
+                // прошлого сеанса запись иначе живёт до полуночи, а Clear() мутировал бы
+                // словарь под живым читателем-поллером
+                _tradingSchedules = new ConcurrentDictionary<DateTime, TradingSchedulesResponse>();
 
                 lock (_stopOrdersLocker)
                 {
@@ -151,6 +196,13 @@ namespace OsEngine.Market.Servers.TInvest
                 _filterOutDealerData = ((ServerParameterBool)ServerParameters[5]).Value;
                 _ignoreMorningAuctionTrades = ((ServerParameterBool)ServerParameters[6]).Value;
                 _fullLog = ((ServerParameterBool)ServerParameters[7]).Value;
+
+                string depthStr = ((ServerParameterEnum)ServerParameters[8]).Value;
+
+                if (int.TryParse(depthStr, out int depthValue))
+                {
+                    _orderBookDepth = depthValue;
+                }
 
                 if (string.IsNullOrEmpty(_accessToken))
                 {
@@ -177,6 +229,10 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     if (ServerStatus != ServerConnectStatus.Connect)
                     {
+                        // BUG-0690: единый чоук-поинт сброса троттл-записи — после любого дисконнекта первая
+                        // строка новой потери печатается (покрывает суточный цикл треда, дисконнект при потере order-state и внешние дисконнекты)
+                        _lastStreamLostName = null;
+
                         Thread.Sleep(1000);
                         continue;
                     }
@@ -197,7 +253,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                         SendLogMessage(OsLocalization.Market.Label321, LogMessageType.System);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                         Thread.Sleep(2000);
                         continue;
                     }
@@ -207,11 +263,52 @@ namespace OsEngine.Market.Servers.TInvest
                     bool streamsIsLost = false;
                     string lostStreamName = null;
 
-                    if (_marketDataStreams != null)
+                    // BUG-0262: один volatile-read — согласованный снимок на оба скана ниже;
+                    // enumerация immutable-снимка, писатель публикует новый список
+                    List<MarketDataStreamWrapper> streamsSnapshot = _marketDataStreams;
+
+                    if (streamsSnapshot != null)
                     {
-                        foreach (var stream in _marketDataStreams)
+                        // BUG-0130: проверка ack подписок раз за итерацию. Решения state-машины
+                        // исполняет только этот поток: Error-лог, ретрай штатным TryReconnectDataStream
+                        // (под его локом), форс-дисконнект участком ниже (R2/R3).
+                        foreach (var stream in streamsSnapshot)
                         {
-                            if (stream.LastMessageTime.AddMinutes(3) < DateTime.UtcNow
+                            switch (stream.CheckAckDeadlines(utcTime))
+                            {
+                                case MarketDataAckAction.LogError:
+                                    SendLogMessage($"Market data subscriptions were not confirmed in time on {stream.Name}. Reconnect scheduled.", LogMessageType.Error);
+                                    break;
+                                case MarketDataAckAction.Resubscribe:
+                                    if (TryReconnectDataStream(stream) == false)
+                                    {
+                                        lostStreamName = stream.Name;
+                                        streamsIsLost = true;
+                                    }
+                                    break;
+                                case MarketDataAckAction.Escalate:
+                                    // BUG-0130 R3: при вооружённом бэк-оффе эскалация ждёт его истечения (CONTRACT :110-111);
+                                    // fatally-ack дедлайн не вооружает — дисконнект сразу. Чтение гейта под локом (R6).
+                                    if (stream.IsBackoffOpen(utcTime))
+                                    {
+                                        lostStreamName = stream.Name;
+                                        streamsIsLost = true;
+                                    }
+                                    break;
+                            }
+
+                            if (streamsIsLost)
+                            {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (streamsSnapshot != null)
+                    {
+                        foreach (MarketDataStreamWrapper stream in streamsSnapshot)
+                        {
+                            if (stream.LastMessageTime.AddSeconds(30) < DateTime.UtcNow
                                 || stream.IsConnected == false)
                             {
                                 lostStreamName = stream.Name;
@@ -221,20 +318,20 @@ namespace OsEngine.Market.Servers.TInvest
                         }
                     }
 
-                    if (_portfolioDataStream != null && _lastPortfolioDataTime.AddMinutes(3) < DateTime.UtcNow)
+                    if (_portfolioDataStream != null && _lastPortfolioDataTime.AddSeconds(30) < DateTime.UtcNow)
                     {
                         lostStreamName = "Portfolio data stream";
                         streamsIsLost = true;
                     }
 
                     if (_positionsDataStream != null
-                        && _lastPositionsDataTime.AddMinutes(3) < DateTime.UtcNow)
+                        && _lastPositionsDataTime.AddSeconds(30) < DateTime.UtcNow)
                     {
                         lostStreamName = "Positions data stream";
                         streamsIsLost = true;
                     }
 
-                    if (_myOrderStateDataStream != null && _lastMyOrderStateDataTime.AddMinutes(3) < DateTime.UtcNow)
+                    if (_myOrderStateDataStream != null && _lastMyOrderStateDataTime.AddSeconds(30) < DateTime.UtcNow)
                     {
                         lostStreamName = "Order state data stream";
 
@@ -243,33 +340,75 @@ namespace OsEngine.Market.Servers.TInvest
 
                     if (streamsIsLost)
                     {
-                        SendLogMessage(
-                            "Stream is lost. ConnectionCheckThread(). stream = "
-                            + lostStreamName, LogMessageType.System);
-
                         if (_isDisposedNow == true)
                         {
+                            // коннектор выключается: стримы мертвы штатно, не шумим и не крутимся без паузы
+                            Thread.Sleep(1000);
                             continue;
+                        }
+
+                        // BUG-0690: троттл по имени не чаще раза в 60 с (повтор на 2-й секунде не несёт
+                        // диагностики; в поле это дал 538 строк за эпизод). Ограничение: при мигании двух
+                        // имён каждые 2 с теоретически возможен alternating-спам (каждый отчёт сбивает таймер
+                        // другого) — недостижим при детерминированном обходе стримов: потеря возвращается одна
+                        if (ShouldReportStreamLost(lostStreamName, utcTime, _lastStreamLostNoticeUtc, _lastStreamLostName))
+                        {
+                            _lastStreamLostNoticeUtc = utcTime;
+                            _lastStreamLostName = lostStreamName;
+
+                            SendLogMessage(
+                                "Stream is lost. ConnectionCheckThread(). stream = "
+                                + lostStreamName, LogMessageType.System);
                         }
 
                         if (lostStreamName == "Order state data stream")
                         {
                             _isReconnectByOrdersData = true;
 
+                            // Early death is counted here once per episode, before a successful attempt hides it
+                            lock (_ordersStreamReconnectLocker)
+                            {
+                                if (_ordersReconnectedUtc != DateTime.MinValue
+                                    && DateTime.UtcNow - _ordersReconnectedUtc < TimeSpan.FromSeconds(60)
+                                    && _ordersReconnectLossCounted == false)
+                                {
+                                    _ordersStreamReconnectFails++;
+                                    _ordersReconnectLossCounted = true;
+                                }
+                            }
+
                             if (TryReconnectOrdersStream() == true)
                             {
                                 _lastMyOrderStateDataTime = DateTime.UtcNow;
+                                lock (_ordersStreamReconnectLocker)
+                                {
+                                    _ordersReconnectLossCounted = false;
+                                }
                                 SendLogMessage(OsLocalization.Market.Label295 + "\nOrders data. ConnectionCheckThread()", LogMessageType.System);
 
-                                if (ForceCheckOrdersAfterReconnectEvent != null)
-                                {
-                                    ForceCheckOrdersAfterReconnectEvent();
-                                }
+                                ForceCheckOrdersAfterReconnectEvent?.Invoke();
                                 Thread.Sleep(2000);
                                 _isReconnectByOrdersData = false;
                                 continue;
 
                             }
+
+                            int ordersFails;
+                            lock (_ordersStreamReconnectLocker)
+                            {
+                                ordersFails = _ordersStreamReconnectFails;
+                            }
+
+                            // Below the third recorded death keep the connector alive; the cooldown paces the attempts
+                            if (ordersFails < 3)
+                            {
+                                Thread.Sleep(2000);
+                                _isReconnectByOrdersData = false;
+                                continue;
+                            }
+
+                            SendLogMessage("Orders stream reconnect failed. Recorded stream deaths: " + ordersFails
+                                + ". Full reconnect", LogMessageType.System);
                         }
                         else if (lostStreamName == "Portfolio data stream")
                         {
@@ -300,10 +439,63 @@ namespace OsEngine.Market.Servers.TInvest
                         else if (lostStreamName != null
                             && lostStreamName.StartsWith("Market data stream"))
                         {
-                            var streamToReconnect = _marketDataStreams.FirstOrDefault(s => s.Name == lostStreamName);
+                            // BUG-0262: снимок на этот участок ватчдога (поле публикуется целиком)
+                            List<MarketDataStreamWrapper> watchdogStreams = _marketDataStreams;
+                            MarketDataStreamWrapper streamToReconnect = watchdogStreams.FirstOrDefault(s => s.Name == lostStreamName);
                             if (streamToReconnect != null)
                             {
-                                if (TryReconnectDataStream(streamToReconnect) == true)
+                                if (streamToReconnect.Subscriptions.Count == 0)
+                                {
+                                    // пустой стрим сервер гарантированно завершает (ошибка 80004).
+                                    // Воскрешать бессмысленно - удаляем, пересоздастся по требованию при новой подписке
+                                    MutateMarketDataStreams(streams => streams.Remove(streamToReconnect));
+                                    SendLogMessage(streamToReconnect.Name + " has no subscriptions. Stream removed.", LogMessageType.System);
+                                    Thread.Sleep(2000);
+                                    continue;
+                                }
+
+                                // FIX-0472 (R6): гашение livelock мгновенных respawn при исчерпании
+                                // токенного бюджета стримов (80001, детектор — в catch читателя).
+                                // Эскалация проверяется ДО временного гейта: третий блок эскалирует сразу
+                                bool fix472Escalate = false;
+                                if (streamToReconnect.StreamBlockCount >= 3)
+                                {
+                                    fix472Escalate = true;
+                                    SendLogMessage("FIX-0472: stream " + streamToReconnect.Name
+                                        + " blocked 3 times (token stream budget). Forced disconnect. Last error: "
+                                        + (streamToReconnect.LastReconnectError == null
+                                            ? "(none)" : streamToReconnect.LastReconnectError.Message), LogMessageType.System);
+                                }
+                                else if (DateTime.UtcNow < streamToReconnect.StreamBlockedUntilUtc)
+                                {
+                                    // пропуск respawn — success-ветка (чекпойнт ОдБ (a)), НЕ fallthrough
+                                    // в форс-дисконнект. Sleep обязателен: вершина цикла в Connect не спит.
+                                    // Уведомление — через троттл 60 с, не чаще остальных
+                                    if (DateTime.UtcNow - _lastFix472NoticeUtc > TimeSpan.FromSeconds(60))
+                                    {
+                                        _lastFix472NoticeUtc = DateTime.UtcNow;
+                                        SendLogMessage("FIX-0472: respawn of " + streamToReconnect.Name
+                                            + " skipped. Stream blocked by broker until "
+                                            + streamToReconnect.StreamBlockedUntilUtc.ToString("HH:mm:ss") + " UTC", LogMessageType.System);
+                                    }
+                                    Thread.Sleep(2000);
+                                    continue;
+                                }
+                                else if (streamToReconnect.StreamBlockCount > 0 && GetFreeMdStreamSlots() <= 0)
+                                {
+                                    // блок истёк, но бюджета нет — всё ещё пропуск (не цикл respawn),
+                                    // Sleep обязателен (см. выше)
+                                    if (DateTime.UtcNow - _lastFix472NoticeUtc > TimeSpan.FromSeconds(60))
+                                    {
+                                        _lastFix472NoticeUtc = DateTime.UtcNow;
+                                        SendLogMessage("FIX-0472: respawn of " + streamToReconnect.Name
+                                            + " skipped. No free stream slots per tariff", LogMessageType.System);
+                                    }
+                                    Thread.Sleep(2000);
+                                    continue;
+                                }
+
+                                if (!fix472Escalate && TryReconnectDataStream(streamToReconnect) == true)
                                 {
                                     streamToReconnect.LastMessageTime = DateTime.UtcNow;
                                     SendLogMessage(OsLocalization.Market.Label295 + $"\n{streamToReconnect.Name}. ConnectionCheckThread()", LogMessageType.System);
@@ -321,15 +513,130 @@ namespace OsEngine.Market.Servers.TInvest
                             SendLogMessage(OsLocalization.Market.Label286 + lostStreamName, LogMessageType.System);
                             SendMessageOnReconnectInErrorLog();
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                             Thread.Sleep(2000);
                         }
                     }
                     else
                     {
+                        // FIX-0472 (Часть 4): возврат в стрим-режим только при подтверждённом
+                        // бюджете (GetFreeMdStreamSlots с перевызовом протухшего тарифа, R1).
+                        // Already-polled подписки не промоутятся — новые пойдут в стримы
+                        // BUG-0262: одиночный volatile-read гейта наличия
+                        List<MarketDataStreamWrapper> mdStreamsGate = _marketDataStreams;
+                        if (_useStreamForMarketData == false
+                            && mdStreamsGate != null
+                            && GetFreeMdStreamSlots() > 0)
+                        {
+                            _useStreamForMarketData = true;
+
+                            int polledCount;
+                            lock (_pollLocker)
+                            {
+                                polledCount = _pollSubscribedSecurities.Count;
+                            }
+
+                            if (DateTime.UtcNow - _lastFix472NoticeUtc > TimeSpan.FromSeconds(60))
+                            {
+                                _lastFix472NoticeUtc = DateTime.UtcNow;
+                                SendLogMessage("FIX-0472: market data stream budget is free. New subscriptions go to streams. Polled: " + polledCount, LogMessageType.System);
+                            }
+
+                            // already-polled subscriptions never re-enter the selector; drain them from a pool thread
+                            if (polledCount > 0
+                                && Interlocked.CompareExchange(ref _promoteBatchRunning, 1, 0) == 0)
+                            {
+                                Task.Run(() => PromotePolledBatch());
+                            }
+                        }
+
+                        // bug-0023 F2: order book staleness. Predicates and re-subscription live here only (C1);
+                        // the reader failure hook just raises the pending flag, no stream access from reader thread
+                        List<string> obProbes = OrderBookProbeSnapshot();
+
+                        if (obProbes.Count > 0)
+                        {
+                            DateTime obNowUtc = DateTime.UtcNow;
+                            int obBudget = _obResubBudgetPerTick;
+
+                            foreach (string obUid in obProbes)
+                            {
+                                _lastOrderBookTimeUtc.TryGetValue(obUid, out DateTime obLast);
+                                _obResubLastTryUtc.TryGetValue(obUid, out DateTime obTry);
+                                _obResubAttempts.TryGetValue(obUid, out int obAtt);
+                                _obResubPending.TryGetValue(obUid, out bool obPnd);
+
+                                // R1: schedule fetch only for instruments where something can actually happen, not every book every tick.
+                                // raw gap below is a cheap superset of the session-silence decision (silence <= raw)
+                                if (obAtt < _obResubCap)
+                                {
+                                    bool obRawAged = obLast != DateTime.MinValue && obNowUtc - obLast >= _obStalenessThreshold;
+                                    if (obPnd == false && obRawAged == false)
+                                        continue;
+                                }
+                                else if (obAtt != 2)
+                                {
+                                    continue;
+                                }
+
+                                TradingDay obDay = GetTradingDayForOrderBookProbe(obUid);
+
+                                bool obNeedTimer = NeedResubscribeOrderBook(obDay, obNowUtc, obLast, obTry, obAtt);
+                                bool obNeedOnFailure = NeedResubscribeOrderBookAfterFailure(obDay, obNowUtc, obTry, obAtt, obPnd);
+
+                                if (obNeedTimer == false && obNeedOnFailure == false)
+                                {
+                                    // single Error when both attempts are spent and the book still silent in session (attempts marked 3 to log once);
+                                    // R4: no lastOb != MinValue condition — the canonical failure case is "subscription refused, no books ever"
+                                    if (obAtt == 2
+                                        && InTradingSessionUtc(obDay, obNowUtc)
+                                        && OrderBookSessionSilence(obDay, obNowUtc, obLast) >= _obStalenessThreshold)
+                                    {
+                                        _obResubAttempts[obUid] = 3;
+                                        Security obSec = GetSecurityByIdFast(obUid);
+                                        SendLogMessage("Order book for " + (obSec == null ? obUid : obSec.Name)
+                                            + " is stale, resubscribe attempts exhausted", LogMessageType.Error);
+                                    }
+                                    continue;
+                                }
+
+                                if (obBudget == 0)
+                                    continue;   // R3: the rest wait for the next tick — md-lock never held for minutes by a resub volley
+
+                                obBudget--;
+
+                                _obResubAttempts[obUid] = obAtt + 1;
+                                _obResubLastTryUtc[obUid] = obNowUtc;
+                                if (obNeedOnFailure)
+                                    _obResubPending.TryRemove(obUid, out _);   // R2: pending consumed on execution, not left armed
+
+                                Security obSecName = GetSecurityByIdFast(obUid);
+                                SendLogMessage("Order book resubscribe for " + (obSecName == null ? obUid : obSecName.Name)
+                                    + ". Attempt " + (obAtt + 1) + " of 2", LogMessageType.System);
+
+                                ResubscribeOrderBookOnStream(obUid);
+                            }
+                        }
+
                         if (_lastTimeGetPortfolio.AddSeconds(10) < DateTime.Now)
                         {
                             GetPortfolios();
+                        }
+
+                        if (_lastSubscriptionsReconcile.AddMinutes(2) < DateTime.Now)
+                        {
+                            _lastSubscriptionsReconcile = DateTime.Now;
+                            RequestMySubscriptions();
+                        }
+
+                        // the reconcile verdict belongs to this tick, never to the reader thread
+                        List<MarketDataStreamWrapper> reconcileStreams = _marketDataStreams;
+                        if (reconcileStreams != null)
+                        {
+                            for (int i = 0; i < reconcileStreams.Count; i++)
+                            {
+                                EvaluateReconcileWindow(reconcileStreams[i], DateTime.UtcNow);
+                            }
                         }
 
                         Thread.Sleep(5000);
@@ -340,6 +647,10 @@ namespace OsEngine.Market.Servers.TInvest
                     _isReconnectByOrdersData = false;
                     _isReconnectByPingPortfoliosData = false;
 
+                    // BUG-0262 (формулировка ОдБ): исключение из гонки plain List абортировало этот тик
+                    // (catch вложен в while(true), тред жив) и при churn срывало сканы до хвоста списка —
+                    // starvation надзора; индексный цикл реконсиляции давал AOORE; Add‖Add терял обёртки
+                    // и оставлял утёкший gRPC-стрим. Фикс — CWS-публикация, см. MutateMarketDataStreams
                     SendLogMessage(ex.ToString(), LogMessageType.System);
                     Thread.Sleep(5000);
                 }
@@ -359,31 +670,8 @@ namespace OsEngine.Market.Servers.TInvest
             try
             {
 
-                // останавливаем чтение всех потоков
-                if (_marketDataStream != null)
-                {
-                    try
-                    {
-                        foreach (var streamWrapper in _marketDataStreams)
-                        {
-                            try
-                            {
-                                streamWrapper.StreamClient.RequestStream.CompleteAsync().Wait();
-                                streamWrapper.StreamClient.ResponseStream.ReadAllAsync();
-                                streamWrapper.StreamClient.Dispose();
-                            }
-                            catch
-                            {
-                                // ignore
-                            }
-                        }
-                    }
-                    catch
-                    {
-                        // ignore
-                    }
-                }
-
+                // сначала аварийная отмена токена - читатели стримов умирают мгновенно,
+                // дальнейшее закрытие пойдёт быстро даже при мёртвом соединении
                 if (_cancellationTokenSource != null)
                 {
                     try
@@ -396,11 +684,23 @@ namespace OsEngine.Market.Servers.TInvest
                     }
                 }
 
+                // останавливаем чтение всех потоков маркет-данных
+                // (таймаут короткий: остановка коннектора не должна ждать больной сервер)
+                if (_marketDataStreams != null)
+                {
+                    lock (_marketDataStreamLocker)
+                    {
+                        for (int i = 0; i < _marketDataStreams.Count; i++)
+                        {
+                            CloseDataStreamClient(_marketDataStreams[i], TimeSpan.FromSeconds(1));
+                        }
+                    }
+                }
+
                 if (_portfolioDataStream != null)
                 {
                     try
                     {
-                        _portfolioDataStream.ResponseStream.ReadAllAsync();
                         _portfolioDataStream.Dispose();
                     }
                     catch
@@ -413,7 +713,6 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     try
                     {
-                        _positionsDataStream.ResponseStream.ReadAllAsync();
                         _positionsDataStream.Dispose();
                     }
                     catch
@@ -426,7 +725,6 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     try
                     {
-                        _myOrderStateDataStream.ResponseStream.ReadAllAsync();
                         _myOrderStateDataStream.Dispose();
                     }
                     catch
@@ -448,13 +746,21 @@ namespace OsEngine.Market.Servers.TInvest
                     }
                 }
 
-                _marketDataStream = null;
                 _portfolioDataStream = null;
                 _positionsDataStream = null;
                 _myOrderStateDataStream = null;
-                _marketDataStreams?.Clear();
+                // BUG-0262: публикация пустого списка через helper; if-гейт сохраняет no-op при null
+                if (_marketDataStreams != null)
+                {
+                    MutateMarketDataStreams(streams => streams.Clear());
+                }
+
                 _securityStreamMap?.Clear();
-                _pollSubscribedSecurities.Clear();
+                lock (_pollLocker)
+                {
+                    _pollSubscribedSecurities.Clear();
+                }
+                _stopOrderExecutions = new ConcurrentQueue<StopOrderExecution>();
                 _myPortfolios.Clear();
                 _newsIsSubscribed = false;
                 _lastMarketDataTime = DateTime.UtcNow;
@@ -462,19 +768,26 @@ namespace OsEngine.Market.Servers.TInvest
                 _lastPortfolioDataTime = DateTime.UtcNow;
                 _lastPositionsDataTime = DateTime.UtcNow;
 
+                // bug-0023 F2: dispose reinitializes order book staleness state (R3), R1: including the schedule cache
+                _lastOrderBookTimeUtc.Clear();
+                _obResubLastTryUtc.Clear();
+                _obResubAttempts.Clear();
+                _obResubPending.Clear();
+                _obSchedules.Clear();
+                _obScheduleNextFetchUtc = DateTime.MinValue;
+                _reconcileEverAcked.Clear();
+                _reconcileResubLastTryUtc.Clear();
+
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
             {
                 SendLogMessage("Error in Dispose method. " + ex.ToString(), LogMessageType.System);
             }
-
-
-            _isDisposedNow = false;
         }
 
         public DateTime ServerTime { get; set; }
@@ -507,13 +820,24 @@ namespace OsEngine.Market.Servers.TInvest
 
         private Dictionary<string, int> _orderNumbers = new Dictionary<string, int>();
 
-        private string _orderNumbersLocker = "_orderNumbersLocker";
+        private readonly object _orderNumbersLocker = new object();
+
+        // BUG-0802: время создания записи маппинга для bounded-сноса (SweepOrderMaps).
+        // Паре _orderNumbers/_orderPrices нужен кап: заявка, вечно приходящая с pseudo-id,
+        // не чистится стрим-гейдом и оседает на весь процесс. Снос старых пар безопасен:
+        // живая заявка возвращается каналом «recreate из identity-confirmed ответа»
+        // на следующем missed-check хаба (пин P8 харнесса BUG-0802, live tr523).
+        private readonly ConcurrentDictionary<string, DateTime> _orderNumberAddedUtc = new ConcurrentDictionary<string, DateTime>();
+
+        private const int OrderMapTrimThreshold = 500;
+
+        private static readonly TimeSpan OrderMapEntryMaxAge = TimeSpan.FromHours(24);
 
         private ConcurrentDictionary<string, decimal> _orderPrices = new ConcurrentDictionary<string, decimal>();
 
         private List<Order> _activeStopOrders = new List<Order>();
 
-        private string _stopOrdersLocker = "_stopOrdersLocker";
+        private readonly object _stopOrdersLocker = new object();
 
         private Dictionary<string, int> _stopOrderNumbers = new Dictionary<string, int>();
 
@@ -523,13 +847,60 @@ namespace OsEngine.Market.Servers.TInvest
 
         private RateGate _rateGateNews = new RateGate(30, TimeSpan.FromMinutes(1));
 
+        private int _orderBookDepth = 10; // глубина стакана, параметр коннектора
+
+        // лимит стримов маркет-даты: обновляется из тарифа пользователя (GetUserTariff)
+        private int _maxMarketDataStreams = 16;
+
+        // FIX-0472 (R1/R4 + U-03): бюджет стримов по тарифу. Снимок пишется ОДНИМ блоком под
+        // _tariffSnapshotLock по успешному ответу; -1 = тариф неизвестен (только до первого
+        // успешного ответа — при сбоях перевода остаётся последний снимок, не unknown).
+        // All-агрегаты — по всем записям StreamLimits, только диагностика (BUG-0678:
+        // FormatMdBudget); в формулу бюджета не входят: тариф построчный (LimitAll = мин. Limit, OpenAll = сумма Open)
+        private static readonly object _tariffSnapshotLock = new object();
+        private int _tariffMdStreamLimit = -1;
+        private int _tariffMdStreamOpen = 0;
+        private int _tariffStreamLimitAll = -1;
+        private int _tariffStreamOpenAll = 0;
+        // OrderStateStream row of StreamLimits; attempt log reads it unlocked, torn pair is benign noise
+        private int _tariffOrdersStreamLimit = -1;
+        private int _tariffOrdersStreamOpen = 0;
+        private DateTime _tariffMdStreamTime = DateTime.MinValue;
+        private DateTime _bonusDecisionLogUtc = DateTime.MinValue;
+
+        // FIX-0472 (R7.2): монотонный суффикс имён обёрток: (Count+1) переиспользует имена после
+        // удалений пустых стримов ватчдогом и ломает поиск потерянного стрима по имени
+        private int _streamNameSeq = 0;
+
+        // FIX-0472: троттл System-уведомлений пропуска/раслипанию (не чаще одного в минуту)
+        private DateTime _lastFix472NoticeUtc = DateTime.MinValue;
+
+        // BUG-0690: троттл-запись строки «Stream is lost». Тред один (ConnectionCheckThread) — локи не нужны;
+        // имя сбрасывается единым чоук-поинтом в гейте статуса, чтобы первая строка новой потери печаталась
+        private DateTime _lastStreamLostNoticeUtc = DateTime.MinValue;
+
+        private string _lastStreamLostName;
+
+        // BUG-0690: предикат троттла строки «Stream is lost». Строгое «>» важно: ровно 60 с — ещё тишина.
+        // Обычное сравнение строк null-safe: оба null — имена равны
+        private static bool ShouldReportStreamLost(string lostStreamName, DateTime utcTime, DateTime lastNoticeUtc, string lastStreamLostName)
+        {
+            return lostStreamName != lastStreamLostName
+                || utcTime - lastNoticeUtc > TimeSpan.FromSeconds(60);
+        }
+
+        // единый deadline для unary-вызовов: на мёртвом канале вызов обязан упасть
+        // за секунды (DeadlineExceeded), а не висеть до TCP-таймаута
+        private static readonly TimeSpan _unaryTimeout = TimeSpan.FromSeconds(15);
+
         #endregion
 
         #region 3 Securities
 
         private RateGate _rateGateInstruments = new RateGate(200, TimeSpan.FromMinutes(1));
 
-        private string _getSecuritiesLocker = "_getSecuritiesLocker";
+        // Монитор на строковом литерале интернируется CLR: один замок на все инстансы TInvest в процессе
+        private readonly object _getSecuritiesLocker = new object();
 
         public void GetSecurities()
         {
@@ -547,53 +918,69 @@ namespace OsEngine.Market.Servers.TInvest
                     _useOptions = ((ServerParameterBool)ServerParameters[3]).Value;
                     _useOther = ((ServerParameterBool)ServerParameters[4]).Value;
 
-                    _rateGateInstruments.WaitToProceed();
-                    CurrenciesResponse currenciesResponse = null;
+                    // Справочник отдаём движку частями - сразу после каждого загруженного типа.
+                    // Вкладки начинают находить свои бумаги в первые секунды,
+                    // не дожидаясь загрузки всего списка целиком.
+                    // Ошибка загрузки одного типа не должна обрывать весь справочник:
+                    // логируем и продолжаем со следующим типом
 
-                    currenciesResponse = _instrumentsClient.Currencies(new InstrumentsRequest(), headers: _gRpcMetadata);
-
-                    if (UpdateCurrenciesFromServer(currenciesResponse) == false)
+                    try
                     {
-                        SendLogMessage(OsLocalization.Market.Label323, LogMessageType.Error);
-                        ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
-                        return;
+                        _rateGateInstruments.WaitToProceed();
+                        CurrenciesResponse currenciesResponse = _instrumentsClient.Currencies(new InstrumentsRequest(), headers: _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                        if (UpdateCurrenciesFromServer(currenciesResponse))
+                        {
+                            SendCurrentSecurities();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        SendLogMessage(OsLocalization.Market.Label323 + " currencies. " + ex.ToString(), LogMessageType.Error);
                     }
 
                     if (_useStock || _useOther)
                     {
-                        _rateGateInstruments.WaitToProceed();
-
-                        SharesResponse result = _instrumentsClient.Shares(new InstrumentsRequest(), headers: _gRpcMetadata);
-
-                        if (UpdateSharesFromServer(result) == false)
+                        try
                         {
-                            SendLogMessage(OsLocalization.Market.Label323, LogMessageType.Error);
-                            ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
-                            return;
+                            _rateGateInstruments.WaitToProceed();
+
+                            SharesResponse result = _instrumentsClient.Shares(new InstrumentsRequest(), headers: _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                            if (UpdateSharesFromServer(result))
+                            {
+                                SendCurrentSecurities();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SendLogMessage(OsLocalization.Market.Label323 + " shares. " + ex.ToString(), LogMessageType.Error);
                         }
                     }
 
                     if (_useFutures)
                     {
-                        _rateGateInstruments.WaitToProceed();
-
-                        FuturesResponse result = _instrumentsClient.Futures(new InstrumentsRequest(), headers: _gRpcMetadata);
-
-                        if (UpdateFuturesFromServer(result) == false)
+                        try
                         {
-                            SendLogMessage(OsLocalization.Market.Label323, LogMessageType.Error);
-                            ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
-                            return;
+                            _rateGateInstruments.WaitToProceed();
+
+                            FuturesResponse result = _instrumentsClient.Futures(new InstrumentsRequest(), headers: _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                            if (UpdateFuturesFromServer(result))
+                            {
+                                SendCurrentSecurities();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SendLogMessage(OsLocalization.Market.Label323 + " futures. " + ex.ToString(), LogMessageType.Error);
                         }
                     }
 
                     if (_useOptions)
                     {
                         // https://russianinvestments.github.io/investAPI/faq_instruments/ v1.23
-                        // No options still for T-Invest 
+                        // No options still for T-Invest
                         //SendLogMessage("Options trading not supported by T-Invest API", LogMessageType.System);
 
                         //_rateGateInstruments.WaitToProceed();
@@ -601,7 +988,7 @@ namespace OsEngine.Market.Servers.TInvest
                         //OptionsResponse result = null;
                         //try
                         //{
-                        //    result = _instrumentsClient.Options(new InstrumentsRequest(), headers: _gRpcMetadata);
+                        //    result = _instrumentsClient.Options(new InstrumentsRequest(), headers: _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                         //}
                         //catch (RpcException ex)
                         //{
@@ -618,48 +1005,60 @@ namespace OsEngine.Market.Servers.TInvest
 
                     if (_useOther)
                     {
-                        _rateGateInstruments.WaitToProceed();
-
-                        BondsResponse result = _instrumentsClient.Bonds(new InstrumentsRequest(), headers: _gRpcMetadata);
-                        if (UpdateBondsFromServer(result) == false)
+                        try
                         {
-                            SendLogMessage(OsLocalization.Market.Label323, LogMessageType.Error);
-                            ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
-                            return;
+                            _rateGateInstruments.WaitToProceed();
+
+                            BondsResponse result = _instrumentsClient.Bonds(new InstrumentsRequest(), headers: _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                            if (UpdateBondsFromServer(result))
+                            {
+                                SendCurrentSecurities();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SendLogMessage(OsLocalization.Market.Label323 + " bonds. " + ex.ToString(), LogMessageType.Error);
                         }
 
-                        _rateGateInstruments.WaitToProceed();
-
-                        EtfsResponse etfs = _instrumentsClient.Etfs(new InstrumentsRequest(), headers: _gRpcMetadata);
-                        if (UpdateEtfsFromServer(etfs) == false)
+                        try
                         {
-                            SendLogMessage(OsLocalization.Market.Label323, LogMessageType.Error);
-                            ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
-                            return;
+                            _rateGateInstruments.WaitToProceed();
+
+                            EtfsResponse etfs = _instrumentsClient.Etfs(new InstrumentsRequest(), headers: _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                            if (UpdateEtfsFromServer(etfs))
+                            {
+                                SendCurrentSecurities();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SendLogMessage(OsLocalization.Market.Label323 + " etfs. " + ex.ToString(), LogMessageType.Error);
                         }
 
-                        _rateGateInstruments.WaitToProceed();
-
-                        IndicativesResponse indicatives = _instrumentsClient.Indicatives(new IndicativesRequest(), headers: _gRpcMetadata);
-                        if (UpdateIndicativesFromServer(indicatives) == false)
+                        try
                         {
-                            SendLogMessage(OsLocalization.Market.Label323, LogMessageType.Error);
-                            ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
-                            return;
+                            _rateGateInstruments.WaitToProceed();
+
+                            IndicativesResponse indicatives = _instrumentsClient.Indicatives(new IndicativesRequest(), headers: _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                            if (UpdateIndicativesFromServer(indicatives))
+                            {
+                                SendCurrentSecurities();
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            SendLogMessage(OsLocalization.Market.Label323 + " indicatives. " + ex.ToString(), LogMessageType.Error);
                         }
                     }
 
-                    if (_securities.Count > 0)
+                    if (_securitiesWorking.Count > 0)
                     {
-                        SendLogMessage(OsLocalization.Market.Label287 + " " + _securities.Count, LogMessageType.System);
+                        SendLogMessage(OsLocalization.Market.Label287 + " " + _securitiesWorking.Count, LogMessageType.System);
 
-                        if (SecurityEvent != null)
-                        {
-                            SecurityEvent.Invoke(_securities);
-                        }
+                        SendCurrentSecurities();
 
                         GetPortfolios();
                     }
@@ -670,7 +1069,7 @@ namespace OsEngine.Market.Servers.TInvest
                             SendLogMessage(OsLocalization.Market.Label305, LogMessageType.Error);
 
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
                 }
@@ -682,8 +1081,23 @@ namespace OsEngine.Market.Servers.TInvest
                     SendLogMessage(OsLocalization.Market.Label323 + ex.ToString(), LogMessageType.Error);
 
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
+            }
+        }
+
+        private void SendCurrentSecurities()
+        {
+            // публикация замороженного снимка рабочего списка: торговые читатели видят только целиком опубликованные списки (BUG-0261)
+            _securities = new List<Security>(_securitiesWorking);
+
+            // снимок списка: события движку получают отдельную копию, потребители не мутируют публикацию
+            List<Security> snapshot = new List<Security>(_securities);
+
+            if (snapshot.Count > 0
+                && SecurityEvent != null)
+            {
+                SecurityEvent?.Invoke(snapshot);
             }
         }
 
@@ -732,15 +1146,15 @@ namespace OsEngine.Market.Servers.TInvest
 
                     newSecurity.State = SecurityStateType.Activ;
 
-                    if (_securities.Find(s => s.NameId == newSecurity.NameId) == null)
+                    if (_securitiesWorking.Find(s => s.NameId == newSecurity.NameId) == null)
                     {
-                        _securities.Add(newSecurity);
+                        _securitiesWorking.Add(newSecurity);
                     }
 
                     Security outSec = null;
                     if (_securitiesDictionary.TryGetValue(newSecurity.NameId, out outSec) == false)
                     {
-                        _securitiesDictionary.Add(newSecurity.NameId, newSecurity);
+                        _securitiesDictionary.TryAdd(newSecurity.NameId, newSecurity);
                     }
                 }
 
@@ -814,15 +1228,15 @@ namespace OsEngine.Market.Servers.TInvest
                     newSecurity.PlacementPrice = GetValue(item.PlacementPrice);
                     newSecurity.AciValue = GetValue(item.AciValue);
 
-                    if (_securities.Find(s => s.NameId == newSecurity.NameId) == null)
+                    if (_securitiesWorking.Find(s => s.NameId == newSecurity.NameId) == null)
                     {
-                        _securities.Add(newSecurity);
+                        _securitiesWorking.Add(newSecurity);
                     }
 
                     Security outSec = null;
                     if (_securitiesDictionary.TryGetValue(newSecurity.NameId, out outSec) == false)
                     {
-                        _securitiesDictionary.Add(newSecurity.NameId, newSecurity);
+                        _securitiesDictionary.TryAdd(newSecurity.NameId, newSecurity);
                     }
                 }
 
@@ -880,15 +1294,15 @@ namespace OsEngine.Market.Servers.TInvest
 
                     newSecurity.State = SecurityStateType.Activ;
 
-                    if (_securities.Find(s => s.NameId == newSecurity.NameId) == null)
+                    if (_securitiesWorking.Find(s => s.NameId == newSecurity.NameId) == null)
                     {
-                        _securities.Add(newSecurity);
+                        _securitiesWorking.Add(newSecurity);
                     }
 
                     Security outSec = null;
                     if (_securitiesDictionary.TryGetValue(newSecurity.NameId, out outSec) == false)
                     {
-                        _securitiesDictionary.Add(newSecurity.NameId, newSecurity);
+                        _securitiesDictionary.TryAdd(newSecurity.NameId, newSecurity);
                     }
                 }
             }
@@ -920,6 +1334,12 @@ namespace OsEngine.Market.Servers.TInvest
                     newSecurity.NameFull = item.Name;
                     newSecurity.Exchange = item.Exchange;
 
+                    if (string.IsNullOrEmpty(newSecurity.Exchange))
+                    {
+                        // у ставок ЦБ (KEYRATE, RUONIA и т.п.) биржи в API нет
+                        newSecurity.Exchange = "NONE";
+                    }
+
                     newSecurity.PriceStep = 1;
                     newSecurity.PriceStepCost = newSecurity.PriceStep;
 
@@ -932,15 +1352,15 @@ namespace OsEngine.Market.Servers.TInvest
 
                     newSecurity.State = SecurityStateType.Activ;
 
-                    if (_securities.Find(s => s.NameId == newSecurity.NameId) == null)
+                    if (_securitiesWorking.Find(s => s.NameId == newSecurity.NameId) == null)
                     {
-                        _securities.Add(newSecurity);
+                        _securitiesWorking.Add(newSecurity);
                     }
 
                     Security outSec = null;
                     if (_securitiesDictionary.TryGetValue(newSecurity.NameId, out outSec) == false)
                     {
-                        _securitiesDictionary.Add(newSecurity.NameId, newSecurity);
+                        _securitiesDictionary.TryAdd(newSecurity.NameId, newSecurity);
                     }
                 }
 
@@ -998,15 +1418,15 @@ namespace OsEngine.Market.Servers.TInvest
 
                     newSecurity.State = SecurityStateType.Activ;
 
-                    if (_securities.Find(s => s.NameId == newSecurity.NameId) == null)
+                    if (_securitiesWorking.Find(s => s.NameId == newSecurity.NameId) == null)
                     {
-                        _securities.Add(newSecurity);
+                        _securitiesWorking.Add(newSecurity);
                     }
 
                     Security outSec = null;
                     if (_securitiesDictionary.TryGetValue(newSecurity.NameId, out outSec) == false)
                     {
-                        _securitiesDictionary.Add(newSecurity.NameId, newSecurity);
+                        _securitiesDictionary.TryAdd(newSecurity.NameId, newSecurity);
                     }
                 }
 
@@ -1088,15 +1508,15 @@ namespace OsEngine.Market.Servers.TInvest
 
                     newSecurity.State = SecurityStateType.Activ;
 
-                    if (_securities.Find(s => s.NameId == newSecurity.NameId) == null)
+                    if (_securitiesWorking.Find(s => s.NameId == newSecurity.NameId) == null)
                     {
-                        _securities.Add(newSecurity);
+                        _securitiesWorking.Add(newSecurity);
                     }
 
                     Security outSec = null;
                     if (_securitiesDictionary.TryGetValue(newSecurity.NameId, out outSec) == false)
                     {
-                        _securitiesDictionary.Add(newSecurity.NameId, newSecurity);
+                        _securitiesDictionary.TryAdd(newSecurity.NameId, newSecurity);
                     }
 
                     TinSecuritiesRisksFutures riskFutures = null;
@@ -1107,7 +1527,7 @@ namespace OsEngine.Market.Servers.TInvest
                         riskFutures.MarginBuyCoeffClient = magrinBuyRiskCoeffClient;
                         riskFutures.MarginSellCoeffClient = magrinSellRiskCoeffMoex;
 
-                        _tSecuritiesRiskFutures.Add(newSecurity.NameId, riskFutures);
+                        _tSecuritiesRiskFutures.TryAdd(newSecurity.NameId, riskFutures);
                     }
                 }
             }
@@ -1164,8 +1584,10 @@ namespace OsEngine.Market.Servers.TInvest
                     newSecurity.VolumeStep = 1;
 
                     newSecurity.State = SecurityStateType.Activ;
-                    _securities.Add(newSecurity);
-                    _securitiesDictionary.Add(newSecurity.NameId, newSecurity);
+                    _securitiesWorking.Add(newSecurity);
+                    // Add через ICollection: дубль ключа -> ArgumentException, как в Dictionary (bug-0112, см. ~:3999, review-20261129-003)
+                    ((ICollection<KeyValuePair<string, Security>>)_securitiesDictionary)
+                        .Add(new KeyValuePair<string, Security>(newSecurity.NameId, newSecurity));
                 }
             }
             catch (Exception e)
@@ -1174,11 +1596,16 @@ namespace OsEngine.Market.Servers.TInvest
             }
         }
 
-        private List<Security> _securities = new List<Security>();
+        private volatile List<Security> _securities = new List<Security>();
 
-        private Dictionary<string, Security> _securitiesDictionary = new Dictionary<string, Security>();
+        // рабочий список писателя: Add под _getSecuritiesLocker; читатели-трейды видят только замороженные публикации в _securities (BUG-0261)
+        private List<Security> _securitiesWorking = new List<Security>();
 
-        private Dictionary<string, TinSecuritiesRisksFutures> _tSecuritiesRiskFutures = new Dictionary<string, TinSecuritiesRisksFutures>();
+        // BUG-0717: читатели без лока на горячих путях (GetSecurityByIdFast, Count == 0); все писатели под _getSecuritiesLocker
+        private ConcurrentDictionary<string, Security> _securitiesDictionary = new ConcurrentDictionary<string, Security>();
+
+        // BUG-0717: читатель на каждом тике сделки (ProcessMarketDataResponse) без лока; все писатели под _getSecuritiesLocker
+        private ConcurrentDictionary<string, TinSecuritiesRisksFutures> _tSecuritiesRiskFutures = new ConcurrentDictionary<string, TinSecuritiesRisksFutures>();
 
         private Security GetSecurityByIdFast(string instrumentId)
         {
@@ -1215,13 +1642,93 @@ namespace OsEngine.Market.Servers.TInvest
 
         public event Action<List<Security>> SecurityEvent;
 
+        // данные инструмента по uid: сначала локальный справочник (без сети),
+        // при промахе - запрос в API (редкий случай: бумага выключенного в настройках класса)
+        private Security GetSecurityByUidOrApi(string instrumentUid)
+        {
+            Security security = GetSecurityByIdFast(instrumentUid);
+
+            if (security != null)
+            {
+                return security;
+            }
+
+            try
+            {
+                _rateGateInstruments.WaitToProceed();
+
+                InstrumentRequest instrumentRequest = new InstrumentRequest();
+                instrumentRequest.Id = instrumentUid;
+                instrumentRequest.IdType = InstrumentIdType.Uid;
+
+                InstrumentResponse instrument = _instrumentsClient.GetInstrumentBy(instrumentRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                if (instrument != null
+                    && instrument.Instrument != null)
+                {
+                    security = new Security();
+                    security.Name = instrument.Instrument.Ticker;
+                    security.NameId = instrument.Instrument.Uid;
+                    security.Lot = instrument.Instrument.Lot > 0 ? instrument.Instrument.Lot : 1;
+                    security.NameClass = GetClassName(instrument.Instrument);
+                }
+            }
+            catch (RpcException ex)
+            {
+                string message = GetGRPCErrorMessage(ex);
+                SendLogMessage($"Error getting instrument data. Info: {message}", LogMessageType.System);
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage("Error getting instrument data for " + instrumentUid + " " + ex.ToString(), LogMessageType.System);
+            }
+
+            return security;
+        }
+
         #endregion
 
         #region 4 Portfolios
 
         private List<Portfolio> _myPortfolios = new List<Portfolio>();
 
+        private readonly object _portfolioDataLocker = new object();
+
+        private List<Portfolio> CreatePortfoliosSnapshot()
+        {
+            lock (_portfolioDataLocker)
+            {
+                List<Portfolio> snapshot = new List<Portfolio>(_myPortfolios.Count);
+
+                for (int i = 0; i < _myPortfolios.Count; i++)
+                {
+                    Portfolio source = _myPortfolios[i];
+                    Portfolio clone = new Portfolio();
+                    clone.Number = source.Number;
+                    clone.ValueBegin = source.ValueBegin;
+                    clone.ValueCurrent = source.ValueCurrent;
+                    clone.ValueBlocked = source.ValueBlocked;
+                    clone.UnrealizedPnl = source.UnrealizedPnl;
+                    clone.ValueLiquidCash = source.ValueLiquidCash;
+                    clone.ServerType = source.ServerType;
+                    clone.ServerUniqueName = source.ServerUniqueName;
+
+                    if (source.PositionOnBoard != null)
+                    {
+                        clone.PositionOnBoard = new List<PositionOnBoard>(source.PositionOnBoard);
+                    }
+
+                    snapshot.Add(clone);
+                }
+
+                return snapshot;
+            }
+        }
+
         private DateTime _lastTimeGetPortfolio;
+
+        // Счета, которым API детерминированно отвергает маржу (RpcException 30051). До Connect по ним GetMarginAttributes не вызывается
+        private ConcurrentDictionary<string, bool> _marginDisabledAccounts = new ConcurrentDictionary<string, bool>();
 
         public void GetPortfolios()
         {
@@ -1247,7 +1754,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                 _lastTimeGetPortfolio = DateTime.Now;
 
-                GetAccountsResponse accountsResponse = _usersClient.GetAccounts(new GetAccountsRequest(), _gRpcMetadata);
+                GetAccountsResponse accountsResponse = _usersClient.GetAccounts(new GetAccountsRequest(), _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
 
                 if (accountsResponse.Accounts.Count == 0)
                 {
@@ -1288,31 +1795,64 @@ namespace OsEngine.Market.Servers.TInvest
 
                         try
                         {
-                            portfolioResponse = _operationsClient.GetPortfolio(portfolioRequest, _gRpcMetadata);
+                            portfolioResponse = _operationsClient.GetPortfolio(portfolioRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                         }
-                        catch
+                        catch (Exception ex)
                         {
-                            // ignore
+                            // счёт без портфеля не должен теряться молча
+                            SendLogMessage("Error getting portfolio. Account: " + account.Id + ". " + ex.ToString(), LogMessageType.System);
                         }
 
                         if (portfolioResponse != null)
                         {
-                            GetPortfolios(portfolioResponse);
+                            GetMarginAttributesResponse marginAttributes = null;
+
+                            // 30051 на счёте детерминирован (маржинальная торговля выключена) — до реконнекта API не дёргаем
+                            // shortcut: null-путь = гейт не поднят (headless-харнесс без инициализаторов полей), в рантайме поле инициализировано
+                            if (_marginDisabledAccounts == null
+                                || !_marginDisabledAccounts.ContainsKey(account.Id))
+                            {
+                                try
+                                {
+                                    marginAttributes = _usersClient.GetMarginAttributes(new GetMarginAttributesRequest() { AccountId = account.Id }, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+                                }
+                                catch (Exception ex)
+                                {
+                                    // код в начале Detail с нецифровым разделителем (live tr262: Detail="30051"); граница не даёт «300511» загейтить соседний код
+                                    if (ex is RpcException rpcMargin
+                                        && rpcMargin.StatusCode == StatusCode.InvalidArgument
+                                        && rpcMargin.Status.Detail != null
+                                        && (rpcMargin.Status.Detail == "30051"
+                                            || (rpcMargin.Status.Detail.StartsWith("30051", StringComparison.Ordinal)
+                                                && !char.IsDigit(rpcMargin.Status.Detail[5]))))
+                                    {
+                                        // TryAdd — ровно один маркер на аккаунт при гонке потоков (watchdog и ридер портфелей)
+                                        if ((_marginDisabledAccounts ??= new ConcurrentDictionary<string, bool>()).TryAdd(account.Id, true))
+                                        {
+                                            // маржа, включённая в живом сеансе, не поднимется до реконнекта
+                                            SendLogMessage("Margin attributes disabled on account " + account.Id + ". " + ex.ToString(), LogMessageType.System);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        SendLogMessage("Error getting margin attributes. Account: " + account.Id + ". " + ex.ToString(), LogMessageType.System);
+                                    }
+                                }
+                            }
+
+                            GetPortfolios(portfolioResponse, marginAttributes);
                             UpdatePositionsInPortfolio(portfolioResponse, 0);
                         }
                     }
-                    catch (Exception)
+                    catch (Exception ex)
                     {
-                        // ignore
+                        SendLogMessage("Error loading portfolio. Account: " + accountsResponse.Accounts[i].Id + ". " + ex.ToString(), LogMessageType.System);
                     }
                 }
 
                 if (_myPortfolios.Count != 0)
                 {
-                    if (PortfolioEvent != null)
-                    {
-                        PortfolioEvent(_myPortfolios);
-                    }
+                    PortfolioEvent?.Invoke(CreatePortfoliosSnapshot());
                 }
                 else
                 {
@@ -1321,7 +1861,7 @@ namespace OsEngine.Market.Servers.TInvest
                     {
                         SendLogMessage(OsLocalization.Market.Label300, LogMessageType.Error);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
             }
@@ -1338,13 +1878,13 @@ namespace OsEngine.Market.Servers.TInvest
                         SendLogMessage(OsLocalization.Market.Label290 + " \n" + ex.ToString(), LogMessageType.Error);
 
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
             }
         }
 
-        private void GetPortfolios(PortfolioResponse portfolioResponse)
+        private void GetPortfolios(PortfolioResponse portfolioResponse, GetMarginAttributesResponse marginAttributes)
         {
             if (portfolioResponse == null)
             {
@@ -1371,6 +1911,13 @@ namespace OsEngine.Market.Servers.TInvest
 
             // вариационная маржа портфеля: общая маржа, начисляемая/списываемая в клиринг (релиз 1.51)
             myPortfolio.UnrealizedPnl = GetTotalVariationMargin(portfolioResponse);
+
+            // ликвидная стоимость портфеля по ставкам риска биржи (UsersService.GetMarginAttributes)
+            if (marginAttributes != null
+                && marginAttributes.LiquidPortfolio != null)
+            {
+                myPortfolio.ValueLiquidCash = GetValue(marginAttributes.LiquidPortfolio);
+            }
         }
 
         private decimal GetVariationMargin(Dictionary<string, PortfolioPosition> portfolioPositionsByUid, string instrumentUid)
@@ -1412,312 +1959,273 @@ namespace OsEngine.Market.Servers.TInvest
 
         private void UpdatePositionsInPortfolio(PortfolioResponse portfolio, int tryCount)
         {
-            if (portfolio == null)
+            lock (_portfolioDataLocker)
             {
-                return;
-            }
-
-            tryCount++;
-
-            Portfolio portf = _myPortfolios.Find(p => p.Number == portfolio.AccountId);
-
-            if (portf == null)
-            {
-                return;
-            }
-
-            List<PositionOnBoard> sectionPoses = new List<PositionOnBoard>();
-
-            PositionsRequest positionsRequest = new PositionsRequest();
-            positionsRequest.AccountId = portf.Number;
-
-            PositionsResponse posData = null;
-
-            try
-            {
-                posData = _operationsClient.GetPositions(positionsRequest, _gRpcMetadata);
-            }
-            catch (RpcException ex)
-            {
-                if (tryCount < 3)
-                {// дополнительно две попытки запросить данные. На случай сбоев связи
-                    UpdatePositionsInPortfolio(portfolio, tryCount);
-                    return;
-                }
-                else
+                if (portfolio == null)
                 {
-                    string message = GetGRPCErrorMessage(ex);
-                    SendLogMessage($"Error getting positions in portfolio. Portfolio id: " + portfolio.AccountId + " Info: " + message, LogMessageType.System);
                     return;
                 }
-            }
-            catch
-            {
-                if (tryCount < 3)
-                {// дополнительно две попытки запросить данные. На случай сбоев связи
-                    UpdatePositionsInPortfolio(portfolio, tryCount);
-                    return;
-                }
-                else
+
+                tryCount++;
+
+                Portfolio portf = _myPortfolios.Find(p => p.Number == portfolio.AccountId);
+
+                if (portf == null)
                 {
-                    SendLogMessage("Error getting positions in portfolio. Portfolio id: " + portfolio.AccountId, LogMessageType.System);
                     return;
                 }
-            }
 
-            // переменные для учёта позиций
-            decimal futuresAndOptionsGO = 0;
-            decimal spotShortValue = 0;
+                List<PositionOnBoard> sectionPoses = new List<PositionOnBoard>();
 
-            // вариационная маржа приходит только в GetPortfolio, GetPositions её не отдаёт
-            Dictionary<string, PortfolioPosition> portfolioPositionsByUid = new Dictionary<string, PortfolioPosition>();
+                PositionsRequest positionsRequest = new PositionsRequest();
+                positionsRequest.AccountId = portf.Number;
 
-            for (int i = 0; i < portfolio.Positions.Count; i++)
-            {
-                PortfolioPosition portfolioPos = portfolio.Positions[i];
-
-                if (string.IsNullOrEmpty(portfolioPos.InstrumentUid) == false
-                    && portfolioPositionsByUid.ContainsKey(portfolioPos.InstrumentUid) == false)
-                {
-                    portfolioPositionsByUid.Add(portfolioPos.InstrumentUid, portfolioPos);
-                }
-            }
-
-            for (int i = 0; i < posData.Securities.Count; i++)
-            {
-                PositionsSecurities pos = posData.Securities[i];
-
-                InstrumentRequest instrumentRequest = new InstrumentRequest();
-                instrumentRequest.Id = pos.InstrumentUid;
-                instrumentRequest.IdType = InstrumentIdType.Uid;
-
-                InstrumentResponse instrument = null;
+                PositionsResponse posData = null;
 
                 try
                 {
-                    _rateGateInstruments.WaitToProceed();
-                    instrument = _instrumentsClient.GetInstrumentBy(instrumentRequest, _gRpcMetadata);
+                    posData = _operationsClient.GetPositions(positionsRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                 }
                 catch (RpcException ex)
                 {
-                    string message = GetGRPCErrorMessage(ex);
-                    SendLogMessage($"Error getting instrument data. Info: {message}", LogMessageType.System);
-                }
-                catch (Exception ex)
-                {
-                    SendLogMessage("Error getting instrument data for " + pos.Figi + " " + ex.ToString(), LogMessageType.System);
-                }
-
-                if (instrument == null)
-                {
-                    continue;
-                }
-
-                PositionOnBoard newPos = new PositionOnBoard();
-
-                newPos.PortfolioName = portf.Number;
-                newPos.ValueCurrent = pos.Balance / instrument.Instrument.Lot;
-                newPos.ValueBlocked = pos.Blocked / instrument.Instrument.Lot;
-
-                if (newPos.ValueBlocked != 0)
-                {
-                    newPos.ValueCurrent += newPos.ValueBlocked;
-                }
-
-                newPos.ValueBegin = newPos.ValueCurrent;
-                newPos.SecurityNameCode = instrument.Instrument.Ticker;
-                newPos.SecurityNameClass = GetClassName(instrument.Instrument);
-
-                sectionPoses.Add(newPos);
-
-                if (pos.Balance < 0
-                    && instrument.Instrument.Currency == "rub")
-                {
-                    spotShortValue += GetGoByShortSpotOperations(pos.InstrumentUid, newPos.ValueCurrent);
-                }
-            }
-
-            for (int i = 0; i < posData.Futures.Count; i++)
-            {
-                PositionsFutures pos = posData.Futures[i];
-
-                InstrumentRequest instrumentRequest = new InstrumentRequest();
-                instrumentRequest.Id = pos.InstrumentUid;
-                instrumentRequest.IdType = InstrumentIdType.Uid;
-                InstrumentResponse instrument = null;
-
-                try
-                {
-                    _rateGateInstruments.WaitToProceed();
-                    instrument = _instrumentsClient.GetInstrumentBy(instrumentRequest, _gRpcMetadata);
-                }
-                catch (RpcException ex)
-                {
-                    string message = GetGRPCErrorMessage(ex);
-                    SendLogMessage($"Error getting instrument data. Info: {message}", LogMessageType.System);
-                }
-                catch (Exception ex)
-                {
-                    SendLogMessage("Error getting instrument data for " + pos.Figi + " " + ex.ToString(), LogMessageType.System);
-                }
-
-                PositionOnBoard newPos = new PositionOnBoard();
-
-                newPos.PortfolioName = portf.Number;
-                newPos.ValueCurrent = pos.Balance / instrument.Instrument.Lot;
-                newPos.ValueBlocked = pos.Blocked / instrument.Instrument.Lot;
-
-                if (newPos.ValueBlocked != 0)
-                {
-                    newPos.ValueCurrent += newPos.ValueBlocked;
-                }
-
-                newPos.ValueBegin = newPos.ValueCurrent;
-                newPos.SecurityNameCode = instrument.Instrument.Ticker;
-                newPos.SecurityNameClass = GetClassName(instrument.Instrument);
-
-                // вариационная маржа по фьючерсу
-                newPos.UnrealizedPnl = GetVariationMargin(portfolioPositionsByUid, pos.InstrumentUid);
-
-                sectionPoses.Add(newPos);
-
-                if (instrument.Instrument.Currency == "rub")
-                {
-                    futuresAndOptionsGO += GetGoByFuturesOrOptions(pos.InstrumentUid, newPos.ValueCurrent);
-                }
-            }
-
-            for (int i = 0; i < posData.Options.Count; i++)
-            {
-                PositionsOptions pos = posData.Options[i];
-
-                InstrumentRequest instrumentRequest = new InstrumentRequest();
-                instrumentRequest.Id = pos.InstrumentUid;
-                instrumentRequest.IdType = InstrumentIdType.Uid;
-                InstrumentResponse instrument = null;
-
-                try
-                {
-                    _rateGateInstruments.WaitToProceed();
-                    instrument = _instrumentsClient.GetInstrumentBy(instrumentRequest, _gRpcMetadata);
-                }
-                catch (RpcException ex)
-                {
-                    string message = GetGRPCErrorMessage(ex);
-                    SendLogMessage($"Error getting instrument data. Info: {message}", LogMessageType.System);
-                }
-                catch (Exception ex)
-                {
-                    SendLogMessage("Error getting instrument data for " + pos.InstrumentUid + " " + ex.ToString(), LogMessageType.System);
-                }
-
-                PositionOnBoard newPos = new PositionOnBoard();
-
-                newPos.PortfolioName = portf.Number;
-                newPos.ValueCurrent = pos.Balance / instrument.Instrument.Lot;
-                newPos.ValueBlocked = pos.Blocked / instrument.Instrument.Lot;
-
-                if (newPos.ValueBlocked != 0)
-                {
-                    newPos.ValueCurrent += newPos.ValueBlocked;
-                }
-
-                newPos.ValueBegin = newPos.ValueCurrent;
-                newPos.SecurityNameCode = instrument.Instrument.Ticker;
-                newPos.SecurityNameClass = GetClassName(instrument.Instrument);
-
-                // вариационная маржа по опциону
-                newPos.UnrealizedPnl = GetVariationMargin(portfolioPositionsByUid, pos.InstrumentUid);
-
-                sectionPoses.Add(newPos);
-
-                if (instrument.Instrument.Currency == "rub")
-                {
-                    futuresAndOptionsGO += GetGoByFuturesOrOptions(pos.InstrumentUid, newPos.ValueCurrent);
-                }
-            }
-
-            PortfolioPosition rubPosition = null;
-            for (int i = 0; i < portfolio.Positions.Count; i++)
-            {
-                if (portfolio.Positions[i].Figi == "RUB000UTSTOM")
-                {
-                    rubPosition = portfolio.Positions[i];
-                    break;
-                }
-            }
-
-            // Блокированные средства по портфелю целиком
-
-            decimal valueBlock = 0;
-
-            for (int i = 0; i < portfolio.Positions.Count; i++)
-            {
-                if (portfolio.Positions[i].InstrumentType == "currency")
-                {
-                    valueBlock += GetValue(portfolio.Positions[i].BlockedLots) * GetValue(portfolio.Positions[i].AveragePositionPrice);
-                }
-            }
-
-            portf.ValueBlocked = valueBlock;
-
-            // Денежная позиция в портфеле
-
-            for (int i = 0; i < posData.Money.Count; i++)
-            {
-                MoneyValue posMoney = posData.Money[i];
-
-                PositionOnBoard newPos = new PositionOnBoard();
-                newPos.SecurityNameCode = posMoney.Currency;
-                newPos.PortfolioName = portf.Number;
-
-                if (newPos.SecurityNameCode == "rub")
-                {
-                    decimal valuePortfolio = GetValue(posMoney);
-
-                    decimal blockRub = portf.ValueBlocked;
-
-                    newPos.ValueCurrent = valuePortfolio - blockRub + GetTotalVariationMargin(portfolio); // - futuresAndOptionsGO; // -spotShortValue;
-
-                    /*if(portf.ValueBlocked != 0)
+                    if (tryCount < 3)
+                    {// дополнительно две попытки запросить данные. На случай сбоев связи
+                        UpdatePositionsInPortfolio(portfolio, tryCount);
+                        return;
+                    }
+                    else
                     {
-                        newPos.ValueCurrent -= portf.ValueBlocked;
-                    }*/
+                        string message = GetGRPCErrorMessage(ex);
+                        SendLogMessage($"Error getting positions in portfolio. Portfolio id: " + portfolio.AccountId + " Info: " + message, LogMessageType.System);
+                        return;
+                    }
                 }
-                else
+                catch
                 {
-                    newPos.ValueCurrent = GetValue(posMoney);
+                    if (tryCount < 3)
+                    {// дополнительно две попытки запросить данные. На случай сбоев связи
+                        UpdatePositionsInPortfolio(portfolio, tryCount);
+                        return;
+                    }
+                    else
+                    {
+                        SendLogMessage("Error getting positions in portfolio. Portfolio id: " + portfolio.AccountId, LogMessageType.System);
+                        return;
+                    }
                 }
 
-                newPos.ValueBegin = newPos.ValueCurrent;
+                // переменные для учёта позиций
+                decimal futuresAndOptionsGO = 0;
+                decimal spotShortValue = 0;
 
-                sectionPoses.Add(newPos);
-            }
+                // вариационная маржа приходит только в GetPortfolio, GetPositions её не отдаёт
+                Dictionary<string, PortfolioPosition> portfolioPositionsByUid = new Dictionary<string, PortfolioPosition>();
 
-            // удаляем не существующие на текущий момент позиции из портфеля
-
-            for (int i = 0; portf.PositionOnBoard != null && i < portf.PositionOnBoard.Count; i++)
-            {
-                PositionOnBoard pos = portf.PositionOnBoard[i];
-
-                if (pos.ValueCurrent == 0)
+                for (int i = 0; i < portfolio.Positions.Count; i++)
                 {
-                    continue;
+                    PortfolioPosition portfolioPos = portfolio.Positions[i];
+
+                    if (string.IsNullOrEmpty(portfolioPos.InstrumentUid) == false
+                        && portfolioPositionsByUid.ContainsKey(portfolioPos.InstrumentUid) == false)
+                    {
+                        portfolioPositionsByUid.Add(portfolioPos.InstrumentUid, portfolioPos);
+                    }
                 }
 
-                if (sectionPoses.Count == 0
-                    || sectionPoses.Find(p => p.SecurityNameCode == pos.SecurityNameCode) == null)
+                for (int i = 0; i < posData.Securities.Count; i++)
                 {
-                    portf.PositionOnBoard.RemoveAt(i);
-                    i--;
+                    PositionsSecurities pos = posData.Securities[i];
+
+                    Security posSecurity = GetSecurityByUidOrApi(pos.InstrumentUid);
+
+                    if (posSecurity == null)
+                    {
+                        continue;
+                    }
+
+                    PositionOnBoard newPos = new PositionOnBoard();
+
+                    newPos.PortfolioName = portf.Number;
+                    newPos.ValueCurrent = pos.Balance / posSecurity.Lot;
+                    newPos.ValueBlocked = pos.Blocked / posSecurity.Lot;
+
+                    if (newPos.ValueBlocked != 0)
+                    {
+                        newPos.ValueCurrent += newPos.ValueBlocked;
+                    }
+
+                    newPos.ValueBegin = newPos.ValueCurrent;
+                    newPos.SecurityNameCode = posSecurity.Name;
+                    newPos.SecurityNameClass = posSecurity.NameClass;
+
+                    sectionPoses.Add(newPos);
+
+                    if (pos.Balance < 0
+                        && posSecurity.NameClass != null
+                        && posSecurity.NameClass.EndsWith(" rub"))
+                    {
+                        spotShortValue += GetGoByShortSpotOperations(pos.InstrumentUid, newPos.ValueCurrent);
+                    }
                 }
-            }
 
-            // обновляем в портфеле существующие позиции
+                for (int i = 0; i < posData.Futures.Count; i++)
+                {
+                    PositionsFutures pos = posData.Futures[i];
 
-            for (int i = 0; i < sectionPoses.Count; i++)
-            {
-                portf.SetNewPosition(sectionPoses[i]);
+                    Security posSecurity = GetSecurityByUidOrApi(pos.InstrumentUid);
+
+                    if (posSecurity == null)
+                    {
+                        continue;
+                    }
+
+                    PositionOnBoard newPos = new PositionOnBoard();
+
+                    newPos.PortfolioName = portf.Number;
+                    newPos.ValueCurrent = pos.Balance / posSecurity.Lot;
+                    newPos.ValueBlocked = pos.Blocked / posSecurity.Lot;
+
+                    if (newPos.ValueBlocked != 0)
+                    {
+                        newPos.ValueCurrent += newPos.ValueBlocked;
+                    }
+
+                    newPos.ValueBegin = newPos.ValueCurrent;
+                    newPos.SecurityNameCode = posSecurity.Name;
+                    newPos.SecurityNameClass = posSecurity.NameClass;
+
+                    // вариационная маржа по фьючерсу
+                    newPos.UnrealizedPnl = GetVariationMargin(portfolioPositionsByUid, pos.InstrumentUid);
+
+                    sectionPoses.Add(newPos);
+
+                    if (posSecurity.NameClass != null
+                        && posSecurity.NameClass.EndsWith(" rub"))
+                    {
+                        futuresAndOptionsGO += GetGoByFuturesOrOptions(pos.InstrumentUid, newPos.ValueCurrent);
+                    }
+                }
+
+                for (int i = 0; i < posData.Options.Count; i++)
+                {
+                    PositionsOptions pos = posData.Options[i];
+
+                    Security posSecurity = GetSecurityByUidOrApi(pos.InstrumentUid);
+
+                    if (posSecurity == null)
+                    {
+                        continue;
+                    }
+
+                    PositionOnBoard newPos = new PositionOnBoard();
+
+                    newPos.PortfolioName = portf.Number;
+                    newPos.ValueCurrent = pos.Balance / posSecurity.Lot;
+                    newPos.ValueBlocked = pos.Blocked / posSecurity.Lot;
+
+                    if (newPos.ValueBlocked != 0)
+                    {
+                        newPos.ValueCurrent += newPos.ValueBlocked;
+                    }
+
+                    newPos.ValueBegin = newPos.ValueCurrent;
+                    newPos.SecurityNameCode = posSecurity.Name;
+                    newPos.SecurityNameClass = posSecurity.NameClass;
+
+                    // вариационная маржа по опциону
+                    newPos.UnrealizedPnl = GetVariationMargin(portfolioPositionsByUid, pos.InstrumentUid);
+
+                    sectionPoses.Add(newPos);
+
+                    if (posSecurity.NameClass != null
+                        && posSecurity.NameClass.EndsWith(" rub"))
+                    {
+                        futuresAndOptionsGO += GetGoByFuturesOrOptions(pos.InstrumentUid, newPos.ValueCurrent);
+                    }
+                }
+
+                PortfolioPosition rubPosition = null;
+                for (int i = 0; i < portfolio.Positions.Count; i++)
+                {
+                    if (portfolio.Positions[i].Figi == "RUB000UTSTOM")
+                    {
+                        rubPosition = portfolio.Positions[i];
+                        break;
+                    }
+                }
+
+                // Блокированные средства по портфелю целиком
+
+                decimal valueBlock = 0;
+
+                for (int i = 0; i < portfolio.Positions.Count; i++)
+                {
+                    if (portfolio.Positions[i].InstrumentType == "currency")
+                    {
+                        valueBlock += GetValue(portfolio.Positions[i].BlockedLots) * GetValue(portfolio.Positions[i].AveragePositionPrice);
+                    }
+                }
+
+                portf.ValueBlocked = valueBlock;
+
+                // Денежная позиция в портфеле
+
+                for (int i = 0; i < posData.Money.Count; i++)
+                {
+                    MoneyValue posMoney = posData.Money[i];
+
+                    PositionOnBoard newPos = new PositionOnBoard();
+                    newPos.SecurityNameCode = posMoney.Currency;
+                    newPos.PortfolioName = portf.Number;
+
+                    if (newPos.SecurityNameCode == "rub")
+                    {
+                        decimal valuePortfolio = GetValue(posMoney);
+
+                        decimal blockRub = portf.ValueBlocked;
+
+                        newPos.ValueCurrent = valuePortfolio - blockRub + GetTotalVariationMargin(portfolio); // - futuresAndOptionsGO; // -spotShortValue;
+
+                        /*if(portf.ValueBlocked != 0)
+                        {
+                            newPos.ValueCurrent -= portf.ValueBlocked;
+                        }*/
+                    }
+                    else
+                    {
+                        newPos.ValueCurrent = GetValue(posMoney);
+                    }
+
+                    newPos.ValueBegin = newPos.ValueCurrent;
+
+                    sectionPoses.Add(newPos);
+                }
+
+                // удаляем не существующие на текущий момент позиции из портфеля
+
+                for (int i = 0; portf.PositionOnBoard != null && i < portf.PositionOnBoard.Count; i++)
+                {
+                    PositionOnBoard pos = portf.PositionOnBoard[i];
+
+                    if (pos.ValueCurrent == 0)
+                    {
+                        continue;
+                    }
+
+                    if (sectionPoses.Count == 0
+                        || sectionPoses.Find(p => p.SecurityNameCode == pos.SecurityNameCode) == null)
+                    {
+                        portf.PositionOnBoard.RemoveAt(i);
+                        i--;
+                    }
+                }
+
+                // обновляем в портфеле существующие позиции
+
+                for (int i = 0; i < sectionPoses.Count; i++)
+                {
+                    portf.SetNewPosition(sectionPoses[i]);
+                }
             }
         }
 
@@ -1739,7 +2247,7 @@ namespace OsEngine.Market.Servers.TInvest
             request.InstrumentId.Add(tickerId);
             request.LastPriceType = _filterOutDealerData ? LastPriceType.LastPriceExchange : LastPriceType.LastPriceUnspecified;
 
-            GetLastPricesResponse response = _marketDataServiceClient.GetLastPrices(request, _gRpcMetadata);
+            GetLastPricesResponse response = _marketDataServiceClient.GetLastPrices(request, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
 
             if (response == null
                 || response.LastPrices == null
@@ -1795,7 +2303,8 @@ namespace OsEngine.Market.Servers.TInvest
         #region 5 Data
 
         // https://russianinvestments.github.io/investAPI/limits/
-        private RateGate _rateGateMarketData = new RateGate(600, TimeSpan.FromMinutes(1));
+        // Сервис котировок: лимит 600 запр/мин суммарно по всем методам и счетам. Держим 570 с запасом
+        private RateGate _rateGateMarketData = new RateGate(570, TimeSpan.FromMinutes(1));
 
         public List<Candle> GetLastCandleHistory(Security security, TimeFrameBuilder timeFrameBuilder, int candleCount)
         {
@@ -1941,7 +2450,7 @@ namespace OsEngine.Market.Servers.TInvest
                     // отбрасываем на клиенте по их тегу источника (см. ConvertToOsEngineCandles)
                     getCandlesRequest.CandleSourceType = GetCandlesRequest.Types.CandleSource.IncludeWeekend;
 
-                    candlesResp = _marketDataServiceClient.GetCandles(getCandlesRequest, _gRpcMetadata);
+                    candlesResp = _marketDataServiceClient.GetCandles(getCandlesRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                 }
                 catch (RpcException ex)
                 {
@@ -1995,7 +2504,16 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     SendLogMessage(OsLocalization.Market.Label322 + "\n Security: " + security.Name, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
+                }
+            }
+
+            if (tf == TimeFrame.Day
+                && candles != null)
+            {
+                for (int i = 0; i < candles.Count; i++)
+                {
+                    candles[i].TimeStart = candles[i].TimeStart.Date;
                 }
             }
 
@@ -2006,25 +2524,19 @@ namespace OsEngine.Market.Servers.TInvest
         private int _getCandlesErrorsCount;
 
         // расписания торгов разных бирж по дням
-        private Dictionary<DateTime, TradingSchedulesResponse> _tradingSchedules = new Dictionary<DateTime, TradingSchedulesResponse>();
+        private ConcurrentDictionary<DateTime, TradingSchedulesResponse> _tradingSchedules = new ConcurrentDictionary<DateTime, TradingSchedulesResponse>();
 
         bool isTodayATradingDayForSecurity(Security security)
         {
-            if (security == null)
+            if (security == null || string.IsNullOrEmpty(security.Exchange))
                 return true;
 
             string exchangeToAskSchedule = security.Exchange.Split('_')[0];
 
-            TradingSchedulesResponse thisDaySchedules = null;
+            DateTime mskNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _mskTimeZone);
+            DateTime mskDate = mskNow.Date;
 
-            var mskNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _mskTimeZone);
-            var mskDate = mskNow.Date;
-
-            if (_tradingSchedules.ContainsKey(mskDate))
-            {
-                thisDaySchedules = _tradingSchedules[mskDate];
-            }
-            else
+            if (!_tradingSchedules.TryGetValue(mskDate, out TradingSchedulesResponse thisDaySchedules))
             {
                 Timestamp from = Timestamp.FromDateTime(DateTime.UtcNow.Date);
                 Timestamp to = Timestamp.FromDateTime(TimeZoneInfo.ConvertTimeToUtc(mskDate.AddDays(1).AddTicks(-1), _mskTimeZone));
@@ -2036,7 +2548,7 @@ namespace OsEngine.Market.Servers.TInvest
                 try
                 {
                     _rateGateInstruments.WaitToProceed();
-                    thisDaySchedules = _instrumentsClient.TradingSchedules(tradingSchedulesRequest, _gRpcMetadata);
+                    thisDaySchedules = _instrumentsClient.TradingSchedules(tradingSchedulesRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                 }
                 catch (RpcException ex)
                 {
@@ -2048,21 +2560,23 @@ namespace OsEngine.Market.Servers.TInvest
                     SendLogMessage($"Error fetching trading schedules: {ex.ToString()}", LogMessageType.System);
                 }
 
-                _tradingSchedules[mskDate] = thisDaySchedules;
+                // null — это ошибка fetch, а не расписание: не кэшируем, иначе гейт
+                // dealer-фильтра в поллере fail-open до самой смены mskDate.
+                // Повторная попытка — в следующем цикле поллера под _rateGateInstruments
+                if (thisDaySchedules != null)
+                {
+                    _tradingSchedules[mskDate] = thisDaySchedules;
+                }
             }
 
             if (thisDaySchedules == null)
                 return true;
 
-            TradingDay day = null;
-            for (int i = 0; i < thisDaySchedules.Exchanges.Count; i++)
-            {
-                if (thisDaySchedules.Exchanges[i].Exchange == exchangeToAskSchedule)
-                {
-                    day = thisDaySchedules.Exchanges[i].Days[0];
-                    break;
-                }
-            }
+            // Dealer cut: the venue calendar decides, root only. Scheme prefixes would re-admit dealer schedules.
+            TradingDay day = _filterOutDealerData
+                ? PickDayForSchedule(thisDaySchedules, mskDate,
+                    scheduleName => scheduleName.Equals(exchangeToAskSchedule, StringComparison.OrdinalIgnoreCase))
+                : SelectObTradingDay(thisDaySchedules, security.Exchange, mskDate);
 
             if (day != null)
                 return day.IsTradingDay;
@@ -2195,11 +2709,16 @@ namespace OsEngine.Market.Servers.TInvest
 
         private void GetUserLimits()
         {
+            // FIX-0472 (R1): время ПОПЫТКИ — неуспешный вызов не должен провоцировать
+            // перевызов на каждый запрос бюджета. Значения НЕ обнуляются на время вызова
+            // (U-03): конкурентный бюджет видит последний снимок, а не «unknown» посреди рефреша
+            _tariffMdStreamTime = DateTime.UtcNow;
+
             GetUserTariffRequest request = new GetUserTariffRequest();
             GetUserTariffResponse response = null;
             try
             {
-                response = _usersClient.GetUserTariff(request, _gRpcMetadata);
+                response = _usersClient.GetUserTariff(request, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
             }
             catch (RpcException ex)
             {
@@ -2215,18 +2734,157 @@ namespace OsEngine.Market.Servers.TInvest
                 return;
 
             string limits = "";
+            int limitAll = 0;
+            int openAll = 0;
+            int mdLimit = -1;
+            int mdOpen = 0;
+            int ordersLimit = -1;
+            int ordersOpen = 0;
+            int maxStreams = 0;
             for (int i = 0; i < response.StreamLimits.Count; i++)
             {
                 StreamLimit sl = response.StreamLimits[i];
                 limits += $"\n {sl.Open}/{sl.Limit}: {sl.Streams}";
+
+                // FIX-0472 (R4): All-агрегат по всем записям: самый тесный Limit, суммарный Open
+                if (sl.Limit > 0 && (limitAll == 0 || sl.Limit < limitAll))
+                    limitAll = sl.Limit;
+                openAll += sl.Open;
+
+                for (int j = 0; j < sl.Streams.Count; j++)
+                {
+                    if (sl.Streams[j].Contains("MarketDataStreamService"))
+                    {
+                        // запас в один стрим - на переподключение
+                        maxStreams = Math.Max(2, sl.Limit - 1);
+
+                        // FIX-0472: снимок тарифа для GetFreeMdStreamSlots (учитываем Open, а не только Limit)
+                        mdLimit = sl.Limit;
+                        mdOpen = sl.Open;
+                    }
+                    else if (sl.Streams[j].Contains("OrdersStreamService/OrderStateStream"))
+                    {
+                        ordersLimit = sl.Limit;
+                        ordersOpen = sl.Open;
+                    }
+                }
+            }
+
+            // U-03: весь снимок меняется атомарно — читатель бюджета не видит полурезультата
+            lock (_tariffSnapshotLock)
+            {
+                _tariffMdStreamLimit = mdLimit;
+                _tariffMdStreamOpen = mdOpen;
+                _tariffStreamLimitAll = limitAll;
+                _tariffStreamOpenAll = openAll;
+                _tariffOrdersStreamLimit = ordersLimit;
+                _tariffOrdersStreamOpen = ordersOpen;
+                if (maxStreams > 0)
+                    _maxMarketDataStreams = maxStreams;
             }
 
             SendLogMessage($"User stream limits: {limits}", LogMessageType.User);
         }
 
+        /// <summary>
+        /// FIX-0472 (1.2): свободные слоты MD-стримов по токенному бюджету брокера.
+        /// BUG-0678: бюджет построчный по MarketDataStreamService — лимиты брокера действуют по
+        /// строке сервиса, MD-стрим занимает только свою MD-линию; кросс-строчный агрегат
+        /// (бывш. R4: min по всем Limit минус ΣOpen) запирал гейт на общем токене при свободной
+        /// MD-линии. Формула: limitMd − 1 (запас на переподключение) − max(openMd, локальные+3).
+        /// На минимальном тарифе бюджет схлопывается в 0 — консервативно, в polling (M-B8).
+        /// Перевызв тарифа при возрасте &gt; 2 минут (R1); тариф неизвестен — только локальная сторона.
+        /// </summary>
+        private int GetFreeMdStreamSlots()
+        {
+            if (DateTime.UtcNow - _tariffMdStreamTime > TimeSpan.FromMinutes(2))
+            {
+                GetUserLimits();
+            }
+
+            // BUG-0262: один снимок на пару read — не двойное чтение volatile-поля
+            List<MarketDataStreamWrapper> streamsForCount = _marketDataStreams;
+            int localCount = streamsForCount == null ? 0 : streamsForCount.Count;
+
+            // U-03: снимок читается целиком под тем же локом — согласованная пара (тариф, кэп)
+            int limitMd;
+            int openMd;
+            int localFree;
+            lock (_tariffSnapshotLock)
+            {
+                limitMd = _tariffMdStreamLimit;
+                openMd = _tariffMdStreamOpen;
+                localFree = Math.Max(0, _maxMarketDataStreams - localCount);
+            }
+
+            // BUG-0678: MD-строки в тарифе нет -> limitMd = -1; прежнее условие limitAll <= 0
+            // им поглощается и из формулы вышло (построчная модель)
+            if (limitMd <= 0)
+                return localFree;
+
+            // BUG-0678: -1 — запас на переподключение; +3 — slack-резерв: свои портфель/позиции/ордера
+            // брокер считает по OTHER строкам StreamLimits и в MD-линию не входят, резерв чисто страховочный.
+            // Open может быть накопительным (поле 26.11: ночные Open>Limit) — перелёт покрывает R5-детектор 80001.
+            int serverFree = Math.Max(0, limitMd - 1 - Math.Max(openMd, localCount + 3));
+
+            // Open>Limit is a contradictory snapshot: allow capped revival while no wrapper is R5-blocked
+            if (openMd > limitMd && localFree > 0)
+            {
+                bool anyR5Blocked = false;
+
+                if (streamsForCount != null)
+                {
+                    foreach (MarketDataStreamWrapper wrapper in streamsForCount)
+                    {
+                        if (DateTime.UtcNow < wrapper.StreamBlockedUntilUtc)
+                        {
+                            anyR5Blocked = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (anyR5Blocked == false)
+                {
+                    serverFree = Math.Max(serverFree, Math.Min(2, localFree));
+                }
+
+                // Stale Open makes this branch recur; throttle the decision line out of subscription noise
+                if (DateTime.UtcNow - _bonusDecisionLogUtc > TimeSpan.FromSeconds(60))
+                {
+                    _bonusDecisionLogUtc = DateTime.UtcNow;
+                    SendLogMessage("MD bonus decision: Open=" + openMd + " Limit=" + limitMd
+                        + " result=" + (anyR5Blocked ? "suppressed_by_R5" : "granted"), LogMessageType.System);
+                }
+            }
+
+            return Math.Min(serverFree, localFree);
+        }
+
+        // BUG-0678: слагаемые бюджета для диагностики отказа в polling. Читает снимок под
+        // _tariffSnapshotLock; GetUserLimits() НЕ вызывает — частота логов равна частоте подписок
+        private string FormatMdBudget()
+        {
+            int limitMd;
+            int openMd;
+            int limitAll;
+            int openAll;
+            // BUG-0262: один снимок перед замком тарифа
+            List<MarketDataStreamWrapper> streamsForBudget = _marketDataStreams;
+            int localCount = streamsForBudget == null ? 0 : streamsForBudget.Count;
+            lock (_tariffSnapshotLock)
+            {
+                limitMd = _tariffMdStreamLimit;
+                openMd = _tariffMdStreamOpen;
+                limitAll = _tariffStreamLimitAll;
+                openAll = _tariffStreamOpenAll;
+            }
+            return $"MD {openMd}/{limitMd}, sum Open {openAll}, tightest Limit {limitAll}, local {localCount}";
+        }
+
         private static X509Certificate2[] LoadTInvestCertificates()
         {
-            var assembly = typeof(TInvestServer).Assembly;
+            System.Reflection.Assembly assembly = typeof(TInvestServer).Assembly;
 
             string[] resourceNames = new[]
             {
@@ -2234,7 +2892,7 @@ namespace OsEngine.Market.Servers.TInvest
                 "OsEngine.Market.Servers.TInvest.Certificates.russian_trusted_sub_ca.cer"
             };
 
-            var certificates = new List<X509Certificate2>(resourceNames.Length);
+            List<X509Certificate2> certificates = new List<X509Certificate2>(resourceNames.Length);
 
             foreach (string resourceName in resourceNames)
             {
@@ -2258,6 +2916,17 @@ namespace OsEngine.Market.Servers.TInvest
         {
             try
             {
+                // bug-0023 F2: full (re)connect reinitializes order book staleness state (R3), R1: including the schedule cache
+                _lastOrderBookTimeUtc.Clear();
+                _obResubLastTryUtc.Clear();
+                _obResubAttempts.Clear();
+                _obResubPending.Clear();
+                _obSchedules.Clear();
+                _obScheduleNextFetchUtc = DateTime.MinValue;
+
+                // full (re)connect re-subscribes everything: reconcile facts start blank
+                _reconcileEverAcked.Clear();
+
                 _gRpcMetadata = new Metadata();
 
                 _gRpcMetadata.Add("Authorization", $"Bearer {_accessToken}");
@@ -2267,7 +2936,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                 X509Certificate2[] tInvestCertificates = _tInvestCertificates.Value;
 
-                var socketsHandler = new SocketsHttpHandler()
+                SocketsHttpHandler socketsHandler = new SocketsHttpHandler()
                 {
                     // KeepAlive настройки
                     KeepAlivePingDelay = TimeSpan.FromSeconds(10),
@@ -2301,6 +2970,15 @@ namespace OsEngine.Market.Servers.TInvest
                     socketsHandler.SslOptions.CertificateChainPolicy.CustomTrustStore.Add(cert);
                 }
 
+                // gRPC через прокси с авторизацией: при 407 .NET открывает повторное соединение,
+                // которое клиентский балансировщик не может привязать к subchannel.
+                // Отключаем балансировку (внутренний ключ Grpc.Net.Client 2.71.0) — для одного фиксированного хоста она не нужна
+                if (_proxy != null)
+                {
+                    socketsHandler.Properties["__GrpcLoadBalancingDisabled"] = true;
+                    SendLogMessage("T-Invest: client-side gRPC load balancing disabled (proxy connection)", LogMessageType.System);
+                }
+
                 _channel = GrpcChannel.ForAddress(_gRPCHost, new GrpcChannelOptions
                 {
                     Credentials = ChannelCredentials.SecureSsl,
@@ -2320,24 +2998,68 @@ namespace OsEngine.Market.Servers.TInvest
                 try
                 {
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+
+                    // сначала справочник бумаг и портфели:
+                    // стримы должны стартовать с реальными номерами счетов
+                    GetSecurities();
+
+                    if (ServerStatus != ServerConnectStatus.Connect
+                        || _myPortfolios.Count == 0)
+                    {
+                        // загрузка не удалась - ConnectEvent не вызываем,
+                        // движок штатно переподключится
+                        return;
+                    }
 
                     GetUserLimits();
                     ConnectGRPCStreams();
+
+                    // ConnectEvent - только когда всё реально живо
+                    ConnectEvent?.Invoke();
                 }
                 catch (Exception ex)
                 {
                     SendLogMessage(ex.ToString(), LogMessageType.System);
+
+                    // Дополнительные записи лога при ошибке цепочки сертификатов.
+                    // Диагностический класс не бросает исключений и не меняет поведение catch.
+                    if (TlsCertificateChainDiagnostics.IsCertificateChainFailure(ex))
+                    {
+                        string chainCode = TlsCertificateChainDiagnostics.ClassifyChainFailure(null);
+                        string chainHuman = TlsCertificateChainDiagnostics.BuildHumanMessage(ex, _gRPCHost);
+                        if (chainHuman != null)
+                        {
+                            SendLogMessage(chainHuman, LogMessageType.System);
+                        }
+                        SendLogMessage(TlsCertificateChainDiagnostics.BuildMachineLine(chainCode, "-", "-", "-", _gRPCHost), LogMessageType.System);
+                    }
                 }
             }
             catch (Exception exception)
             {
                 SendLogMessage(exception.ToString(), LogMessageType.System);
+
+                // Внутренний catch не видит цепочечные ошибки стадии разбора соединения,
+                // поэтому диагностика продублирована на этом уровне.
+                if (TlsCertificateChainDiagnostics.IsCertificateChainFailure(exception))
+                {
+                    string chainCode = TlsCertificateChainDiagnostics.ClassifyChainFailure(null);
+                    string chainHuman = TlsCertificateChainDiagnostics.BuildHumanMessage(exception, _gRPCHost);
+                    if (chainHuman != null)
+                    {
+                        SendLogMessage(chainHuman, LogMessageType.System);
+                    }
+                    SendLogMessage(TlsCertificateChainDiagnostics.BuildMachineLine(chainCode, "-", "-", "-", _gRPCHost), LogMessageType.System);
+                }
             }
         }
 
         private void ConnectGRPCStreams()
         {
+            // FIX-0472 (Часть 4): реконнект сбрасывает латч polling — при подтверждённом
+            // бюджете новые подписки снова пойдут в стримы (предикат ватчдога ниже)
+            _useStreamForMarketData = true;
+
             RepeatedField<string> accountsList = new RepeatedField<string>();
             for (int i = 0; i < _myPortfolios.Count; i++)
             {
@@ -2349,17 +3071,19 @@ namespace OsEngine.Market.Servers.TInvest
             //    Accounts = { accountsList }
             //}, headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
 
+            // пинги каждые 5 секунд - быстрый детект мёртвого стрима watchdog'ом
             _myOrderStateDataStream = _ordersStreamClient.OrderStateStream(new OrderStateStreamRequest
             {
-                Accounts = { accountsList }
+                Accounts = { accountsList },
+                PingDelayMillis = 5000
             }, headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
 
             _portfolioDataStream =
-                _operationsStreamClient.PortfolioStream(new PortfolioStreamRequest { Accounts = { accountsList } },
+                _operationsStreamClient.PortfolioStream(new PortfolioStreamRequest { Accounts = { accountsList }, PingSettings = new PingDelaySettings { PingDelayMs = 5000 } },
                     headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
 
             _positionsDataStream =
-                _operationsStreamClient.PositionsStream(new PositionsStreamRequest { Accounts = { accountsList } },
+                _operationsStreamClient.PositionsStream(new PositionsStreamRequest { Accounts = { accountsList }, WithInitialPositions = true, PingSettings = new PingDelaySettings { PingDelayMs = 5000 } },
                     headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
 
             _lastPortfolioDataTime = DateTime.UtcNow;
@@ -2374,41 +3098,47 @@ namespace OsEngine.Market.Servers.TInvest
 
         private DateTime _lastTryReconnectPortfolioStream;
 
+        private object _portfolioStreamReconnectLocker = new object();
+
         private bool TryReconnectPortfolioStream()
         {
             try
             {
-                if (_lastTryReconnectPortfolioStream != DateTime.MinValue
-                 && _lastTryReconnectPortfolioStream.AddSeconds(30) > DateTime.Now)
+                // лок на весь цикл реконнекта: watchdog и ридер не должны
+                // пересоздать стрим одновременно (иначе стрим-сирота на сервере)
+                lock (_portfolioStreamReconnectLocker)
                 {
-                    return false;
-                }
-
-                _lastTryReconnectPortfolioStream = DateTime.Now;
-
-                if (_portfolioDataStream != null)
-                {
-                    try
+                    if (_lastTryReconnectPortfolioStream != DateTime.MinValue
+                     && _lastTryReconnectPortfolioStream.AddSeconds(30) > DateTime.Now)
                     {
-                        _portfolioDataStream.ResponseStream.ReadAllAsync();
-                        _portfolioDataStream.Dispose();
+                        return false;
                     }
-                    catch
+
+                    _lastTryReconnectPortfolioStream = DateTime.Now;
+
+                    if (_portfolioDataStream != null)
                     {
-                        // ignore
+                        try
+                        {
+                            _portfolioDataStream.Dispose();
+                        }
+                        catch
+                        {
+                            // ignore
+                        }
                     }
-                }
 
-                RepeatedField<string> accountsList = new RepeatedField<string>();
-                for (int i = 0; i < _myPortfolios.Count; i++)
-                {
-                    accountsList.Add(_myPortfolios[i].Number);
-                }
+                    RepeatedField<string> accountsList = new RepeatedField<string>();
+                    for (int i = 0; i < _myPortfolios.Count; i++)
+                    {
+                        accountsList.Add(_myPortfolios[i].Number);
+                    }
 
-                _portfolioDataStream =
-                    _operationsStreamClient.PortfolioStream(new PortfolioStreamRequest { Accounts = { accountsList } },
-                        headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
-                _lastPortfolioDataTime = DateTime.UtcNow;
+                    _portfolioDataStream =
+                        _operationsStreamClient.PortfolioStream(new PortfolioStreamRequest { Accounts = { accountsList }, PingSettings = new PingDelaySettings { PingDelayMs = 5000 } },
+                            headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
+                    _lastPortfolioDataTime = DateTime.UtcNow;
+                }
             }
             catch
             {
@@ -2429,49 +3159,51 @@ namespace OsEngine.Market.Servers.TInvest
 
         private DateTime _lastTryReconnectPositionsStream;
 
+        private object _positionsStreamReconnectLocker = new object();
+
         private bool TryReconnectPositionsStream()
         {
             try
             {
-                if (_lastTryReconnectPositionsStream != DateTime.MinValue
-                    && _lastTryReconnectPositionsStream.AddSeconds(30) > DateTime.Now)
+                lock (_positionsStreamReconnectLocker)
                 {
-                    return false;
-                }
-
-                _lastTryReconnectPositionsStream = DateTime.Now;
-
-                if (_positionsDataStream != null)
-                {
-                    try
+                    if (_lastTryReconnectPositionsStream != DateTime.MinValue
+                        && _lastTryReconnectPositionsStream.AddSeconds(30) > DateTime.Now)
                     {
-                        _positionsDataStream.ResponseStream.ReadAllAsync();
-                        _positionsDataStream.Dispose();
+                        return false;
                     }
-                    catch
+
+                    _lastTryReconnectPositionsStream = DateTime.Now;
+
+                    if (_positionsDataStream != null)
                     {
-                        // ignore
+                        try
+                        {
+                            _positionsDataStream.Dispose();
+                        }
+                        catch
+                        {
+                            // ignore
+                        }
                     }
+
+                    if (_myPortfolios.Count == 0)
+                    {
+                        return false;
+                    }
+
+                    RepeatedField<string> accountsList = new RepeatedField<string>();
+                    for (int i = 0; i < _myPortfolios.Count; i++)
+                    {
+                        accountsList.Add(_myPortfolios[i].Number);
+                    }
+
+                    _positionsDataStream =
+                        _operationsStreamClient.PositionsStream(new PositionsStreamRequest { Accounts = { accountsList }, WithInitialPositions = true, PingSettings = new PingDelaySettings { PingDelayMs = 5000 } },
+                            headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
+
+                    _lastPositionsDataTime = DateTime.UtcNow;
                 }
-
-                if (_myPortfolios.Count == 0)
-                {
-                    return false;
-                }
-
-                RepeatedField<string> accountsList = new RepeatedField<string>();
-                for (int i = 0; i < _myPortfolios.Count; i++)
-                {
-                    accountsList.Add(_myPortfolios[i].Number);
-                }
-
-                _positionsDataStream =
-                    _operationsStreamClient.PositionsStream(new PositionsStreamRequest { Accounts = { accountsList } },
-                        headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
-
-
-
-                _lastPositionsDataTime = DateTime.UtcNow;
             }
             catch
             {
@@ -2492,42 +3224,62 @@ namespace OsEngine.Market.Servers.TInvest
 
         private DateTime _lastTryReconnectOrdersStream;
 
+        private object _ordersStreamReconnectLocker = new object();
+
+        // Death accounting shared by reader and watchdog; state only under _ordersStreamReconnectLocker
+        private int _ordersStreamReconnectFails = 0;
+        // set only after a successful OrderStateStream (re)creation; a throw leaves the previous value
+        private DateTime _ordersReconnectedUtc = DateTime.MinValue;
+        // dedup flag: the loss of the current stream generation is already in one of the counting buckets
+        private bool _ordersReconnectLossCounted = false;
+
         private bool TryReconnectOrdersStream()
         {
             try
             {
-                if (_lastTryReconnectOrdersStream != DateTime.MinValue
-                    && _lastTryReconnectOrdersStream.AddSeconds(30) > DateTime.Now)
+                lock (_ordersStreamReconnectLocker)
                 {
-                    return false;
-                }
+                    // growing back-off from the last attempt: 30/60/120/240 s on recorded deaths
+                    int pauseSeconds = 30 * (1 << Math.Min(_ordersStreamReconnectFails, 3));
 
-                _lastTryReconnectOrdersStream = DateTime.Now;
-
-                if (_myOrderStateDataStream != null)
-                {
-                    try
+                    if (_lastTryReconnectOrdersStream != DateTime.MinValue
+                        && _lastTryReconnectOrdersStream.AddSeconds(pauseSeconds) > DateTime.Now)
                     {
-                        _myOrderStateDataStream.ResponseStream.ReadAllAsync();
-                        _myOrderStateDataStream.Dispose();
+                        return false;
                     }
-                    catch
+
+                    _lastTryReconnectOrdersStream = DateTime.Now;
+
+                    SendLogMessage("Orders stream reconnect attempt=" + _ordersStreamReconnectFails
+                        + " pause=" + pauseSeconds + "s OrderState Open/Limit="
+                        + _tariffOrdersStreamOpen + "/" + _tariffOrdersStreamLimit, LogMessageType.System);
+
+                    if (_myOrderStateDataStream != null)
                     {
-                        // ignore
+                        try
+                        {
+                            _myOrderStateDataStream.Dispose();
+                        }
+                        catch
+                        {
+                            // ignore
+                        }
                     }
+
+                    RepeatedField<string> accountsList = new RepeatedField<string>();
+                    for (int i = 0; i < _myPortfolios.Count; i++)
+                    {
+                        accountsList.Add(_myPortfolios[i].Number);
+                    }
+
+                    _myOrderStateDataStream = _ordersStreamClient.OrderStateStream(new OrderStateStreamRequest
+                    {
+                        Accounts = { accountsList },
+                        PingDelayMillis = 5000
+                    }, headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
+
+                    _ordersReconnectedUtc = DateTime.UtcNow;
                 }
-
-                RepeatedField<string> accountsList = new RepeatedField<string>();
-                for (int i = 0; i < _myPortfolios.Count; i++)
-                {
-                    accountsList.Add(_myPortfolios[i].Number);
-                }
-
-                _myOrderStateDataStream = _ordersStreamClient.OrderStateStream(new OrderStateStreamRequest
-                {
-                    Accounts = { accountsList }
-                }, headers: _gRpcMetadata, cancellationToken: _cancellationTokenSource.Token);
-
             }
             catch
             {
@@ -2537,47 +3289,70 @@ namespace OsEngine.Market.Servers.TInvest
             return true;
         }
 
+        private void CloseDataStreamClient(MarketDataStreamWrapper streamWrapper, TimeSpan waitTimeout)
+        {
+            if (streamWrapper == null)
+            {
+                return;
+            }
+
+            if (streamWrapper.StreamClient != null)
+            {
+                try
+                {
+                    // вежливое закрытие: сообщаем серверу, что запросов больше не будет
+                    Task completeTask = streamWrapper.StreamClient.RequestStream.CompleteAsync();
+                    if (completeTask.Wait(waitTimeout) == false)
+                    {
+                        ObserveTaskFault(completeTask);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SendLogMessage("Error completing market data stream. " + ex.ToString(), LogMessageType.System);
+                }
+
+                try
+                {
+                    streamWrapper.StreamClient.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    SendLogMessage("Error disposing market data stream. " + ex.ToString(), LogMessageType.System);
+                }
+
+                streamWrapper.StreamClient = null;
+            }
+
+            // дожидаемся завершения читателя, чтобы он не трогал состояние после закрытия
+            Task readingTask = streamWrapper.ReadingTask;
+            if (readingTask != null)
+            {
+                try
+                {
+                    if (readingTask.Wait(waitTimeout) == false)
+                    {
+                        ObserveTaskFault(readingTask);
+                    }
+                }
+                catch
+                {
+                    // ignore: исключение читателя уже обработано в нём самом
+                }
+
+                streamWrapper.ReadingTask = null;
+            }
+
+            streamWrapper.IsConnected = false;
+        }
+
         private bool TryReconnectDataStream(MarketDataStreamWrapper streamWrapper)
         {
             try
             {
                 lock (_marketDataStreamLocker)
                 {
-                    if (streamWrapper.StreamClient != null)
-                    {
-                        try
-                        {
-                            Task completeTask = streamWrapper.StreamClient.RequestStream.CompleteAsync();
-                            if (completeTask.Wait(_streamWaitTimeout) == false)
-                            {
-                                ObserveTaskFault(completeTask);
-                            }
-                            streamWrapper.StreamClient.ResponseStream.ReadAllAsync();
-                            streamWrapper.StreamClient.Dispose();
-                        }
-                        catch
-                        {
-                            // ignore
-                        }
-                    }
-
-                    // дожидаемся завершения старого читателя,
-                    // чтобы он не успел изменить состояние нового стрима
-                    Task oldReadingTask = streamWrapper.ReadingTask;
-                    if (oldReadingTask != null)
-                    {
-                        try
-                        {
-                            if (oldReadingTask.Wait(_streamWaitTimeout) == false)
-                            {
-                                ObserveTaskFault(oldReadingTask);
-                            }
-                        }
-                        catch
-                        {
-                            // ignore: исключение читателя уже обработано в нём самом
-                        }
-                    }
+                    CloseDataStreamClient(streamWrapper, _streamWaitTimeout);
 
                     streamWrapper.StreamClient = _marketDataStreamClient.MarketDataStream(headers: _gRpcMetadata,
                         cancellationToken: _cancellationTokenSource.Token);
@@ -2587,15 +3362,42 @@ namespace OsEngine.Market.Servers.TInvest
                     streamWrapper.IsConnected = true;
                     streamWrapper.LastMessageTime = DateTime.UtcNow;
 
+                    // просим сервер пинговать каждые 5 секунд - быстрый детект мёртвого стрима.
+                    // FIX-0472 РАЗВЁРНУТ (bug-0679): был «нефатально» — брошенная по таймауту
+                    // ping-запись остаётся in-flight и коллидирует с пакетными подписками того
+                    // же reconnect («Can't write the message...»). Таймаут пинга фатален.
+                    try
+                    {
+                        MarketDataRequest pingSettingsRequest = new MarketDataRequest();
+                        pingSettingsRequest.PingSettings = new PingDelaySettings { PingDelayMs = 5000 };
+
+                        Task pingWriteTask = streamWrapper.StreamClient.RequestStream.WriteAsync(pingSettingsRequest);
+                        if (pingWriteTask.Wait(_streamWaitTimeout) == false)
+                        {
+                            AbandonDataStreamWrite(streamWrapper, pingWriteTask);
+                            // бэк-офф армится только здесь: без арма ack-машина отпустила бы
+                            // ватчдог на более скорый респавн (тормозится полями FIX-0472, не ~7с)
+                            streamWrapper.ArmResubDeadline(DateTime.UtcNow);
+                            return false;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // FIX-0472 (2.1): страховка — при наблюдаемой форме (80001 статусом после
+                        // «успешного» создания) запись буферизуется и сюда не всплывает;
+                        // первичный детектор — классификатор R5 в catch читателя
+                        SendLogMessage("Ping settings write failed on " + streamWrapper.Name + ": " + ex.Message, LogMessageType.System);
+                    }
+
                     if (streamWrapper.Subscriptions.Count > 0)
                     {
-                        var tradesToResubscribe = new SubscribeTradesRequest { SubscriptionAction = SubscriptionAction.Subscribe };
-                        var orderBooksToResubscribe = new SubscribeOrderBookRequest { SubscriptionAction = SubscriptionAction.Subscribe };
-                        var lastPricesToResubscribe = new SubscribeLastPriceRequest { SubscriptionAction = SubscriptionAction.Subscribe };
-                        var candlesToResubscribe = new SubscribeCandlesRequest { SubscriptionAction = SubscriptionAction.Subscribe };
+                        SubscribeTradesRequest tradesToResubscribe = new SubscribeTradesRequest { SubscriptionAction = SubscriptionAction.Subscribe };
+                        SubscribeOrderBookRequest orderBooksToResubscribe = new SubscribeOrderBookRequest { SubscriptionAction = SubscriptionAction.Subscribe };
+                        SubscribeLastPriceRequest lastPricesToResubscribe = new SubscribeLastPriceRequest { SubscriptionAction = SubscriptionAction.Subscribe };
+                        SubscribeCandlesRequest candlesToResubscribe = new SubscribeCandlesRequest { SubscriptionAction = SubscriptionAction.Subscribe };
 
                         // Consolidate all individual subscriptions into batch requests
-                        foreach (var sub in streamWrapper.Subscriptions)
+                        foreach (MarketDataRequest sub in streamWrapper.Subscriptions)
                         {
                             if (sub.SubscribeTradesRequest != null)
                             {
@@ -2621,59 +3423,81 @@ namespace OsEngine.Market.Servers.TInvest
 
                         if (tradesToResubscribe.Instruments.Any())
                         {
-                            var batchTradeRequest = new MarketDataRequest { SubscribeTradesRequest = tradesToResubscribe };
+                            MarketDataRequest batchTradeRequest = new MarketDataRequest { SubscribeTradesRequest = tradesToResubscribe };
                             Task writeTradeTask = streamWrapper.StreamClient.RequestStream.WriteAsync(batchTradeRequest);
                             if (writeTradeTask.Wait(_streamWaitTimeout) == false)
                             {
-                                ObserveTaskFault(writeTradeTask);
-                                streamWrapper.IsConnected = false;
+                                AbandonDataStreamWrite(streamWrapper, writeTradeTask);
                                 return false;
+                            }
+                            // BUG-0130 R1: pending каждой записи батча — от времени СВОЕГО write
+                            foreach (var inst in tradesToResubscribe.Instruments)
+                            {
+                                streamWrapper.RegisterAckPending(inst.InstrumentId, MarketDataSubType.Trades, DateTime.UtcNow);
                             }
                             _rateGateSubscribeCommon.WaitToProceed();
                         }
                         if (orderBooksToResubscribe.Instruments.Any())
                         {
-                            var batchOrderBookRequest = new MarketDataRequest { SubscribeOrderBookRequest = orderBooksToResubscribe };
+                            MarketDataRequest batchOrderBookRequest = new MarketDataRequest { SubscribeOrderBookRequest = orderBooksToResubscribe };
                             Task writeOrderBookTask = streamWrapper.StreamClient.RequestStream.WriteAsync(batchOrderBookRequest);
                             if (writeOrderBookTask.Wait(_streamWaitTimeout) == false)
                             {
-                                ObserveTaskFault(writeOrderBookTask);
-                                streamWrapper.IsConnected = false;
+                                AbandonDataStreamWrite(streamWrapper, writeOrderBookTask);
                                 return false;
+                            }
+                            foreach (var inst in orderBooksToResubscribe.Instruments)
+                            {
+                                streamWrapper.RegisterAckPending(inst.InstrumentId, MarketDataSubType.OrderBook, DateTime.UtcNow);
                             }
                             _rateGateSubscribeCommon.WaitToProceed();
                         }
                         if (lastPricesToResubscribe.Instruments.Any())
                         {
-                            var batchLastPriceRequest = new MarketDataRequest { SubscribeLastPriceRequest = lastPricesToResubscribe };
+                            MarketDataRequest batchLastPriceRequest = new MarketDataRequest { SubscribeLastPriceRequest = lastPricesToResubscribe };
                             Task writeLastPriceTask = streamWrapper.StreamClient.RequestStream.WriteAsync(batchLastPriceRequest);
                             if (writeLastPriceTask.Wait(_streamWaitTimeout) == false)
                             {
-                                ObserveTaskFault(writeLastPriceTask);
-                                streamWrapper.IsConnected = false;
+                                AbandonDataStreamWrite(streamWrapper, writeLastPriceTask);
                                 return false;
+                            }
+                            foreach (var inst in lastPricesToResubscribe.Instruments)
+                            {
+                                streamWrapper.RegisterAckPending(inst.InstrumentId, MarketDataSubType.LastPrice, DateTime.UtcNow);
                             }
                             _rateGateSubscribeCommon.WaitToProceed();
                         }
                         if (candlesToResubscribe.Instruments.Any())
                         {
-                            var batchCandlesRequest = new MarketDataRequest { SubscribeCandlesRequest = candlesToResubscribe };
+                            MarketDataRequest batchCandlesRequest = new MarketDataRequest { SubscribeCandlesRequest = candlesToResubscribe };
                             Task writeCandlesTask = streamWrapper.StreamClient.RequestStream.WriteAsync(batchCandlesRequest);
                             if (writeCandlesTask.Wait(_streamWaitTimeout) == false)
                             {
-                                ObserveTaskFault(writeCandlesTask);
-                                streamWrapper.IsConnected = false;
+                                AbandonDataStreamWrite(streamWrapper, writeCandlesTask);
                                 return false;
+                            }
+                            foreach (var inst in candlesToResubscribe.Instruments)
+                            {
+                                streamWrapper.RegisterAckPending(inst.InstrumentId, MarketDataSubType.Candles, DateTime.UtcNow);
                             }
                         }
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                // bug-0679: ПОЛНЫЙ helper — без Dispose на вызове живёт брошенная запись,
+                // ResubscribeOrderBookOnStream (гейт только по null) писал бы поверх мёртвого клиента
+                AbandonDataStreamWrite(streamWrapper, null);
+                // BUG-0130 R5: сбой create/write (в т.ч. 80001) не проглатываем: одна Error-строка
+                // + бэк-офф >=2 мин, чтобы не долбить в непротухший серверный счётчик активных стримов
+                SendLogMessage($"Error (re)connecting market data stream {streamWrapper.Name}: {ex.Message}", LogMessageType.Error);
+                SendLogMessage("Reconnect data stream failed: " + streamWrapper.Name + ". " + ex.ToString(), LogMessageType.System);
+                streamWrapper.ArmResubDeadline(DateTime.UtcNow);
                 return false;
             }
 
+            streamWrapper.ResetAckState(); // REWORK P0-1: успех ретрая открывает новый ack-цикл (сброс флага/счётчиков)
             return true;
         }
 
@@ -2687,7 +3511,6 @@ namespace OsEngine.Market.Servers.TInvest
         // Если количество запросов за минуту превысит 100, то для всех элементов будет установлен статус SUBSCRIPTION_STATUS_TOO_MANY_REQUESTS.
         private RateGate _rateGateSubscribeMd = new RateGate(1, TimeSpan.FromMilliseconds(650));
         private RateGate _rateGateSubscribeCommon = new RateGate(1, TimeSpan.FromMilliseconds(650));
-        private AsyncDuplexStreamingCall<MarketDataRequest, MarketDataResponse> _marketDataStream;
 
         private AsyncServerStreamingCall<OrderStateStreamResponse> _myOrderStateDataStream;
         private AsyncServerStreamingCall<PortfolioStreamResponse> _portfolioDataStream;
@@ -2695,17 +3518,55 @@ namespace OsEngine.Market.Servers.TInvest
 
         // Для всех типов подписок в методе установлены ограничения максимального количества запросов на подписку. Если количество запросов за минуту превысит 100, то для всех элементов будет установлен статус SUBSCRIPTION_STATUS_TOO_MANY_REQUESTS.
         // мы подписываемся на стаканы+сделки, поэтому лимит пополам
-        private List<MarketDataStreamWrapper> _marketDataStreams;
-        private Dictionary<string, MarketDataStreamWrapper> _securityStreamMap;
+        // BUG-0262: публикация атомарная (volatile), списочные мутации только через MutateMarketDataStreams
+        // под _marketDataStreamLocker (копирование с публикацией). Читатели снимают один volatile-прочитанный
+        // снимок. Паттерн CWS из BUG-0261 (#2350, _securities): plain List при read‖write давал IOE/AOORE
+        // в ватчдоге и реконсиляции, Add‖Add терял обёртки и утёкшие gRPC-стримы
+        private volatile List<MarketDataStreamWrapper> _marketDataStreams;
+        private ConcurrentDictionary<string, MarketDataStreamWrapper> _securityStreamMap;
         List<Security> _pollSubscribedSecurities = new List<Security>();
+        // Отдельный от _marketDataStreamLocker замок: под ним только списочные операции, без I/O и чужих локов
+        private readonly object _pollLocker = new object();
         private bool _useStreamForMarketData = true;
+        // single-flight latch of the promotion batch on the thread pool: 0 idle, 1 running
+        private int _promoteBatchRunning = 0;
 
         private DateTime _lastMarketDataTime = DateTime.MinValue;
+
+        // bug-0023 F2: order book staleness state, per instrument uid
+        private readonly ConcurrentDictionary<string, DateTime> _lastOrderBookTimeUtc = new ConcurrentDictionary<string, DateTime>();
+        private readonly ConcurrentDictionary<string, DateTime> _obResubLastTryUtc = new ConcurrentDictionary<string, DateTime>();
+        private readonly ConcurrentDictionary<string, int> _obResubAttempts = new ConcurrentDictionary<string, int>();
+        private readonly ConcurrentDictionary<string, bool> _obResubPending = new ConcurrentDictionary<string, bool>();
+        private readonly ConcurrentDictionary<DateTime, TradingSchedulesResponse> _obSchedules = new ConcurrentDictionary<DateTime, TradingSchedulesResponse>();
+        private DateTime _obScheduleNextFetchUtc = DateTime.MinValue;
+
         private DateTime _lastPortfolioDataTime = DateTime.MinValue;
         private DateTime _lastPositionsDataTime = DateTime.MinValue;
         private DateTime _lastMyOrderStateDataTime = DateTime.MinValue;
 
-        private string _marketDataStreamLocker = "_marketDataStreamLocker";
+        private readonly object _marketDataStreamLocker = new object();
+
+        // BUG-0262: единственная точка списочных мутаций _marketDataStreams. Под _marketDataStreamLocker
+        // копируем, применяем mutate, публикуем volatile-присваиванием: читатель всегда видит согласованный
+        // снимок, конкурентные писатели не портят нутро List и не теряют обёртки (Add‖Add). Ре-энтрабельно:
+        // писатели, уже держащие лок, зовут из-под него. Null поля (Connect ещё не отработал) — ArgumentException,
+        // unfixed сайт на null давал NRE; расхождение зафиксировано ОдБ, Dispose-сайт обёрнут if-гейтом
+        private void MutateMarketDataStreams(Action<List<MarketDataStreamWrapper>> mutate)
+        {
+            lock (_marketDataStreamLocker)
+            {
+                List<MarketDataStreamWrapper> current = _marketDataStreams;
+                if (current == null)
+                {
+                    throw new ArgumentException("Market data streams are not initialized (Connect has not run). BUG-0262");
+                }
+
+                List<MarketDataStreamWrapper> updated = new List<MarketDataStreamWrapper>(current);
+                mutate(updated);
+                _marketDataStreams = updated;
+            }
+        }
 
         private static readonly TimeSpan _streamWaitTimeout = TimeSpan.FromSeconds(5);
 
@@ -2725,79 +3586,657 @@ namespace OsEngine.Market.Servers.TInvest
             }, TaskContinuationOptions.OnlyOnFaulted);
         }
 
+        // bug-0679: единый helper «безопасно бросить запись» (текстово-идентичная копия в
+        // TInvestAutoFollowServer). Брошенная по Wait-таймауту запись остаётся in-flight
+        // в Grpc.Net.Client, следующая запись на тот же вызов мгновенно падает
+        // «Can't write the message because the previous write is in progress». Снимает
+        // коллизионный guard только Dispose вызова — обрываем сразу, БЕЗ CompleteAsync и
+        // БЕЗ ожидания ReadingTask (иначе до +10с под локом). writeTask == null на catch-
+        // сайтах вне области видимости задачи (коллизия прилетает исключением из Wait).
+        private void AbandonDataStreamWrite(MarketDataStreamWrapper streamWrapper, Task writeTask)
+        {
+            if (streamWrapper == null)
+            {
+                return;
+            }
+
+            // самый внешний лок на всех сайтах; Monitor ре-энтрабелен (ТЗ п.1a)
+            lock (_marketDataStreamLocker)
+            {
+                if (writeTask != null)
+                {
+                    ObserveTaskFault(writeTask);
+                }
+
+                // ПЕРВЫМ делом null: гейд выбора обёртки и FirstOrDefault немедленно
+                // перестают видеть мёртвый клиент
+                AsyncDuplexStreamingCall<MarketDataRequest, MarketDataResponse> oldClient = streamWrapper.StreamClient;
+                streamWrapper.StreamClient = null;
+
+                if (oldClient != null)
+                {
+                    try
+                    {
+                        oldClient.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        // ошибка Dispose не подменяет исходное исключение сайта вызова
+                        SendLogMessage("Error disposing abandoned market data stream " + streamWrapper.Name + ": " + ex.Message, LogMessageType.System);
+                    }
+                }
+
+                streamWrapper.IsConnected = false;
+            }
+        }
+
+        #region bug-0023 F2 order book staleness detection
+
+        private static readonly TimeSpan _obStalenessThreshold = TimeSpan.FromMinutes(15);
+        private static readonly TimeSpan _obResubDebounce = TimeSpan.FromMinutes(5);
+        private const int _obResubCap = 2;
+        private const int _obResubBudgetPerTick = 2;
+
+        // decision is pure (unit-testable): timer path, staleness of OrderBook by instrument
+        private bool NeedResubscribeOrderBook(TradingDay day, DateTime nowUtc, DateTime lastObUtc, DateTime lastTryUtc, int attempts)
+        {
+            if (lastObUtc == DateTime.MinValue)
+                return false;   // no book received yet on this connection, no fact to age
+            if (attempts >= _obResubCap)
+                return false;
+            if (lastTryUtc != DateTime.MinValue && nowUtc - lastTryUtc < _obResubDebounce)
+                return false;
+            if (OrderBookSessionSilence(day, nowUtc, lastObUtc) < _obStalenessThreshold)
+                return false;   // R3: raw gap over-counts clearing and pre-open silence — false trigger right after clearing end
+            return InTradingSessionUtc(day, nowUtc);
+        }
+
+        // decision is pure (unit-testable): failure path armed by the reader hook (C1/C3: shares cap and debounce)
+        // R2: session-gated like the timer path — a Sunday replay must not burn an attempt on a closed market
+        private bool NeedResubscribeOrderBookAfterFailure(TradingDay day, DateTime nowUtc, DateTime lastTryUtc, int attempts, bool pending)
+        {
+            if (pending == false)
+                return false;
+            if (attempts >= _obResubCap)
+                return false;
+            if (lastTryUtc != DateTime.MinValue && nowUtc - lastTryUtc < _obResubDebounce)
+                return false;
+            return InTradingSessionUtc(day, nowUtc);
+        }
+
+        // C4 fail-closed: no schedule / unknown exchange / outside session or clearing break -> never trigger
+        private static bool InTradingSessionUtc(TradingDay day, DateTime nowUtc)
+        {
+            if (day == null || day.IsTradingDay == false || day.Intervals.Count == 0)
+                return false;
+
+            if (day.ClearingStartTime != null && day.ClearingEndTime != null
+                && nowUtc >= day.ClearingStartTime.ToDateTime()
+                && nowUtc <= day.ClearingEndTime.ToDateTime())
+            {
+                return false;
+            }
+
+            for (int i = 0; i < day.Intervals.Count; i++)
+            {
+                var interval = day.Intervals[i].Interval;
+                if (interval == null || interval.StartTs == null || interval.EndTs == null)
+                    continue;
+
+                if (nowUtc >= interval.StartTs.ToDateTime() && nowUtc < interval.EndTs.ToDateTime())
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Schedule payloads may omit the is_trading_day stamp; the interval window is authoritative here.
+        private static bool InReconcileSessionUtc(TradingDay day, DateTime nowUtc)
+        {
+            if (day == null || day.Intervals.Count == 0)
+                return false;
+
+            if (day.ClearingStartTime != null && day.ClearingEndTime != null
+                && nowUtc >= day.ClearingStartTime.ToDateTime()
+                && nowUtc <= day.ClearingEndTime.ToDateTime())
+                return false;
+
+            for (int i = 0; i < day.Intervals.Count; i++)
+            {
+                var interval = day.Intervals[i].Interval;
+                if (interval == null || interval.StartTs == null || interval.EndTs == null)
+                    continue;
+
+                if (nowUtc >= interval.StartTs.ToDateTime() && nowUtc < interval.EndTs.ToDateTime())
+                    return true;
+            }
+
+            return false;
+        }
+
+        // R3: the silence that matters — anchored at the later of last book / current interval start, clearing time subtracted.
+        // MinValue lastOb anchors at the current interval start: "no book since session start" ages too (R4 canonical case)
+        private static TimeSpan OrderBookSessionSilence(TradingDay day, DateTime nowUtc, DateTime lastObUtc)
+        {
+            if (day == null || day.Intervals.Count == 0)
+                return TimeSpan.Zero;
+
+            DateTime anchor = lastObUtc;
+
+            for (int i = 0; i < day.Intervals.Count; i++)
+            {
+                var interval = day.Intervals[i].Interval;
+                if (interval == null || interval.StartTs == null || interval.EndTs == null)
+                    continue;
+
+                DateTime start = interval.StartTs.ToDateTime();
+                DateTime end = interval.EndTs.ToDateTime();
+                if (nowUtc >= start && nowUtc < end && start > anchor)
+                    anchor = start;
+            }
+
+            double silenceMs = (nowUtc - anchor).TotalMilliseconds;
+
+            if (day.ClearingStartTime != null && day.ClearingEndTime != null)
+            {
+                DateTime clearingStart = day.ClearingStartTime.ToDateTime();
+                DateTime clearingEnd = day.ClearingEndTime.ToDateTime();
+                double overlapMs = (nowUtc < clearingEnd ? nowUtc : clearingEnd)
+                    .Subtract(anchor > clearingStart ? anchor : clearingStart).TotalMilliseconds;
+                if (overlapMs > 0)
+                    silenceMs -= overlapMs;
+            }
+
+            return TimeSpan.FromMilliseconds(silenceMs < 0 ? 0 : silenceMs);
+        }
+
+        // R1: feature-private schedule cache _obSchedules — shared _tradingSchedules untouched (legacy unlocked race = separate ticket);
+        // C4: fetch not often than 1/min, fail-closed
+        private TradingDay GetTradingDayForOrderBookProbe(string instrumentUid)
+        {
+            DateTime mskDate = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _mskTimeZone).Date;
+
+            if (!_obSchedules.TryGetValue(mskDate, out TradingSchedulesResponse response) || response == null)
+            {
+                if (DateTime.UtcNow < _obScheduleNextFetchUtc)
+                    return null;
+
+                try
+                {
+                    TradingSchedulesRequest request = new TradingSchedulesRequest
+                    {
+                        From = Timestamp.FromDateTime(DateTime.UtcNow.Date),
+                        To = Timestamp.FromDateTime(TimeZoneInfo.ConvertTimeToUtc(mskDate.AddDays(1).AddTicks(-1), _mskTimeZone))
+                    };
+
+                    _rateGateInstruments.WaitToProceed();
+                    response = _instrumentsClient.TradingSchedules(request, _gRpcMetadata);
+                }
+                catch
+                {
+                    response = null;
+                }
+
+                if (response == null)
+                {
+                    _obScheduleNextFetchUtc = DateTime.UtcNow.AddMinutes(1);
+                    return null;
+                }
+
+                _obSchedules[mskDate] = response;
+            }
+
+            Security sec = GetSecurityByIdFast(instrumentUid);
+            if (sec == null || string.IsNullOrEmpty(sec.Exchange))
+                return null;
+
+            return SelectObTradingDay(response, sec.Exchange, mskDate);
+        }
+
+        // R6: live Instrument.exchange holds lower-case SCHEDULE scheme names ("moex_mrng_evng_e_wknd_dlr"),
+        // while TradingSchedules answers upper-case - so matching is case-insensitive. Three passes, most
+        // specific first, each scanning ALL entries: API entry order is not a guarantee, one combined pass
+        // would let MOEX_PLUS win over MOEX for exchange "MOEX". No match (incl. exchange "unknown")
+        // returns null - fail-closed by design.
+        private TradingDay SelectObTradingDay(TradingSchedulesResponse response, string rawExchange, DateTime mskDate)
+        {
+            string root = rawExchange.Split('_')[0];
+
+            TradingDay day = PickDayForSchedule(response, mskDate,
+                scheduleName => scheduleName.Equals(rawExchange, StringComparison.OrdinalIgnoreCase));
+            if (day == null)
+                day = PickDayForSchedule(response, mskDate,
+                    scheduleName => scheduleName.Equals(root, StringComparison.OrdinalIgnoreCase));
+            if (day == null)
+                // shortcut: prefix fallback is the least exact answer, only for exchange values that are not scheme names
+                day = PickDayForSchedule(response, mskDate,
+                    scheduleName => scheduleName.StartsWith(root + "_", StringComparison.OrdinalIgnoreCase));
+
+            return day;
+        }
+
+        // R1: today is picked by its date, not Days[0] — the window spans two days and at night Days[0] is yesterday
+        private TradingDay PickDayForSchedule(TradingSchedulesResponse response, DateTime mskDate, Func<string, bool> scheduleMatches)
+        {
+            for (int i = 0; i < response.Exchanges.Count; i++)
+            {
+                if (!scheduleMatches(response.Exchanges[i].Exchange))
+                    continue;
+
+                for (int d = 0; d < response.Exchanges[i].Days.Count; d++)
+                {
+                    TradingDay day = response.Exchanges[i].Days[d];
+                    if (day.Date == null)
+                        continue;
+
+                    DateTime dayUtc = day.Date.ToDateTime();
+                    // shortcut: both midnight conventions (UTC / MSK) tolerated until a live probe pins one
+                    if (dayUtc.Date == mskDate || dayUtc.Add(_mskTimeZone.BaseUtcOffset).Date == mskDate)
+                        return day;
+                }
+            }
+
+            return null;
+        }
+
+        // instruments with an order book subscription record on a live stream wrapper
+        private List<string> OrderBookProbeSnapshot()
+        {
+            List<string> list = new List<string>();
+
+            lock (_marketDataStreamLocker)
+            {
+                if (_marketDataStreams == null)
+                    return list;
+
+                for (int i = 0; i < _marketDataStreams.Count; i++)
+                {
+                    var subs = _marketDataStreams[i].Subscriptions;
+
+                    for (int s = 0; s < subs.Count; s++)
+                    {
+                        var ob = subs[s].SubscribeOrderBookRequest;
+                        if (ob == null)
+                            continue;
+
+                        for (int n = 0; n < ob.Instruments.Count; n++)
+                        {
+                            string uid = ob.Instruments[n].InstrumentId;
+                            if (!list.Contains(uid))
+                                list.Add(uid);
+                        }
+                    }
+                }
+            }
+
+            return list;
+        }
+
+        // R2: permanent statuses keep failing, do not spend attempts on them
+        private static bool OrderBookSubscriptionFailureIsRetryable(SubscriptionStatus status)
+        {
+            switch (status)
+            {
+                case SubscriptionStatus.InstrumentNotFound:
+                case SubscriptionStatus.SubscriptionActionIsInvalid:
+                case SubscriptionStatus.DepthIsInvalid:
+                case SubscriptionStatus.IntervalIsInvalid:
+                case SubscriptionStatus.LimitIsExceeded:
+                case SubscriptionStatus.TooManyRequests:
+                    return false;
+                default:
+                    return true;
+            }
+        }
+
+        // R1: re-subscribe by Subscribe on the live stream (the connector has no unsubscribe mechanism);
+        // the subscriptions record of the instrument is replaced so next TryReconnectDataStream does not duplicate it.
+        // Called only from ConnectionCheckThread (C1)
+        private void ResubscribeOrderBookOnStream(string instrumentUid)
+        {
+            // bug-0679: обёртка-виновник для helper в catch (hoist из цикла)
+            MarketDataStreamWrapper failedWrapper = null;
+            try
+            {
+                lock (_marketDataStreamLocker)
+                {
+                    if (_marketDataStreams == null)
+                        return;
+
+                    for (int i = 0; i < _marketDataStreams.Count; i++)
+                    {
+                        MarketDataStreamWrapper wrapper = _marketDataStreams[i];
+                        failedWrapper = wrapper;
+
+                        int oldIndex = -1;
+
+                        for (int s = 0; s < wrapper.Subscriptions.Count; s++)
+                        {
+                            var ob = wrapper.Subscriptions[s].SubscribeOrderBookRequest;
+                            if (ob != null && ob.Instruments.Any(inst => inst.InstrumentId == instrumentUid))
+                            {
+                                oldIndex = s;
+                                break;
+                            }
+                        }
+
+                        if (oldIndex == -1)
+                            continue;
+
+                        OrderBookInstrument instrument = new OrderBookInstrument
+                        {
+                            InstrumentId = instrumentUid,
+                            Depth = _orderBookDepth, // upstream moved original subscribe to the connector depth parameter - resubscribe must mirror it
+                            OrderBookType = _filterOutDealerData ? OrderBookType.Exchange : OrderBookType.All
+                        };
+
+                        MarketDataRequest request = new MarketDataRequest
+                        {
+                            SubscribeOrderBookRequest = new SubscribeOrderBookRequest
+                            {
+                                SubscriptionAction = SubscriptionAction.Subscribe,
+                                Instruments = { instrument }
+                            }
+                        };
+
+                        wrapper.Subscriptions[oldIndex] = request;
+
+                        if (wrapper.StreamClient == null)
+                        {
+                            wrapper.IsConnected = false;
+                            return;
+                        }
+
+                        _rateGateSubscribeMd.WaitToProceed();
+
+                        Task writeTask = wrapper.StreamClient.RequestStream.WriteAsync(request);
+                        if (writeTask.Wait(_streamWaitTimeout) == false)
+                        {
+                            // standard path: ConnectionCheckThread sees IsConnected=false and restarts the stream
+                            AbandonDataStreamWrite(wrapper, writeTask);
+                        }
+
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AbandonDataStreamWrite(failedWrapper, null);
+                SendLogMessage("Order book resubscribe error: " + ex.Message, LogMessageType.System);
+            }
+        }
+
+        #endregion
+
         public void Subscribe(Security security)
         {
             SubscribeLoop(0, security);
         }
 
+        // Проверка и добавление в poll-список атомарны: с #2052 SubscribeLoop может идти
+        // из потоков ретрая мимо гейда запуска, отдельная проверка Any пропускала гонку дублей
+        private bool TryAddToPollSubscribed(Security security)
+        {
+            lock (_pollLocker)
+            {
+                if (_securityStreamMap.ContainsKey(security.NameId)
+                    || _pollSubscribedSecurities.Any(s => s.Name == security.Name))
+                {
+                    return false;
+                }
+                _pollSubscribedSecurities.Add(security);
+                return true;
+            }
+        }
+
+        // Drains the poll list after the budget is confirmed. Pool thread, single-flight via the latch
+        private void PromotePolledBatch()
+        {
+            try
+            {
+                int emptyRounds = 0;
+
+                while (ServerStatus != ServerConnectStatus.Disconnect
+                    && _useStreamForMarketData == true
+                    && _isDisposedNow == false)
+                {
+                    List<Security> batch = null;
+
+                    lock (_pollLocker)
+                    {
+                        if (_pollSubscribedSecurities.Count > 0)
+                        {
+                            batch = new List<Security>();
+                            int take = Math.Min(8, _pollSubscribedSecurities.Count);
+                            for (int i = 0; i < take; i++)
+                            {
+                                batch.Add(_pollSubscribedSecurities[0]);
+                                _pollSubscribedSecurities.RemoveAt(0);
+                            }
+                        }
+                    }
+
+                    if (batch == null)
+                    {
+                        return;
+                    }
+
+                    int promoted = 0;
+
+                    foreach (Security security in batch)
+                    {
+                        try
+                        {
+                            // tryCount 3: single attempt; the internal fallback re-adds the security to the poll list
+                            SubscribeLoop(3, security);
+                        }
+                        catch (Exception error)
+                        {
+                            SendLogMessage("Promote attempt threw for " + security.Name + ". " + error, LogMessageType.System);
+                        }
+
+                        bool inStream = _securityStreamMap.ContainsKey(security.NameId);
+                        bool backInPoll;
+                        lock (_pollLocker)
+                        {
+                            backInPoll = _pollSubscribedSecurities.Any(s => s.Name == security.Name);
+                        }
+
+                        if (inStream)
+                        {
+                            promoted++;
+                        }
+                        else if (backInPoll == false)
+                        {
+                            // Never lose a failed subscription: re-add when SubscribeLoop returned before its fallback
+                            TryAddToPollSubscribed(security);
+                        }
+                    }
+
+                    int polledLeft;
+                    lock (_pollLocker)
+                    {
+                        polledLeft = _pollSubscribedSecurities.Count;
+                    }
+
+                    SendLogMessage("Promote round done. Promoted " + promoted + " of " + batch.Count
+                        + ". Polled left: " + polledLeft, LogMessageType.System);
+
+                    if (promoted == 0)
+                    {
+                        emptyRounds++;
+                        if (emptyRounds >= 3)
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        emptyRounds = 0;
+                    }
+
+                    Thread.Sleep(2000);
+                }
+            }
+            catch (Exception error)
+            {
+                SendLogMessage("Promoter failed. " + error, LogMessageType.System);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _promoteBatchRunning, 0);
+            }
+        }
+
+        // Reuse a disconnected wrapper with live subscriptions: no new stream, no new budget slot
+        private MarketDataStreamWrapper TryReuseDisconnectedWrapper(string streamSuffix)
+        {
+            List<MarketDataStreamWrapper> snapshot = _marketDataStreams;
+            if (snapshot == null)
+            {
+                return null;
+            }
+
+            foreach (MarketDataStreamWrapper wrapper in snapshot)
+            {
+                if (wrapper.IsConnected == false
+                    && wrapper.Subscriptions.Count > 0
+                    && wrapper.Subscriptions.Count < 99
+                    && wrapper.Name.EndsWith(streamSuffix)
+                    && DateTime.UtcNow >= wrapper.StreamBlockedUntilUtc)
+                {
+                    // Subscribe() is a caller thread: one revive attempt per call, the next call retries
+                    if (TryReconnectDataStream(wrapper) == true)
+                    {
+                        SendLogMessage("Revived disconnected stream on demand: " + wrapper.Name, LogMessageType.System);
+                        return wrapper;
+                    }
+
+                    break;
+                }
+            }
+
+            return null;
+        }
+
         private void SubscribeLoop(int tryCount, Security security)
         {
+            // запросы, добавленные на этом вызове - для полного отката при ошибке
+            MarketDataRequest tradesRequest = null;
+            MarketDataRequest orderBookRequest = null;
+            MarketDataRequest lastPriceRequest = null;
+
+            MarketDataStreamWrapper tradesStream = null;
+            MarketDataStreamWrapper depthStream = null;
+
             try
             {
                 tryCount++;
 
-                if (_securityStreamMap.ContainsKey(security.NameId) ||
-                    _pollSubscribedSecurities.Any(s => s.Name == security.Name))
+                bool alreadyInPollList;
+                lock (_pollLocker)
+                {
+                    alreadyInPollList = _pollSubscribedSecurities.Any(s => s.Name == security.Name);
+                }
+
+                if (_securityStreamMap.ContainsKey(security.NameId) || alreadyInPollList)
                 {
                     return;
                 }
 
                 // 1 берём общий сокет, либо создаём новый. У него в конце имени запись "Common"
 
+                // BUG-0262: снимок поля для выбора обёртки; после публикации Common ниже — re-read,
+                // чтобы выбор MarketDepth видел только что добавленную обёртку
+                List<MarketDataStreamWrapper> mdStreamsSnapshot = _marketDataStreams;
+
                 MarketDataStreamWrapper streamWrapperCommon =
-                             _marketDataStreams.FirstOrDefault(s => s.Subscriptions.Count < 99 // 99 topics per stream. 
+                             mdStreamsSnapshot.FirstOrDefault(s => s.Subscriptions.Count < 99 // 99 topics per stream. 
                              && s.IsConnected == true
                              && s.Name.EndsWith("Common"));
 
                 if (streamWrapperCommon == null)
                 {
-                    if (_marketDataStreams.Count < 16)
+                    streamWrapperCommon = TryReuseDisconnectedWrapper("Common");
+                }
+
+                if (streamWrapperCommon == null)
+                {
+                    // FIX-0472 (1.2/1.3): бюджет с учётом токенного лимита брокера, не голый локальный кэп
+                    if (GetFreeMdStreamSlots() > 0)
                     {
                         streamWrapperCommon = new MarketDataStreamWrapper()
                         {
-                            Name = "Market data stream " + (_marketDataStreams.Count + 1) + " Common",
+                            Name = "Market data stream " + Interlocked.Increment(ref _streamNameSeq) + " Common",
                             IsConnected = false,
                             LastMessageTime = DateTime.UtcNow,
                         };
-                        _marketDataStreams.Add(streamWrapperCommon);
-                        TryReconnectDataStream(streamWrapperCommon);
+                        MutateMarketDataStreams(streams => streams.Add(streamWrapperCommon));
+
+                        if (TryReconnectDataStream(streamWrapperCommon) == false)
+                        {
+                            // откатываем необжитую обёртку: пустой стрим сервер всё равно завершит (ошибка 80004),
+                            // а зомби в списке заставит watchdog воскрешать его бесконечно
+                            MutateMarketDataStreams(streams => streams.Remove(streamWrapperCommon));
+                            SendLogMessage("Failed to create market data stream for " + security.Name, LogMessageType.System);
+                            return;
+                        }
+
                         SendLogMessage("Created market data stream: " + streamWrapperCommon.Name, LogMessageType.System);
                     }
                     else
                     {
                         _useStreamForMarketData = false;
-                        SendLogMessage("Switching to polling mode for new market data subscriptions.", LogMessageType.System);
-                        _pollSubscribedSecurities.Add(security);
+                        SendLogMessage("Switching to polling mode for new market data subscriptions. Budget: " + FormatMdBudget(), LogMessageType.System);
+                        TryAddToPollSubscribed(security);
                         return;
                     }
                 }
 
                 // 2 берём сокет для стаканов, либо создаём новый. У него в конце имени запись "MarketDepth"
 
+                mdStreamsSnapshot = _marketDataStreams; // BUG-0262: re-read — публикация Common выше обязана быть видна
+
                 MarketDataStreamWrapper streamWrapperMarketDepth =
-                  _marketDataStreams.FirstOrDefault(s => s.Subscriptions.Count < 99 // 99 topics per stream. 
+                  mdStreamsSnapshot.FirstOrDefault(s => s.Subscriptions.Count < 99 // 99 topics per stream. 
                   && s.IsConnected == true
                   && s.Name.EndsWith("MarketDepth"));
 
                 if (streamWrapperMarketDepth == null)
                 {
-                    if (_marketDataStreams.Count < 16)
+                    streamWrapperMarketDepth = TryReuseDisconnectedWrapper("MarketDepth");
+                }
+
+                if (streamWrapperMarketDepth == null)
+                {
+                    // FIX-0472 (1.2/1.3): бюджет с учётом токенного лимита брокера, не голый локальный кэп
+                    if (GetFreeMdStreamSlots() > 0)
                     {
                         streamWrapperMarketDepth = new MarketDataStreamWrapper()
                         {
-                            Name = "Market data stream " + (_marketDataStreams.Count + 1) + " MarketDepth",
+                            Name = "Market data stream " + Interlocked.Increment(ref _streamNameSeq) + " MarketDepth",
                             IsConnected = false,
                             LastMessageTime = DateTime.UtcNow,
                         };
-                        _marketDataStreams.Add(streamWrapperMarketDepth);
-                        TryReconnectDataStream(streamWrapperMarketDepth);
+                        MutateMarketDataStreams(streams => streams.Add(streamWrapperMarketDepth));
+
+                        if (TryReconnectDataStream(streamWrapperMarketDepth) == false)
+                        {
+                            // откатываем необжитую обёртку: пустой стрим сервер всё равно завершит (ошибка 80004),
+                            // а зомби в списке заставит watchdog воскрешать его бесконечно
+                            MutateMarketDataStreams(streams => streams.Remove(streamWrapperMarketDepth));
+                            SendLogMessage("Failed to create market data stream for " + security.Name, LogMessageType.System);
+                            return;
+                        }
+
                         SendLogMessage("Created market data stream: " + streamWrapperMarketDepth.Name, LogMessageType.System);
                     }
                     else
                     {
                         _useStreamForMarketData = false;
-                        SendLogMessage("Switching to polling mode for new market data subscriptions.", LogMessageType.System);
-                        _pollSubscribedSecurities.Add(security);
+                        SendLogMessage("Switching to polling mode for new market data subscriptions. Budget: " + FormatMdBudget(), LogMessageType.System);
+                        TryAddToPollSubscribed(security);
                         return;
                     }
                 }
@@ -2806,6 +4245,26 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     lock (_marketDataStreamLocker)
                     {
+                        tradesStream = streamWrapperCommon;
+                        depthStream = streamWrapperMarketDepth;
+
+                        // та же бумага могла подписаться параллельным потоком, пока мы ждали лок
+                        // (движок + RetryFailedSubscription). Повторная подписка задвоит ленту/стакан
+                        if (_securityStreamMap.ContainsKey(security.NameId))
+                        {
+                            return;
+                        }
+
+                        // стрим мог быть закрыт реконнектом/Dispose между выбором обёртки и входом в лок
+                        if (streamWrapperCommon.StreamClient == null
+                            || streamWrapperCommon.IsConnected == false
+                            || (security.SecurityType != SecurityType.Index
+                                && (streamWrapperMarketDepth.StreamClient == null
+                                    || streamWrapperMarketDepth.IsConnected == false)))
+                        {
+                            throw new Exception("Market data stream is not connected");
+                        }
+
                         if (security.SecurityType == SecurityType.Index)
                         {// Подписка индекса. Один поток
                             LastPriceInstrument instrument = new LastPriceInstrument
@@ -2821,16 +4280,29 @@ namespace OsEngine.Market.Servers.TInvest
                             MarketDataRequest marketDataRequest = new MarketDataRequest();
                             marketDataRequest.SubscribeLastPriceRequest = lpRequest;
 
+                            lastPriceRequest = marketDataRequest;
                             streamWrapperCommon.Subscriptions.Add(marketDataRequest);
 
                             _rateGateSubscribeCommon.WaitToProceed();
-                            Task writeIndexTask = streamWrapperCommon.StreamClient.RequestStream.WriteAsync(marketDataRequest);
-                            if (writeIndexTask.Wait(_streamWaitTimeout) == false)
+                            // bug-0679 (правка B): брошенная запись убивает обёртку сразу, по прецеденту
+                            // AutoFollow. В catch SubscribeLoop штатно прилетает duplicate-race (ArgumentException
+                            // от Add ПОСЛЕ успешных записей) — helper там бил бы по живым обёрткам победителя
+                            try
                             {
-                                ObserveTaskFault(writeIndexTask);
-                                streamWrapperCommon.IsConnected = false;
-                                throw new TimeoutException("Market data stream write timeout");
+                                Task writeIndexTask = streamWrapperCommon.StreamClient.RequestStream.WriteAsync(marketDataRequest);
+                                if (writeIndexTask.Wait(_streamWaitTimeout) == false)
+                                {
+                                    AbandonDataStreamWrite(streamWrapperCommon, writeIndexTask);
+                                    throw new TimeoutException("Market data stream write timeout");
+                                }
                             }
+                            catch
+                            {
+                                AbandonDataStreamWrite(streamWrapperCommon, null);
+                                throw;
+                            }
+                            // BUG-0130 R1: pending от времени своей WriteAsync, ждём ack
+                            streamWrapperCommon.RegisterAckPending(security.NameId, MarketDataSubType.LastPrice, DateTime.UtcNow);
                         }
                         else
                         { // Обычный инструмент
@@ -2852,15 +4324,24 @@ namespace OsEngine.Market.Servers.TInvest
                             MarketDataRequest marketDataRequest = new MarketDataRequest();
                             marketDataRequest.SubscribeTradesRequest = subscribeTradesRequest;
 
+                            tradesRequest = marketDataRequest;
                             streamWrapperCommon.Subscriptions.Add(marketDataRequest);
                             _rateGateSubscribeCommon.WaitToProceed();
-                            Task writeTradesTask = streamWrapperCommon.StreamClient.RequestStream.WriteAsync(marketDataRequest);
-                            if (writeTradesTask.Wait(_streamWaitTimeout) == false)
+                            try
                             {
-                                ObserveTaskFault(writeTradesTask);
-                                streamWrapperCommon.IsConnected = false;
-                                throw new TimeoutException("Market data stream write timeout");
+                                Task writeTradesTask = streamWrapperCommon.StreamClient.RequestStream.WriteAsync(marketDataRequest);
+                                if (writeTradesTask.Wait(_streamWaitTimeout) == false)
+                                {
+                                    AbandonDataStreamWrite(streamWrapperCommon, writeTradesTask);
+                                    throw new TimeoutException("Market data stream write timeout");
+                                }
                             }
+                            catch
+                            {
+                                AbandonDataStreamWrite(streamWrapperCommon, null);
+                                throw;
+                            }
+                            streamWrapperCommon.RegisterAckPending(security.NameId, MarketDataSubType.Trades, DateTime.UtcNow);
 
                             // 2 Подписка на стакан
 
@@ -2868,7 +4349,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                             OrderBookInstrument orderBookInstrument = new OrderBookInstrument();
                             orderBookInstrument.InstrumentId = security.NameId;
-                            orderBookInstrument.Depth = 10;
+                            orderBookInstrument.Depth = _orderBookDepth;
                             orderBookInstrument.OrderBookType =
                                 _filterOutDealerData ? OrderBookType.Exchange : OrderBookType.All;
 
@@ -2876,45 +4357,141 @@ namespace OsEngine.Market.Servers.TInvest
                             { SubscriptionAction = SubscriptionAction.Subscribe, Instruments = { orderBookInstrument } };
                             marketDataRequest.SubscribeOrderBookRequest = subscribeOrderBookRequest;
 
+                            orderBookRequest = marketDataRequest;
                             streamWrapperMarketDepth.Subscriptions.Add(marketDataRequest);
                             _rateGateSubscribeMd.WaitToProceed();
-                            Task writeMdTask = streamWrapperMarketDepth.StreamClient.RequestStream.WriteAsync(marketDataRequest);
-                            if (writeMdTask.Wait(_streamWaitTimeout) == false)
+                            try
                             {
-                                ObserveTaskFault(writeMdTask);
-                                streamWrapperMarketDepth.IsConnected = false;
-                                throw new TimeoutException("Market data stream write timeout");
+                                Task writeMdTask = streamWrapperMarketDepth.StreamClient.RequestStream.WriteAsync(marketDataRequest);
+                                if (writeMdTask.Wait(_streamWaitTimeout) == false)
+                                {
+                                    AbandonDataStreamWrite(streamWrapperMarketDepth, writeMdTask);
+                                    throw new TimeoutException("Market data stream write timeout");
+                                }
                             }
+                            catch
+                            {
+                                AbandonDataStreamWrite(streamWrapperMarketDepth, null);
+                                throw;
+                            }
+                            streamWrapperMarketDepth.RegisterAckPending(security.NameId, MarketDataSubType.OrderBook, DateTime.UtcNow);
                         }
-                        _securityStreamMap.Add(security.NameId, streamWrapperMarketDepth);
+                        // Add через ICollection: дубль ключа -> ArgumentException, как у Dictionary
+                        ((ICollection<KeyValuePair<string, MarketDataStreamWrapper>>)_securityStreamMap)
+                            .Add(new KeyValuePair<string, MarketDataStreamWrapper>(security.NameId, streamWrapperMarketDepth));
                     }
                 }
                 else
                 {
-                    _pollSubscribedSecurities.Add(security);
+                    TryAddToPollSubscribed(security);
                     return;
                 }
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                if (_securityStreamMap.ContainsKey(security.NameId))
+                // REWORK P1-5(a): гонка двойного Subscribe — другой поток уже добавил инструмент в карту
+                // (ArgumentException на Add из-за дубля ключа). Откатываем СВОЙ заход молча: без Error
+                // и без флага на обёртках, подписка победителя живая.
+                bool duplicateRace;
+                lock (_pollLocker)
                 {
-                    var streamWrapper = _securityStreamMap[security.NameId];
-                    var subToRemove = streamWrapper.Subscriptions.Where(s =>
-                        (s.SubscribeTradesRequest != null && s.SubscribeTradesRequest.Instruments.Any(i => i.InstrumentId == security.NameId)) ||
-                        (s.SubscribeOrderBookRequest != null && s.SubscribeOrderBookRequest.Instruments.Any(i => i.InstrumentId == security.NameId)) ||
-                        (s.SubscribeCandlesRequest != null && s.SubscribeCandlesRequest.Instruments.Any(i => i.InstrumentId == security.NameId)) ||
-                        (s.SubscribeLastPriceRequest != null && s.SubscribeLastPriceRequest.Instruments.Any(i => i.InstrumentId == security.NameId))
-                        ).ToList();
-
-                    foreach (var sub in subToRemove)
-                    {
-                        streamWrapper.Subscriptions.Remove(sub);
-                    }
-
-                    _securityStreamMap.Remove(security.NameId);
+                    duplicateRace = _securityStreamMap.ContainsKey(security.NameId);
                 }
 
+                if (!duplicateRace)
+                {
+                    // BUG-0130 (сайт A): провал первичной подписки должен быть виден и эскалироваться
+                    // как no-ack: Error по инструменту, снятие pending, флаг ватчдогу. Ретрай — штатным
+                    // полным реконнектом (AServer сам перепишет подписки).
+                    SendLogMessage($"Failed to subscribe {security.Name}: {ex.Message}", LogMessageType.Error);
+
+                    // REWORK P1-5(b): обходим КОПИЮ списка, снятую под _marketDataStreamLocker —
+                    // Add обёрток идёт вне лока, живой список из catch мог дать Collection modified
+                    // и прокинуть rollback мимо
+                    List<MarketDataStreamWrapper> ackWrappers;
+                    lock (_marketDataStreamLocker)
+                    {
+                        ackWrappers = _marketDataStreams == null
+                            ? new List<MarketDataStreamWrapper>()
+                            : new List<MarketDataStreamWrapper>(_marketDataStreams);
+                    }
+
+                    Exception root = ex is AggregateException agg ? agg.GetBaseException() : ex;
+                    bool exhausted = root is RpcException rpc && rpc.StatusCode == StatusCode.ResourceExhausted;
+
+                    foreach (var ackWrapper in ackWrappers)
+                    {
+                        ackWrapper.RemoveAckPendingForInstrument(security.NameId);
+                        ackWrapper.NeedEscalation = true;
+
+                        if (exhausted)
+                        {
+                            // 80001: счётчик активных стримов сервера протухает за 2 мин
+                            ackWrapper.ArmResubDeadline(DateTime.UtcNow);
+                        }
+                    }
+                }
+
+                // откатываем всё, что добавили в обёртки на этом вызове,
+                // иначе повторная подписка задвоит ленту/стакан
+                lock (_marketDataStreamLocker)
+                {
+                    if (lastPriceRequest != null
+                        && tradesStream != null)
+                    {
+                        tradesStream.Subscriptions.Remove(lastPriceRequest);
+                    }
+
+                    if (tradesRequest != null
+                        && tradesStream != null)
+                    {
+                        tradesStream.Subscriptions.Remove(tradesRequest);
+                    }
+
+                    if (orderBookRequest != null
+                        && depthStream != null)
+                    {
+                        depthStream.Subscriptions.Remove(orderBookRequest);
+                    }
+
+                    // при дубль-гонке карту не трогаем: запись принадлежит победителю гонки
+                    if (!duplicateRace
+                        && _securityStreamMap.ContainsKey(security.NameId))
+                    {
+                        _securityStreamMap.TryRemove(security.NameId, out _);
+                    }
+                }
+
+                if (duplicateRace)
+                {
+                    return;
+                }
+
+                if (ServerStatus != ServerConnectStatus.Connect)
+                {
+                    // при дисконекте ретраить бессмысленно - движок переиздаст подписки после реконнекта
+                    SendLogMessage("Subscribe aborted (server disconnected). Security: " + security.Name, LogMessageType.System);
+                    return;
+                }
+
+                if (tryCount <= 3)
+                {
+                    // ретрай с экспоненциальной задержкой, как рекомендуют доки API: 1/10/60 сек
+                    int delaySeconds = tryCount == 1 ? 1 : tryCount == 2 ? 10 : 60;
+
+                    SendLogMessage("Subscribe error. Retry " + tryCount + " in " + delaySeconds + "s. Security: " + security.Name
+                        + ". " + ex.ToString(), LogMessageType.System);
+                    Thread.Sleep(delaySeconds * 1000);
+                    SubscribeLoop(tryCount, security);
+                    return;
+                }
+
+                SendLogMessage("Subscribe failed after retries. Security: " + security.Name
+                    + ". " + ex.ToString(), LogMessageType.Error);
+
+                // FIX-0472 (S-10/S-11): ретраи создания исчерпаны — инструмент уходит в polling,
+                // иначе остаётся без данных: ни в стриме, ни в poll-списке
+                TryAddToPollSubscribed(security);
             }
 
         }
@@ -2975,7 +4552,7 @@ namespace OsEngine.Market.Servers.TInvest
                 NewsRequest request = new NewsRequest();
                 request.Limit = 100;
 
-                response = _instrumentsClient.News(request, _gRpcMetadata);
+                response = _instrumentsClient.News(request, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
             }
             catch (RpcException ex)
             {
@@ -3106,7 +4683,7 @@ namespace OsEngine.Market.Servers.TInvest
             // запоминаем клиент, которого читает именно этот таск.
             // После реконнекта в обёртке уже другой клиент,
             // и умирающий читатель не должен трогать состояние нового стрима
-            var myClient = streamWrapper.StreamClient;
+            AsyncDuplexStreamingCall<MarketDataRequest, MarketDataResponse> myClient = streamWrapper.StreamClient;
 
             if (myClient == null)
             {
@@ -3114,12 +4691,30 @@ namespace OsEngine.Market.Servers.TInvest
             }
             try
             {
-                await foreach (var marketData in myClient.ResponseStream.ReadAllAsync(
+                await foreach (MarketDataResponse marketData in myClient.ResponseStream.ReadAllAsync(
                                    cancellationToken: _cancellationTokenSource.Token))
                 {
                     _lastMarketDataTime = DateTime.UtcNow;
                     streamWrapper.LastMessageTime = _lastMarketDataTime;
-                    ProcessMarketDataResponse(marketData);
+
+                    // FIX-0472 (чекпойнт ОдБ (b) + S-04/U-05a/U-05c): обнуление счётчика только
+                    // реальными данными от ТЕКУЩЕГО клиента. Ping сервера и ack-подписок
+                    // подтверждают транспорт, а не бюджет: при RE-шторме сервер успевает прислать
+                    // control-кадр перед killer-статусом — reset по ним звёздил эскалацию (U-05a).
+                    // Зомби-читатель старого call не должен обнулять счётчик живого стрима (U-05c).
+                    // Окно блока счищается вместе со счётчиком (S-04): смерть пережившего блока
+                    // стрима от Unavailable не должна ловить «blocked by broker» до конца старого окна
+                    if (streamWrapper.StreamBlockCount != 0
+                        && ReferenceEquals(streamWrapper.StreamClient, myClient)
+                        && (marketData.Trade != null || marketData.Orderbook != null
+                            || marketData.Candle != null || marketData.LastPrice != null
+                            || marketData.OpenInterest != null))
+                    {
+                        streamWrapper.StreamBlockCount = 0;
+                        streamWrapper.StreamBlockedUntilUtc = DateTime.MinValue;
+                    }
+
+                    ProcessMarketDataResponse(marketData, streamWrapper);
                 }
 
                 // сервер штатно закрыл стрим без исключения
@@ -3132,6 +4727,7 @@ namespace OsEngine.Market.Servers.TInvest
             {
                 bool isCancelled =
                     ex is OperationCanceledException
+                    || ex is ObjectDisposedException // старый читатель после реконнекта - штатно, не шумим
                     || (ex is RpcException rpcEx && rpcEx.StatusCode == StatusCode.Cancelled);
 
                 if (ReferenceEquals(streamWrapper.StreamClient, myClient) == false)
@@ -3152,18 +4748,33 @@ namespace OsEngine.Market.Servers.TInvest
                     return;
                 }
 
+                // FIX-0472 (R5): первичный детектор исчерпания токенного бюджета стримов —
+                // сервер отбивает живой стрим статусом ResourceExhausted (80001). Блокируем
+                // respawn на 120 с; ОДИН Error на блок (Error = окно+Beep, не спамим).
+                // Cancelled/Disposal — не блокер (наше следствие реконнекта). ServerStatus не трогаем
+                if (ex is RpcException rpcExMd && rpcExMd.StatusCode == StatusCode.ResourceExhausted
+                    && streamWrapper.Subscriptions.Count > 0)
+                {
+                    streamWrapper.StreamBlockedUntilUtc = DateTime.UtcNow.AddSeconds(120);
+                    streamWrapper.StreamBlockCount++;
+                    streamWrapper.LastReconnectError = rpcExMd;
+                    SendLogMessage($"FIX-0472: broker refused stream {streamWrapper.Name} (ResourceExhausted, subs="
+                        + streamWrapper.Subscriptions.Count + "). Stream blocked for 120s, respawn suppressed. Detail: "
+                        + rpcExMd.Status.Detail, LogMessageType.Error);
+                }
+
                 SendLogMessage($"TInvest stream {streamWrapper.Name} exception: " + ex.Message, LogMessageType.System);
                 streamWrapper.IsConnected = false;
             }
         }
 
-        private void ProcessMarketDataResponse(MarketDataResponse marketData)
+        private void ProcessMarketDataResponse(MarketDataResponse marketData, MarketDataStreamWrapper streamWrapper)
         {
             try
             {
                 if (marketData.Trade != null)
                 {
-                    var trade = marketData.Trade;
+                    Tinkoff.InvestApi.V1.Trade trade = marketData.Trade;
                     Security security = GetSecurityByIdFast(trade.InstrumentUid);
                     if (security == null)
                     {
@@ -3172,7 +4783,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                     if (_ignoreMorningAuctionTrades)
                     {
-                        var tradeTimeMsk = TimeZoneInfo.ConvertTimeFromUtc(trade.Time.ToDateTime(), _mskTimeZone);
+                        DateTime tradeTimeMsk = TimeZoneInfo.ConvertTimeFromUtc(trade.Time.ToDateTime(), _mskTimeZone);
                         if (tradeTimeMsk.Hour < 7)
                         {
                             return;
@@ -3187,7 +4798,7 @@ namespace OsEngine.Market.Servers.TInvest
                     newTrade.Id = newTrade.Time.Ticks.ToString();
                     newTrade.Side = trade.Direction == TradeDirection.Buy ? Side.Buy : Side.Sell;
 
-                    if (_openInterestData.TryGetValue(security.Name, out var oi))
+                    if (_openInterestData.TryGetValue(security.Name, out OpenInterest oi))
                     {
                         newTrade.OpenInterest = oi.OpenInterest_;
                     }
@@ -3222,7 +4833,13 @@ namespace OsEngine.Market.Servers.TInvest
                 }
                 else if (marketData.Orderbook != null)
                 {
-                    var orderbook = marketData.Orderbook;
+                    OrderBook orderbook = marketData.Orderbook;
+
+                    // bug-0023 F2 (C2): first statement - fresh book disarms staleness state, cap not sticky
+                    _lastOrderBookTimeUtc[orderbook.InstrumentUid] = DateTime.UtcNow;
+                    _obResubAttempts.TryRemove(orderbook.InstrumentUid, out _);
+                    _obResubPending.TryRemove(orderbook.InstrumentUid, out _);
+
                     Security security = GetSecurityByIdFast(orderbook.InstrumentUid);
                     if (security == null)
                     {
@@ -3243,7 +4860,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                     depth.Bids = new List<MarketDepthLevel>(orderbook.Bids.Count);
 
-                    foreach (var bid in orderbook.Bids)
+                    foreach (Tinkoff.InvestApi.V1.Order bid in orderbook.Bids)
                     {
                         if (isBondNeedToNormalization)
                         {
@@ -3260,7 +4877,7 @@ namespace OsEngine.Market.Servers.TInvest
                     }
 
                     depth.Asks = new List<MarketDepthLevel>(orderbook.Asks.Count);
-                    foreach (var ask in orderbook.Asks)
+                    foreach (Tinkoff.InvestApi.V1.Order ask in orderbook.Asks)
                     {
                         if (isBondNeedToNormalization)
                         {
@@ -3276,7 +4893,7 @@ namespace OsEngine.Market.Servers.TInvest
                         }
                     }
 
-                    if (_openInterestData.TryGetValue(security.Name, out var oi))
+                    if (_openInterestData.TryGetValue(security.Name, out OpenInterest oi))
                     {
                         depth.OpenInterest = oi.OpenInterest_;
                     }
@@ -3299,7 +4916,7 @@ namespace OsEngine.Market.Servers.TInvest
                 }
                 else if (marketData.Candle != null)
                 {
-                    var tinvestCandle = marketData.Candle;
+                    Tinkoff.InvestApi.V1.Candle tinvestCandle = marketData.Candle;
                     Security security = GetSecurityByIdFast(tinvestCandle.InstrumentUid);
                     if (security == null)
                     {
@@ -3337,8 +4954,8 @@ namespace OsEngine.Market.Servers.TInvest
                 }
                 else if (marketData.OpenInterest != null)
                 {
-                    var oi = marketData.OpenInterest;
-                    var security = GetSecurityByIdFast(oi.InstrumentUid);
+                    Tinkoff.InvestApi.V1.OpenInterest oi = marketData.OpenInterest;
+                    Security security = GetSecurityByIdFast(oi.InstrumentUid);
                     if (security != null)
                     {
                         _openInterestData[security.Name] = oi;
@@ -3354,47 +4971,147 @@ namespace OsEngine.Market.Servers.TInvest
                          marketData.SubscribeLastPriceResponse != null ||
                          marketData.SubscribeCandlesResponse != null)
                 {
+                    // BUG-0130 R3/R5: читатель только снимает ack-записи и выставляет атомарный флаг
+                    // на обёртке; дисконнект исполняет ватчдог. Дедлайн fatally-статусов — серверные
+                    // лимиты/валидность (identical ретрай не лечит), остальные FAIL — как no-ack.
+                    // The reconcile window only accumulates here; the verdict lives in the watchdog tick.
                     if (marketData.SubscribeTradesResponse != null)
                     {
-                        foreach (var sub in marketData.SubscribeTradesResponse.TradeSubscriptions)
+                        foreach (TradeSubscription sub in marketData.SubscribeTradesResponse.TradeSubscriptions)
                         {
+                            streamWrapper.AccumulateReconcileResponse(sub.InstrumentUid, MarketDataSubType.Trades, sub.SubscriptionStatus, DateTime.UtcNow);
+
                             if (sub.SubscriptionStatus != SubscriptionStatus.Success)
                             {
-                                var security = GetSecurityByIdFast(sub.InstrumentUid);
-                                SendLogMessage($"Failed to subscribe to trades for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+                                // UNSPECIFIED is the proto3 default - an unverified ack, not a refusal:
+                                // no Error log, no retry, no arms, the shared retry counter stays intact
+                                if (sub.SubscriptionStatus != SubscriptionStatus.Unspecified)
+                                {
+                                    Security security = GetSecurityByIdFast(sub.InstrumentUid);
+                                    SendLogMessage($"Failed to subscribe to trades for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+
+                                    string uid = sub.InstrumentUid;
+                                    Task.Run(() => RetryFailedSubscription(uid, "trades"));
+                                    // REWORK P2-6: отказ консюмит pending-запись (R4)
+                                    streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.Trades);
+                                    streamWrapper.OnSubscriptionAckFailed(IsFatalSubscriptionStatus(sub.SubscriptionStatus), DateTime.UtcNow);
+                                }
+                            }
+                            else
+                            {
+                                // успех сбрасывает счётчик ретраев: лимит «3» - это 3 подряд, а не 3 за сессию
+                                _subscribeRetryCounts.TryRemove(sub.InstrumentUid, out int _);
+                                // the repair gate keys on trades facts only
+                                _reconcileEverAcked[(sub.InstrumentUid, MarketDataSubType.Trades)] = 0;
+                                streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.Trades);
                             }
                         }
                     }
                     if (marketData.SubscribeOrderBookResponse != null)
                     {
-                        foreach (var sub in marketData.SubscribeOrderBookResponse.OrderBookSubscriptions)
+                        foreach (OrderBookSubscription sub in marketData.SubscribeOrderBookResponse.OrderBookSubscriptions)
                         {
+                            streamWrapper.AccumulateReconcileResponse(sub.InstrumentUid, MarketDataSubType.OrderBook, sub.SubscriptionStatus, DateTime.UtcNow);
+
                             if (sub.SubscriptionStatus != SubscriptionStatus.Success)
                             {
-                                var security = GetSecurityByIdFast(sub.InstrumentUid);
-                                SendLogMessage($"Failed to subscribe to order book for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+                                // UNSPECIFIED is the proto3 default - an unverified ack, not a refusal:
+                                // no Error log, no retry, no arms, the shared retry counter stays intact
+                                if (sub.SubscriptionStatus != SubscriptionStatus.Unspecified)
+                                {
+                                    Security security = GetSecurityByIdFast(sub.InstrumentUid);
+                                    SendLogMessage($"Failed to subscribe to order book for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+
+                                    string uid = sub.InstrumentUid;
+                                    Task.Run(() => RetryFailedSubscription(uid, "order book"));
+
+                                    // bug-0023 C1: reader only arms pending flag, decision is ConnectionCheckThread's
+                                    if (OrderBookSubscriptionFailureIsRetryable(sub.SubscriptionStatus))
+                                    {
+                                        _obResubPending[sub.InstrumentUid] = true;
+                                    }
+                                    // REWORK P2-6: отказ консюмит pending-запись (R4)
+                                    streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.OrderBook);
+                                    streamWrapper.OnSubscriptionAckFailed(IsFatalSubscriptionStatus(sub.SubscriptionStatus), DateTime.UtcNow);
+                                }
+                            }
+                            else
+                            {
+                                // The monitoring log keys on this fact; the repair gate stays trades-only
+                                _reconcileEverAcked[(sub.InstrumentUid, MarketDataSubType.OrderBook)] = 0;
+                                // Only an attributable success resets the retry counter; spurious acks leave retry state alone
+                                if (streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.OrderBook))
+                                {
+                                    _subscribeRetryCounts.TryRemove(sub.InstrumentUid, out int _);
+                                }
+                                // bug-0115: Success is a fact to age from - seed the staleness clock, else first-book silence never trips
+                                _lastOrderBookTimeUtc[sub.InstrumentUid] = DateTime.UtcNow;
                             }
                         }
                     }
                     if (marketData.SubscribeLastPriceResponse != null)
                     {
-                        foreach (var sub in marketData.SubscribeLastPriceResponse.LastPriceSubscriptions)
+                        foreach (LastPriceSubscription sub in marketData.SubscribeLastPriceResponse.LastPriceSubscriptions)
                         {
+                            streamWrapper.AccumulateReconcileResponse(sub.InstrumentUid, MarketDataSubType.LastPrice, sub.SubscriptionStatus, DateTime.UtcNow);
+
                             if (sub.SubscriptionStatus != SubscriptionStatus.Success)
                             {
-                                var security = GetSecurityByIdFast(sub.InstrumentUid);
-                                SendLogMessage($"Failed to subscribe to last price for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+                                // UNSPECIFIED is the proto3 default - an unverified ack, not a refusal:
+                                // no Error log, no retry, no arms, the shared retry counter stays intact
+                                if (sub.SubscriptionStatus != SubscriptionStatus.Unspecified)
+                                {
+                                    Security security = GetSecurityByIdFast(sub.InstrumentUid);
+                                    SendLogMessage($"Failed to subscribe to last price for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+
+                                    string uid = sub.InstrumentUid;
+                                    Task.Run(() => RetryFailedSubscription(uid, "last price"));
+                                    // REWORK P2-6: отказ консюмит pending-запись (R4)
+                                    streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.LastPrice);
+                                    streamWrapper.OnSubscriptionAckFailed(IsFatalSubscriptionStatus(sub.SubscriptionStatus), DateTime.UtcNow);
+                                }
+                            }
+                            else
+                            {
+                                // The monitoring log keys on this fact; the repair gate stays trades-only
+                                _reconcileEverAcked[(sub.InstrumentUid, MarketDataSubType.LastPrice)] = 0;
+                                // Only an attributable success resets the retry counter; spurious acks leave retry state alone
+                                if (streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.LastPrice))
+                                {
+                                    _subscribeRetryCounts.TryRemove(sub.InstrumentUid, out int _);
+                                }
                             }
                         }
                     }
                     if (marketData.SubscribeCandlesResponse != null)
                     {
-                        foreach (var sub in marketData.SubscribeCandlesResponse.CandlesSubscriptions)
+                        foreach (CandleSubscription sub in marketData.SubscribeCandlesResponse.CandlesSubscriptions)
                         {
+                            streamWrapper.AccumulateReconcileResponse(sub.InstrumentUid, MarketDataSubType.Candles, sub.SubscriptionStatus, DateTime.UtcNow);
+
                             if (sub.SubscriptionStatus != SubscriptionStatus.Success)
                             {
-                                var security = GetSecurityByIdFast(sub.InstrumentUid);
-                                SendLogMessage($"Failed to subscribe to candles for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+                                // UNSPECIFIED is the proto3 default - an unverified ack, not a refusal:
+                                // no Error log, no retry, no arms, the shared retry counter stays intact
+                                if (sub.SubscriptionStatus != SubscriptionStatus.Unspecified)
+                                {
+                                    Security security = GetSecurityByIdFast(sub.InstrumentUid);
+                                    SendLogMessage($"Failed to subscribe to candles for {security?.Name}. Status: {sub.SubscriptionStatus}", LogMessageType.Error);
+
+                                    string uid = sub.InstrumentUid;
+                                    Task.Run(() => RetryFailedSubscription(uid, "candles"));
+                                    // REWORK P2-6: отказ консюмит pending-запись (R4)
+                                    streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.Candles);
+                                    streamWrapper.OnSubscriptionAckFailed(IsFatalSubscriptionStatus(sub.SubscriptionStatus), DateTime.UtcNow);
+                                }
+                            }
+                            else
+                            {
+                                // Only an attributable success resets the retry counter; spurious acks leave retry state alone
+                                if (streamWrapper.RemoveAckPending(sub.InstrumentUid, MarketDataSubType.Candles))
+                                {
+                                    _subscribeRetryCounts.TryRemove(sub.InstrumentUid, out int _);
+                                }
                             }
                         }
                     }
@@ -3406,8 +5123,395 @@ namespace OsEngine.Market.Servers.TInvest
             }
         }
 
+        // BUG-0130 R5: серверные лимиты/валидность (investAPI marketdata.proto, SubscriptionStatus) —
+        // идентичный ретрай их не лечит. UNSPECIFIED/INTERNAL_ERROR/SUBSCRIPTION_NOT_FOUND не фатальны —
+        // исполняются как no-ack (один ретрай, затем эскалация).
+        private static readonly HashSet<SubscriptionStatus> _fatalSubscriptionStatuses = new HashSet<SubscriptionStatus>
+        {
+            SubscriptionStatus.TooManyRequests,
+            SubscriptionStatus.InstrumentNotFound,
+            SubscriptionStatus.SubscriptionActionIsInvalid,
+            SubscriptionStatus.DepthIsInvalid,
+            SubscriptionStatus.IntervalIsInvalid,
+            SubscriptionStatus.LimitIsExceeded,
+            SubscriptionStatus.SourceIsInvalid
+        };
+
+        private static bool IsFatalSubscriptionStatus(SubscriptionStatus status)
+        {
+            return _fatalSubscriptionStatuses.Contains(status);
+        }
+
         // Чудо-поток для опроса последних цен инструментов и эмуляции стакана L1.
         // Работает только если количество подписок превышает лимит gRPC-потока
+
+        private ConcurrentDictionary<string, int> _subscribeRetryCounts = new ConcurrentDictionary<string, int>();
+
+        // "Success-acked earlier in the session" - the only fact that makes a reconcile miss attributable
+        private readonly ConcurrentDictionary<(string Uid, MarketDataSubType Type), byte> _reconcileEverAcked =
+            new ConcurrentDictionary<(string Uid, MarketDataSubType Type), byte>();
+        // reconcile repair debounce, per instrument: one repair attempt per _reconcileResubDebounce
+        private readonly ConcurrentDictionary<string, DateTime> _reconcileResubLastTryUtc = new ConcurrentDictionary<string, DateTime>();
+        // MD pings feed LastMessageTime every 5 s: 30 s means six missed intervals
+        private static readonly TimeSpan _reconcileStreamStaleness = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan _reconcileResubDebounce = TimeSpan.FromMinutes(15);
+        // repair budget per stream per reconcile cycle, repairs ride the shared per-instrument cap of 3
+        private const int _reconcileRepairBudgetPerCycle = 2;
+
+        // удаление всех записей бумаги из списка подписок стрима.
+        // Запрос без инструментов выкидываем целиком. Звать только под _marketDataStreamLocker
+        private void RemoveSubscriptionUnsafe(MarketDataStreamWrapper streamWrapper, string instrumentUid)
+        {
+            // dropping a recorded subscription drops its confirm fact; the next Success ack re-arms it
+            foreach ((string Uid, MarketDataSubType Type) factKey in _reconcileEverAcked.Keys)
+            {
+                if (factKey.Uid == instrumentUid)
+                {
+                    _reconcileEverAcked.TryRemove(factKey, out _);
+                }
+            }
+
+            List<MarketDataRequest> subscriptions = streamWrapper.Subscriptions;
+
+            for (int j = subscriptions.Count - 1; j >= 0; j--)
+            {
+                MarketDataRequest request = subscriptions[j];
+
+                if (request.SubscribeTradesRequest != null)
+                {
+                    RepeatedField<TradeInstrument> instruments = request.SubscribeTradesRequest.Instruments;
+
+                    for (int k = instruments.Count - 1; k >= 0; k--)
+                    {
+                        if (instruments[k].InstrumentId == instrumentUid)
+                        {
+                            instruments.RemoveAt(k);
+                        }
+                    }
+
+                    if (instruments.Count == 0)
+                    {
+                        subscriptions.RemoveAt(j);
+                    }
+                }
+                else if (request.SubscribeOrderBookRequest != null)
+                {
+                    RepeatedField<OrderBookInstrument> instruments = request.SubscribeOrderBookRequest.Instruments;
+
+                    for (int k = instruments.Count - 1; k >= 0; k--)
+                    {
+                        if (instruments[k].InstrumentId == instrumentUid)
+                        {
+                            instruments.RemoveAt(k);
+                        }
+                    }
+
+                    if (instruments.Count == 0)
+                    {
+                        subscriptions.RemoveAt(j);
+                    }
+                }
+                else if (request.SubscribeLastPriceRequest != null)
+                {
+                    RepeatedField<LastPriceInstrument> instruments = request.SubscribeLastPriceRequest.Instruments;
+
+                    for (int k = instruments.Count - 1; k >= 0; k--)
+                    {
+                        if (instruments[k].InstrumentId == instrumentUid)
+                        {
+                            instruments.RemoveAt(k);
+                        }
+                    }
+
+                    if (instruments.Count == 0)
+                    {
+                        subscriptions.RemoveAt(j);
+                    }
+                }
+                else if (request.SubscribeCandlesRequest != null)
+                {
+                    RepeatedField<CandleInstrument> instruments = request.SubscribeCandlesRequest.Instruments;
+
+                    for (int k = instruments.Count - 1; k >= 0; k--)
+                    {
+                        if (instruments[k].InstrumentId == instrumentUid)
+                        {
+                            instruments.RemoveAt(k);
+                        }
+                    }
+
+                    if (instruments.Count == 0)
+                    {
+                        subscriptions.RemoveAt(j);
+                    }
+                }
+            }
+        }
+
+        // повторная подписка при отказе или потере подписки (максимум 3 попытки на бумагу)
+        private void RetryFailedSubscription(string instrumentUid, string what)
+        {
+            try
+            {
+                Security security = GetSecurityByIdFast(instrumentUid);
+
+                if (security == null)
+                {
+                    return;
+                }
+
+                int count = _subscribeRetryCounts.AddOrUpdate(instrumentUid, 1, (key, value) => value + 1);
+
+                if (count > 3)
+                {
+                    SendLogMessage("Subscribe retry limit reached for " + security.Name + " " + what, LogMessageType.Error);
+                    return;
+                }
+
+                SendLogMessage("Retrying failed subscription: " + security.Name + " " + what + " (attempt " + count + ")", LogMessageType.System);
+
+                lock (_marketDataStreamLocker)
+                {
+                    if (_securityStreamMap.ContainsKey(security.NameId))
+                    {
+                        _securityStreamMap.TryRemove(security.NameId, out _);
+                    }
+
+                    // вычищаем прежние записи бумаги из всех стримов: запрос добавляется
+                    // в Subscriptions до записи в канал и при failure-статусе сервера локально
+                    // не откатывается - без чистки батч-переподписка при реконнекте подпишет её дважды
+                    for (int i = 0; i < _marketDataStreams.Count; i++)
+                    {
+                        RemoveSubscriptionUnsafe(_marketDataStreams[i], instrumentUid);
+                    }
+                }
+
+                SubscribeLoop(0, security);
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage("Error retrying subscription: " + ex.ToString(), LogMessageType.Error);
+            }
+        }
+
+        // Verdict on one closed reconcile window, called from the ConnectionCheckThread tick only.
+        // A cycle is repairable only when attributable: no pending ack in the window, union non-empty, stream alive,
+        // trading day known, and the missing (uid, type) Success-acked earlier. Unattributable cycles stay silent:
+        // that is the startup pattern whose first Subscribe*Response produced the false "not confirmed" errors.
+        // Only trades are repaired; order book staleness is treated by the bug-0023 F2 watchdog, and equities
+        // have no streaming last price (LastPricesPoller REST).
+        private void EvaluateReconcileWindow(MarketDataStreamWrapper streamWrapper, DateTime nowUtc)
+        {
+            try
+            {
+                if (streamWrapper == null)
+                {
+                    return;
+                }
+
+                HashSet<(string Uid, MarketDataSubType Type)> confirmed;
+                bool sawPendingAck;
+                if (streamWrapper.CloseReconcileWindow(nowUtc, out confirmed, out sawPendingAck) == false)
+                {
+                    return;
+                }
+
+                if (sawPendingAck
+                    || confirmed.Count == 0
+                    || streamWrapper.IsConnected == false
+                    || streamWrapper.LastMessageTime < nowUtc - _reconcileStreamStaleness)
+                {
+                    return;
+                }
+
+                int tradesConfirmed = 0;
+                int orderBookConfirmed = 0;
+                int lastPriceConfirmed = 0;
+                foreach ((string Uid, MarketDataSubType Type) entry in confirmed)
+                {
+                    if (entry.Type == MarketDataSubType.Trades)
+                    {
+                        tradesConfirmed++;
+                    }
+                    else if (entry.Type == MarketDataSubType.OrderBook)
+                    {
+                        orderBookConfirmed++;
+                    }
+                    else if (entry.Type == MarketDataSubType.LastPrice)
+                    {
+                        lastPriceConfirmed++;
+                    }
+                }
+
+                List<MarketDataRequest> subs;
+                lock (_marketDataStreamLocker)
+                {
+                    subs = new List<MarketDataRequest>(streamWrapper.Subscriptions);
+                }
+
+                int tradesMissing = 0;
+                int orderBookMissing = 0;
+                int lastPriceMissing = 0;
+                string probeUid = null;
+                List<string> tradesRepair = new List<string>();
+
+                for (int i = 0; i < subs.Count; i++)
+                {
+                    MarketDataRequest request = subs[i];
+
+                    if (request.SubscribeTradesRequest != null)
+                    {
+                        foreach (TradeInstrument instrument in request.SubscribeTradesRequest.Instruments)
+                        {
+                            if (confirmed.Contains((instrument.InstrumentId, MarketDataSubType.Trades)))
+                            {
+                                continue;
+                            }
+                            if (_reconcileEverAcked.ContainsKey((instrument.InstrumentId, MarketDataSubType.Trades)) == false)
+                            {
+                                continue;
+                            }
+                            tradesMissing++;
+                            tradesRepair.Add(instrument.InstrumentId);
+                            if (probeUid == null)
+                            {
+                                probeUid = instrument.InstrumentId;
+                            }
+                        }
+                    }
+                    else if (request.SubscribeOrderBookRequest != null)
+                    {
+                        foreach (OrderBookInstrument instrument in request.SubscribeOrderBookRequest.Instruments)
+                        {
+                            if (confirmed.Contains((instrument.InstrumentId, MarketDataSubType.OrderBook)))
+                            {
+                                continue;
+                            }
+                            if (_reconcileEverAcked.ContainsKey((instrument.InstrumentId, MarketDataSubType.OrderBook)) == false)
+                            {
+                                continue;
+                            }
+                            orderBookMissing++;
+                            if (probeUid == null)
+                            {
+                                probeUid = instrument.InstrumentId;
+                            }
+                        }
+                    }
+                    else if (request.SubscribeLastPriceRequest != null)
+                    {
+                        foreach (LastPriceInstrument instrument in request.SubscribeLastPriceRequest.Instruments)
+                        {
+                            if (confirmed.Contains((instrument.InstrumentId, MarketDataSubType.LastPrice)))
+                            {
+                                continue;
+                            }
+                            if (_reconcileEverAcked.ContainsKey((instrument.InstrumentId, MarketDataSubType.LastPrice)) == false)
+                            {
+                                continue;
+                            }
+                            lastPriceMissing++;
+                            if (probeUid == null)
+                            {
+                                probeUid = instrument.InstrumentId;
+                            }
+                        }
+                    }
+                }
+
+                if (tradesMissing + orderBookMissing + lastPriceMissing == 0)
+                {
+                    return;
+                }
+
+                TradingDay day = GetTradingDayForOrderBookProbe(probeUid);
+                if (day == null
+                    || InReconcileSessionUtc(day, nowUtc) == false)
+                {
+                    return;
+                }
+
+                SendLogMessage($"Subscriptions reconcile on {streamWrapper.Name}: not confirmed by server - trades {tradesMissing}, order book {orderBookMissing}, last price {lastPriceMissing}"
+                    + $" (window confirmed trades {tradesConfirmed}, order book {orderBookConfirmed}, last price {lastPriceConfirmed}, pending acks {streamWrapper.PendingAckCount})", LogMessageType.System);
+
+                int repairBudget = _reconcileRepairBudgetPerCycle;
+                for (int i = 0; i < tradesRepair.Count && repairBudget > 0; i++)
+                {
+                    string uid = tradesRepair[i];
+
+                    if (_reconcileResubLastTryUtc.TryGetValue(uid, out DateTime lastTry)
+                        && nowUtc - lastTry < _reconcileResubDebounce)
+                    {
+                        continue;
+                    }
+
+                    _reconcileResubLastTryUtc[uid] = nowUtc;
+                    repairBudget--;
+
+                    string reason = "trades (reconcile)";
+                    Task.Run(() => RetryFailedSubscription(uid, reason));
+                }
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage("Error evaluating reconcile window: " + ex.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private DateTime _lastSubscriptionsReconcile = DateTime.MinValue;
+
+        // штатная реконсиляция подписок по докам: спрашиваем у каждого стрима его список,
+        // ответы приходят в стрим как Subscribe*Response и сверяются с нашим списком
+        private void RequestMySubscriptions()
+        {
+            // bug-0679: обёртка-виновник для helper в catch (hoist из цикла)
+            MarketDataStreamWrapper reconcileStream = null;
+            try
+            {
+                // BUG-0262: снимок поля — индексный цикл ниже идёт по immutable-списку;
+                // конкурентное сжатие живого List давало AOORE и тихую потерю цикла реконсиляции
+                List<MarketDataStreamWrapper> reconcileStreams = _marketDataStreams;
+                if (reconcileStreams == null)
+                {
+                    return;
+                }
+
+                for (int i = 0; i < reconcileStreams.Count; i++)
+                {
+                    MarketDataStreamWrapper stream = reconcileStreams[i];
+                    reconcileStream = stream;
+
+                    if (stream.IsConnected == false
+                        || stream.Subscriptions.Count == 0
+                        || stream.StreamClient == null)
+                    {
+                        continue;
+                    }
+
+                    MarketDataRequest request = new MarketDataRequest();
+                    request.GetMySubscriptions = new GetMySubscriptions();
+
+                    lock (_marketDataStreamLocker)
+                    {
+                        stream.ReconcileRequestTime = DateTime.UtcNow;
+                        stream.OpenReconcileWindow(DateTime.UtcNow);
+
+                        Task writeTask = stream.StreamClient.RequestStream.WriteAsync(request);
+                        if (writeTask.Wait(_streamWaitTimeout) == false)
+                        {
+                            // bug-0679: без abandonment брошенная запись живёт на ЖИВОМ стриме
+                            // и все его последующие писатели ловят guard
+                            AbandonDataStreamWrite(stream, writeTask);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AbandonDataStreamWrite(reconcileStream, null);
+                SendLogMessage("Error requesting subscriptions: " + ex.ToString(), LogMessageType.Error);
+            }
+        }
 
         private void LastPricesPoller()
         {
@@ -3417,8 +5521,27 @@ namespace OsEngine.Market.Servers.TInvest
             {
                 try
                 {
-                    if (ServerStatus == ServerConnectStatus.Disconnect ||
-                        _pollSubscribedSecurities.Count == 0)
+                    if (ServerStatus == ServerConnectStatus.Disconnect)
+                    {
+                        Thread.Sleep(1000);
+                        continue;
+                    }
+
+                    // Один lock: снапшот под ним; сетевые вызовы (isTodayATradingDayForSecurity, GetLastPrices) вне лока
+                    List<Security> snapshot;
+                    lock (_pollLocker)
+                    {
+                        if (_pollSubscribedSecurities.Count == 0)
+                        {
+                            snapshot = null;
+                        }
+                        else
+                        {
+                            snapshot = new List<Security>(_pollSubscribedSecurities);
+                        }
+                    }
+
+                    if (snapshot == null)
                     {
                         Thread.Sleep(1000);
                         continue;
@@ -3428,17 +5551,13 @@ namespace OsEngine.Market.Servers.TInvest
 
                     if (_filterOutDealerData)
                     {
-                        if (_pollSubscribedSecurities.Count == 0)
-                        {
-                            continue;
-                        }
-                        if (isTodayATradingDayForSecurity(_pollSubscribedSecurities[0]) == false)
+                        if (isTodayATradingDayForSecurity(snapshot[0]) == false)
                             continue;
                     }
                     //var watch = System.Diagnostics.Stopwatch.StartNew();
                     //SendLogMessage($"Polling for {_pollSubscribedSecurities.Count} securities.", LogMessageType.System);
 
-                    UpdateLastPrices(_pollSubscribedSecurities);
+                    UpdateLastPrices(snapshot);
 
                     //watch.Stop();
                     //SendLogMessage($"Polling for {_pollSubscribedSecurities.Count} securities completed in {watch.ElapsedMilliseconds} ms.", LogMessageType.System);
@@ -3475,7 +5594,11 @@ namespace OsEngine.Market.Servers.TInvest
                 }
             }
 
-            GetLastPrices(instrumentIds);
+            // пустой список запрашивать нельзя: API вернёт цены по ВСЕМ инструментам
+            if (instrumentIds.Count > 0)
+            {
+                GetLastPrices(instrumentIds);
+            }
         }
 
         private void GetLastPrices(List<string> instrumentIds)
@@ -3488,7 +5611,7 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     InstrumentId = { instrumentIds },
                     LastPriceType = _filterOutDealerData ? LastPriceType.LastPriceExchange : LastPriceType.LastPriceUnspecified
-                }, _gRpcMetadata);
+                }, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
             }
             catch (RpcException ex)
             {
@@ -3669,8 +5792,30 @@ namespace OsEngine.Market.Servers.TInvest
 
                         if (TryReconnectPortfolioStream() == true)
                         {
+                            _portfolioReconnectFails = 0;
                             SendLogMessage(OsLocalization.Market.Label295 + "\nPortfolio", LogMessageType.System);
                             Thread.Sleep(1000);
+                            continue;
+                        }
+
+                        _portfolioReconnectFails++;
+
+                        if (_portfolioReconnectFails >= 3)
+                        {
+                            // мягкий реконнект не выходит - проверяем, жив ли сам канал
+                            _portfolioReconnectFails = 0;
+
+                            if (IsChannelAlive() == true)
+                            {
+                                // канал жив, мёртв только стрим - ждём и пробуем снова
+                                SendLogMessage("Stream reconnect deferred. Portfolio stream", LogMessageType.System);
+                                Thread.Sleep(10000);
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            Thread.Sleep(10000);
                             continue;
                         }
                     }
@@ -3681,10 +5826,29 @@ namespace OsEngine.Market.Servers.TInvest
                         SendLogMessage(OsLocalization.Market.Label294 + "\nPortfolio\n" + message, LogMessageType.System);
                         SendMessageOnReconnectInErrorLog();
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                     Thread.Sleep(5000);
                 }
+            }
+        }
+
+        private int _portfolioReconnectFails = 0;
+
+        private int _positionsReconnectFails = 0;
+
+        // проверка живости канала дешёвым unary-вызовом:
+        // стрим мёртв != канал мёртв
+        private bool IsChannelAlive()
+        {
+            try
+            {
+                _usersClient.GetAccounts(new GetAccountsRequest(), _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -3737,131 +5901,91 @@ namespace OsEngine.Market.Servers.TInvest
 
                     if (positionsResponse.Position != null)
                     {
-
-                        PositionData posData = positionsResponse.Position;
-                        Portfolio portf = _myPortfolios.Find((p) => p.Number == posData.AccountId);
-
-                        if (portf == null)
+                        lock (_portfolioDataLocker)
                         {
-                            continue;
-                        }
 
-                        for (int i = 0; i < posData.Securities.Count; i++)
-                        {
-                            PositionsSecurities pos = posData.Securities[i];
+                            PositionData posData = positionsResponse.Position;
+                            Portfolio portf = _myPortfolios.Find((p) => p.Number == posData.AccountId);
 
-                            InstrumentRequest instrumentRequest = new InstrumentRequest();
-                            instrumentRequest.Id = pos.InstrumentUid;
-                            instrumentRequest.IdType = InstrumentIdType.Uid;
-
-                            InstrumentResponse instrument = null;
-
-                            try
+                            if (portf == null)
                             {
-                                _rateGateInstruments.WaitToProceed();
-                                instrument = _instrumentsClient.GetInstrumentBy(instrumentRequest, _gRpcMetadata);
-                            }
-                            catch (RpcException ex)
-                            {
-                                string message = GetGRPCErrorMessage(ex);
-                                SendLogMessage($"Error getting instrument data. Info: {message}", LogMessageType.System);
-                            }
-                            catch (Exception ex)
-                            {
-                                SendLogMessage("Error getting instrument data for " + pos.Figi + " " + ex.ToString(), LogMessageType.System);
+                                continue;
                             }
 
-                            PositionOnBoard newPos = new PositionOnBoard();
-
-                            newPos.PortfolioName = portf.Number;
-                            newPos.ValueCurrent = pos.Balance / instrument.Instrument.Lot;
-                            newPos.ValueBlocked = pos.Blocked / instrument.Instrument.Lot;
-
-                            if (newPos.ValueBlocked != 0)
+                            for (int i = 0; i < posData.Securities.Count; i++)
                             {
-                                newPos.ValueCurrent += newPos.ValueBlocked;
+                                PositionsSecurities pos = posData.Securities[i];
+
+                                Security posSecurity = GetSecurityByUidOrApi(pos.InstrumentUid);
+
+                                if (posSecurity == null)
+                                {
+                                    continue;
+                                }
+
+                                PositionOnBoard newPos = new PositionOnBoard();
+
+                                newPos.PortfolioName = portf.Number;
+                                newPos.ValueCurrent = pos.Balance / posSecurity.Lot;
+                                newPos.ValueBlocked = pos.Blocked / posSecurity.Lot;
+
+                                if (newPos.ValueBlocked != 0)
+                                {
+                                    newPos.ValueCurrent += newPos.ValueBlocked;
+                                }
+
+                                newPos.SecurityNameCode = posSecurity.Name;
+                                newPos.SecurityNameClass = posSecurity.NameClass;
+
+                                portf.SetNewPosition(newPos);
                             }
 
-                            newPos.SecurityNameCode = instrument.Instrument.Ticker;
-                            newPos.SecurityNameClass = GetClassName(instrument.Instrument);
-
-                            portf.SetNewPosition(newPos);
-                        }
-
-                        for (int i = 0; i < posData.Futures.Count; i++)
-                        {
-                            PositionsFutures pos = posData.Futures[i];
-
-                            InstrumentRequest instrumentRequest = new InstrumentRequest();
-                            instrumentRequest.Id = pos.InstrumentUid;
-                            instrumentRequest.IdType = InstrumentIdType.Uid;
-                            InstrumentResponse instrument = null;
-
-                            try
+                            for (int i = 0; i < posData.Futures.Count; i++)
                             {
-                                _rateGateInstruments.WaitToProceed();
-                                instrument = _instrumentsClient.GetInstrumentBy(instrumentRequest, _gRpcMetadata);
-                            }
-                            catch (RpcException ex)
-                            {
-                                string message = GetGRPCErrorMessage(ex);
-                                SendLogMessage($"Error getting instrument data. Info: {message}", LogMessageType.System);
-                            }
-                            catch (Exception ex)
-                            {
-                                SendLogMessage("Error getting instrument data for " + pos.Figi + " " + ex.ToString(), LogMessageType.System);
+                                PositionsFutures pos = posData.Futures[i];
+
+                                Security posSecurity = GetSecurityByUidOrApi(pos.InstrumentUid);
+
+                                if (posSecurity == null)
+                                {
+                                    continue;
+                                }
+
+                                PositionOnBoard newPos = new PositionOnBoard();
+
+                                newPos.PortfolioName = portf.Number;
+                                newPos.ValueCurrent = pos.Balance / posSecurity.Lot;
+                                newPos.ValueBlocked = pos.Blocked / posSecurity.Lot;
+                                newPos.SecurityNameCode = posSecurity.Name;
+                                newPos.SecurityNameClass = posSecurity.NameClass;
+
+                                portf.SetNewPosition(newPos);
+
                             }
 
-                            PositionOnBoard newPos = new PositionOnBoard();
-
-                            newPos.PortfolioName = portf.Number;
-                            newPos.ValueCurrent = pos.Balance / instrument.Instrument.Lot;
-                            newPos.ValueBlocked = pos.Blocked / instrument.Instrument.Lot;
-                            newPos.SecurityNameCode = instrument.Instrument.Ticker;
-                            newPos.SecurityNameClass = GetClassName(instrument.Instrument);
-
-                            portf.SetNewPosition(newPos);
-
-                        }
-
-                        for (int i = 0; i < posData.Options.Count; i++)
-                        {
-                            PositionsOptions pos = posData.Options[i];
-
-                            InstrumentRequest instrumentRequest = new InstrumentRequest();
-                            instrumentRequest.Id = pos.InstrumentUid;
-                            instrumentRequest.IdType = InstrumentIdType.Uid;
-                            InstrumentResponse instrument = null;
-
-                            try
+                            for (int i = 0; i < posData.Options.Count; i++)
                             {
-                                _rateGateInstruments.WaitToProceed();
-                                instrument = _instrumentsClient.GetInstrumentBy(instrumentRequest, _gRpcMetadata);
-                            }
-                            catch (RpcException ex)
-                            {
-                                string message = GetGRPCErrorMessage(ex);
-                                SendLogMessage($"Error getting instrument data. Info: {message}", LogMessageType.System);
-                            }
-                            catch (Exception ex)
-                            {
-                                SendLogMessage("Error getting instrument data for " + pos.InstrumentUid + " " + ex.ToString(), LogMessageType.System);
+                                PositionsOptions pos = posData.Options[i];
+
+                                Security posSecurity = GetSecurityByUidOrApi(pos.InstrumentUid);
+
+                                if (posSecurity == null)
+                                {
+                                    continue;
+                                }
+
+                                PositionOnBoard newPos = new PositionOnBoard();
+
+                                newPos.PortfolioName = portf.Number;
+                                newPos.ValueCurrent = pos.Balance / posSecurity.Lot;
+                                newPos.ValueBlocked = pos.Blocked / posSecurity.Lot;
+                                newPos.SecurityNameCode = posSecurity.Name;
+                                newPos.SecurityNameClass = posSecurity.NameClass;
+
+                                portf.SetNewPosition(newPos);
                             }
 
-                            PositionOnBoard newPos = new PositionOnBoard();
-
-                            newPos.PortfolioName = portf.Number;
-                            newPos.ValueCurrent = pos.Balance / instrument.Instrument.Lot;
-                            newPos.ValueBlocked = pos.Blocked / instrument.Instrument.Lot;
-                            newPos.SecurityNameCode = instrument.Instrument.Ticker;
-                            newPos.SecurityNameClass = GetClassName(instrument.Instrument);
-
-                            portf.SetNewPosition(newPos);
-                        }
-
-                        if (PortfolioEvent != null)
-                        {
-                            PortfolioEvent(_myPortfolios);
+                            PortfolioEvent?.Invoke(CreatePortfoliosSnapshot());
                         }
                     }
                 }
@@ -3885,8 +6009,30 @@ namespace OsEngine.Market.Servers.TInvest
 
                         if (TryReconnectPositionsStream() == true)
                         {
+                            _positionsReconnectFails = 0;
                             SendLogMessage(OsLocalization.Market.Label295 + "\nPositions", LogMessageType.System);
                             Thread.Sleep(1000);
+                            continue;
+                        }
+
+                        _positionsReconnectFails++;
+
+                        if (_positionsReconnectFails >= 3)
+                        {
+                            // мягкий реконнект не выходит - проверяем, жив ли сам канал
+                            _positionsReconnectFails = 0;
+
+                            if (IsChannelAlive() == true)
+                            {
+                                // канал жив, мёртв только стрим - ждём и пробуем снова
+                                SendLogMessage("Stream reconnect deferred. Positions stream", LogMessageType.System);
+                                Thread.Sleep(10000);
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            Thread.Sleep(10000);
                             continue;
                         }
                     }
@@ -3897,7 +6043,7 @@ namespace OsEngine.Market.Servers.TInvest
                         SendLogMessage(OsLocalization.Market.Label294 + "\nPositions\n" + message, LogMessageType.System);
                         SendMessageOnReconnectInErrorLog();
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                     Thread.Sleep(5000);
                 }
@@ -3945,6 +6091,16 @@ namespace OsEngine.Market.Servers.TInvest
 
                     _lastMyOrderStateDataTime = DateTime.UtcNow;
 
+                    // Only live traffic proves stream health: reset the death counter and the episode flag
+                    if (_ordersStreamReconnectFails != 0 || _ordersReconnectLossCounted == true)
+                    {
+                        lock (_ordersStreamReconnectLocker)
+                        {
+                            _ordersStreamReconnectFails = 0;
+                            _ordersReconnectLossCounted = false;
+                        }
+                    }
+
                     if (orderStateResponse.Ping != null)
                     {
                         Thread.Sleep(1);
@@ -3953,6 +6109,8 @@ namespace OsEngine.Market.Servers.TInvest
 
                     if (orderStateResponse.OrderState != null)
                     {
+                        NoteOrderFound(orderStateResponse.OrderState.OrderId); // событие по номеру из стрима: заявка жива на бирже, сброс счётчика
+
                         Security security = GetSecurityByIdFast(orderStateResponse.OrderState.InstrumentUid);
                         OrderStateStreamResponse.Types.OrderState state = orderStateResponse.OrderState;
 
@@ -4010,8 +6168,8 @@ namespace OsEngine.Market.Servers.TInvest
                             }
                             else
                             {
-                                // Fallback to potentially incorrect price and log an error
-                                order.Price = GetValue(state.OrderPrice) / security.PriceStepCost * security.PriceStep;
+                                // цена в стриме приходит в пунктах - берём как есть
+                                order.Price = GetValue(state.OrderPrice);
                                 SendLogMessage($"Could not find original price for order request ID {state.OrderRequestId}. Using price from broker.", LogMessageType.System);
                             }
                         }
@@ -4022,9 +6180,20 @@ namespace OsEngine.Market.Servers.TInvest
                         order.TimeCallBack = state.CreatedAt?.ToDateTime() != null ? TimeZoneInfo.ConvertTimeFromUtc(state.CreatedAt.ToDateTime(), _mskTimeZone) : TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _mskTimeZone);// convert to MSK
                         order.SecurityClassCode = security.NameClass;
 
+                        bool skipOrderEvent = false;
+
                         if (state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusUnspecified)
-                        {
-                            order.State = OrderStateType.None;
+                        {   // UNSPECIFIED — гонка постинга, не состояние: классифицируем по стадиям,
+                            // не классифицируется — None в ядро не испускаем (Invoke закрыт guard'ом ниже)
+                            if (TryClassifyUnspecified(state.LotsExecuted, state.LotsRequested, out OrderStateType classifiedState))
+                            {
+                                order.State = classifiedState;
+                            }
+                            else
+                            {
+                                order.State = OrderStateType.None;
+                                skipOrderEvent = true;
+                            }
                         }
                         else if (state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusFill)
                         {
@@ -4034,6 +6203,8 @@ namespace OsEngine.Market.Servers.TInvest
                                  OrderExecutionReportStatus.ExecutionReportStatusRejected)
                         {
                             order.State = OrderStateType.Fail;
+
+                            SendLogMessage($"Order rejected. Security: {order.SecurityNameCode}, NumberUser: {order.NumberUser}, NumberMarket: {order.NumberMarket}, Side: {order.Side}, Volume: {order.Volume}, Price: {order.Price}, Cause: {state.StatusInfo}", LogMessageType.Error);
                         }
                         else if (state.ExecutionReportStatus ==
                                  OrderExecutionReportStatus.ExecutionReportStatusCancelled)
@@ -4057,12 +6228,30 @@ namespace OsEngine.Market.Servers.TInvest
                             }
                         }
 
+                        // BUG-0802/bug-0801: событие с не подтверждённым по форме биржевым id не применяем
+                        // ни к какому состоянию, кроме None (его гасит AServer). Пустой/pseudo-id — skip без
+                        // терминальной чистки _orderNumbers: маппинг держим до подтверждённого события, хаб
+                        // доверит статус missed-check'ом. Ложный терминал опаснее пропуска (пропуск долечивается)
+                        // Re-poll по REST после skip НЕ внедрён сознательно: запрос по request-id семантически
+                        // возможен (OrderIdType.ORDER_ID_TYPE_REQUEST в proto), но отвергнут по цене: GetOrderState
+                        // — unary через общий rate-gate, блокирует читалку стрима до дедлайна 15 с, REQUEST-режим
+                        // живым прогоном не валидирован. Штатный missed-check хаба (AServerOrdersHub, ~5-25 с)
+                        // долечивает состояние дешевле — на нём и стоим
+                        if ((order.State == OrderStateType.Active || order.State == OrderStateType.Partial
+                             || order.State == OrderStateType.Done || order.State == OrderStateType.Fail
+                             || order.State == OrderStateType.Cancel)
+                            && IsBrokerOrderIdConfirmed(state.OrderId) == false)
+                        {
+                            SendLogMessage($"DIAG|b0802 site=stream. Stream event with unconfirmed order id, skipped: NumberUser: {order.NumberUser}, status: {state.ExecutionReportStatus}, orderId: {state.OrderId}", LogMessageType.System);
+                            continue;
+                        }
+
                         /* SendLogMessage("New order state. Security: " + order.SecurityNameCode
                              + "\n NumberUser: " + order.NumberUser
                              + "\n State: " + order.State
                              + "\n NumberMarket: " + order.NumberMarket, LogMessageType.System);*/
 
-                        if (IsCancelOrderInClearing(order))
+                        if (IsCancelOrderInClearing(order, state))
                         {   // это у нас отзыв ордера в клиринг вечерний. Фьючерсная площадка
                             // после этого ордера должны будут восстановиться
                             /* SendLogMessage("Ордер пропущен в клиринг. Security: " + order.SecurityNameCode
@@ -4076,6 +6265,11 @@ namespace OsEngine.Market.Servers.TInvest
                             order.State == OrderStateType.Cancel)
                         {
                             _orderPrices.TryRemove(state.OrderRequestId, out _);
+                            lock (_orderNumbersLocker)
+                            {
+                                _orderNumbers.Remove(state.OrderRequestId);
+                                _orderNumberAddedUtc.TryRemove(state.OrderRequestId, out _);
+                            }
                         }
 
                         if (orderStateResponse.OrderState.Trades != null)
@@ -4095,12 +6289,12 @@ namespace OsEngine.Market.Servers.TInvest
                                     trade.Price = trade.Price * (security.NominalCurrent / 100);
                                 }
 
-                                trade.Volume = orderTrade.Quantity / security.Lot;
+                                trade.Volume = orderTrade.Quantity / GetLotSizeForTrade(state, security);
                                 trade.NumberOrderParent = order.NumberMarket;
                                 trade.NumberTrade = orderTrade.TradeId;
                                 trade.Time = TimeZoneInfo.ConvertTimeFromUtc(orderTrade.DateTime.ToDateTime(), _mskTimeZone); // convert to MSK
 
-                                if (trade.Time == DateTime.Parse("01.01.1970 03:00:00"))
+                                if (trade.Time == new DateTime(1970, 1, 1, 3, 0, 0))
                                 {
                                     DateTime tTime = orderTrade.DateTime.ToDateTime();
                                     SendLogMessage($"TInvest sent trade with time == {tTime} for trade Id {orderTrade.TradeId}", LogMessageType.System);
@@ -4118,7 +6312,10 @@ namespace OsEngine.Market.Servers.TInvest
 
                         LogOrderInFullLog(order);
 
-                        MyOrderEvent?.Invoke(order);
+                        if (!skipOrderEvent)
+                        {   // неклассифицируемый UNSPECIFIED: None в ядро не идёт — ложная Error «Order in state None» не рождается
+                            MyOrderEvent?.Invoke(order);
+                        }
                     }
 
                     if (orderStateResponse.StopOrderState != null)
@@ -4142,20 +6339,49 @@ namespace OsEngine.Market.Servers.TInvest
 
                     if (message.Contains("limit") == false)
                     {
+                        // Our Cancelled/ObjectDisposed means planned Dispose during reconnect, not stream death
+                        bool plannedTeardown =
+                            exception is OperationCanceledException
+                            || exception is ObjectDisposedException
+                            || (exception is RpcException rpcExOrders && rpcExOrders.StatusCode == StatusCode.Cancelled);
+
+                        // Late death (stale checkpoint) is counted in this bucket; the watchdog bucket takes early deaths
+                        if (plannedTeardown == false)
+                        {
+                            lock (_ordersStreamReconnectLocker)
+                            {
+                                // One death owns one bucket: the flag holds the episode until the next checkpoint
+                                if ((_ordersReconnectedUtc == DateTime.MinValue
+                                        || DateTime.UtcNow - _ordersReconnectedUtc > TimeSpan.FromSeconds(30))
+                                    && _ordersReconnectLossCounted == false)
+                                {
+                                    _ordersStreamReconnectFails++;
+                                    _ordersReconnectLossCounted = true;
+                                }
+                            }
+                        }
+
                         // пробуем восстановить поток без перезапуска коннектора
 
                         if (TryReconnectOrdersStream() == true)
                         {
+                            // Mirror the watchdog success site: a stale timestamp would fake a new loss on the next pass
+                            _lastMyOrderStateDataTime = DateTime.UtcNow;
+                            lock (_ordersStreamReconnectLocker)
+                            {
+                                _ordersReconnectLossCounted = false;
+                            }
                             SendLogMessage(OsLocalization.Market.Label295 + "\nOrders", LogMessageType.System);
 
-                            if (ForceCheckOrdersAfterReconnectEvent != null)
-                            {
-                                ForceCheckOrdersAfterReconnectEvent();
-                            }
+                            ForceCheckOrdersAfterReconnectEvent?.Invoke();
 
                             Thread.Sleep(1000);
                             continue;
                         }
+
+                        // Escalation to full disconnect belongs to the watchdog; the reader keeps its own retry rhythm
+                        Thread.Sleep(10000);
+                        continue;
                     }
 
                     // need to reconnect everything
@@ -4164,7 +6390,7 @@ namespace OsEngine.Market.Servers.TInvest
                         SendLogMessage(OsLocalization.Market.Label294 + "\nOrders\n" + message, LogMessageType.System);
                         SendMessageOnReconnectInErrorLog();
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                     Thread.Sleep(5000);
                 }
@@ -4189,14 +6415,24 @@ namespace OsEngine.Market.Servers.TInvest
             }
         }
 
-        private bool IsCancelOrderInClearing(Order order)
+        private DateTime _lastClearingCancelLog;
+
+        // скрываем от движка только отмену биржей в окне вечернего клиринга (фьючерсы MOEX).
+        // Клиентские отмены (ByClient) и любые отмены вне окна проходят всегда
+        private bool IsCancelOrderInClearing(Order order, OrderStateStreamResponse.Types.OrderState state)
         {
             if (order.State != OrderStateType.Cancel)
             {
                 return false;
             }
 
-            DateTime time = DateTime.Now.ToUniversalTime().AddHours(3);
+            // причина известна и это не биржа - обычная отмена
+            if (state.StatusInfo != OrderStateStreamResponse.Types.StatusCauseInfo.CauseCancelledByExchange)
+            {
+                return false;
+            }
+
+            DateTime time = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _mskTimeZone);
 
             if (time.DayOfWeek == DayOfWeek.Sunday
                 || time.DayOfWeek == DayOfWeek.Saturday)
@@ -4204,18 +6440,23 @@ namespace OsEngine.Market.Servers.TInvest
                 return false;
             }
 
-            if (time.Hour == 18
-                && time.Minute >= 50)
+            bool inClearingWindow =
+                (time.Hour == 18 && time.Minute >= 50)
+                || (time.Hour == 19 && time.Minute < 4);
+
+            if (inClearingWindow == false)
             {
-                return true;
-            }
-            else if (time.Hour == 19
-                && time.Minute < 4)
-            {
-                return true;
+                return false;
             }
 
-            return false;
+            if (_lastClearingCancelLog.AddMinutes(1) < DateTime.Now)
+            {
+                _lastClearingCancelLog = DateTime.Now;
+                SendLogMessage("Order cancelled by exchange in evening clearing window, hidden from engine: "
+                    + order.SecurityNameCode + " " + order.NumberMarket, LogMessageType.System);
+            }
+
+            return true;
         }
 
         private DateTime _lastErrorMessageOnReconnectTime;
@@ -4304,8 +6545,9 @@ namespace OsEngine.Market.Servers.TInvest
                             order.StopPrice = activeOrder.StopPrice;
                         }
 
-                        if (order.State != OrderStateType.Active)
-                        {
+                        if (order.State != OrderStateType.Active
+                            && state.Status != StopOrderStatusOption.StopOrderStatusUnspecified)
+                        {   // StopOrderStatusUnspecified — unset-поле стрима, не состояние. Живой стоп не вытесняем
                             _activeStopOrders.Remove(activeOrder);
                         }
                     }
@@ -4329,9 +6571,66 @@ namespace OsEngine.Market.Servers.TInvest
                     return;
                 }
 
+                if (state.Status == StopOrderStatusOption.StopOrderStatusUnspecified)
+                {   // StopOrderStatusUnspecified — unset-поле, не состояние. Фиксируем и пропускаем
+                    LogOrderInFullLog(order, "StopOrderState UNSPECIFIED — skip (transient)");
+                    return;
+                }
+
+                if (order.State == OrderStateType.Cancel
+                    && state.Status != StopOrderStatusOption.StopOrderStatusExecuted)
+                {   // отзыв/истечение терминальны и без порождения заявки, маппинг больше не нужен
+                    lock (_orderNumbersLocker)
+                    {
+                        _stopOrderNumbers.Remove(state.StopOrderId);
+                    }
+                }
+
                 if (state.Status == StopOrderStatusOption.StopOrderStatusExecuted)
                 {
-                    StopOrder stopFromServer = GetStopOrderFromServer(state.AccountId, state.StopOrderId);
+                    // исполнение стопа требует REST-дозапросов (ExchangeOrderId, ActivationDateTime, сделки) -
+                    // уводим в отдельный поток, чтобы не блокировать чтение стрима ордеров
+                    _stopOrderExecutions.Enqueue(new StopOrderExecution(order, state.AccountId, state.StopOrderId));
+                    return;
+                }
+
+                LogOrderInFullLog(order, "OrderStateMessageReader");
+
+                MyOrderEvent?.Invoke(order);
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage("Error processing stop order state from stream. " + ex.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private ConcurrentQueue<StopOrderExecution> _stopOrderExecutions = new ConcurrentQueue<StopOrderExecution>();
+
+        private void StopOrderExecutionsReader()
+        {
+            Thread.Sleep(1000);
+
+            while (true)
+            {
+                try
+                {
+                    if (_stopOrderExecutions.IsEmpty)
+                    {
+                        Thread.Sleep(10);
+                        continue;
+                    }
+
+                    StopOrderExecution execution = null;
+                    _stopOrderExecutions.TryDequeue(out execution);
+
+                    if (execution == null)
+                    {
+                        continue;
+                    }
+
+                    Order order = execution.Order;
+
+                    StopOrder stopFromServer = GetStopOrderFromServer(execution.AccountId, execution.StopOrderId);
 
                     if (stopFromServer != null)
                     {
@@ -4347,15 +6646,16 @@ namespace OsEngine.Market.Servers.TInvest
 
                         ProcessStopOrderTrades(order, stopFromServer, "OrderStateMessageReader");
                     }
+
+                    LogOrderInFullLog(order, "OrderStateMessageReader");
+
+                    MyOrderEvent?.Invoke(order);
                 }
-
-                LogOrderInFullLog(order, "OrderStateMessageReader");
-
-                MyOrderEvent?.Invoke(order);
-            }
-            catch (Exception ex)
-            {
-                SendLogMessage("Error processing stop order state from stream. " + ex.ToString(), LogMessageType.Error);
+                catch (Exception ex)
+                {
+                    SendLogMessage("Error processing executed stop order. " + ex.ToString(), LogMessageType.Error);
+                    Thread.Sleep(5000);
+                }
             }
         }
 
@@ -4403,6 +6703,30 @@ namespace OsEngine.Market.Servers.TInvest
             {
                 return _stopOrderNumbers.ContainsKey(stopOrderId);
             }
+        }
+
+        // UNSPECIFIED у живой заявки — transient-гонка постинга, а не состояние (BUG-0801).
+        // Правило стадий взято из pending fix/bug-0681 (85293e2b5, PR 2379 ещё не влит): до его мержа
+        // GetOrderStatusWithTrades на poll-пути ещё возвращает None по UNSPECIFIED; после мержа правила совпадут.
+        // false = классификация невозможна (exec<=0): вызывающий держит своё состояние, None не испускает.
+        private static bool TryClassifyUnspecified(long lotsExecuted, long lotsRequested, out OrderStateType state)
+        {
+            if (lotsExecuted > 0)
+            {
+                if (lotsExecuted == lotsRequested)
+                {
+                    state = OrderStateType.Done;
+                    return true;
+                }
+
+                state = lotsRequested > 0
+                    ? OrderStateType.Partial
+                    : OrderStateType.Active;
+                return true;
+            }
+
+            state = OrderStateType.None;
+            return false;
         }
 
         private OrderStateType GetStateFromExecutionReportStatus(OrderExecutionReportStatus status, bool hasCompletionTime)
@@ -4472,7 +6796,8 @@ namespace OsEngine.Market.Servers.TInvest
 
                 if (order.TypeOrder == OrderPriceType.Limit)
                 {
-                    order.Price = GetValue(state.OrderPrice) / security.PriceStepCost * security.PriceStep;
+                    // цена в стриме приходит в пунктах - берём как есть
+                    order.Price = GetValue(state.OrderPrice);
                 }
                 else
                 {
@@ -4488,6 +6813,22 @@ namespace OsEngine.Market.Servers.TInvest
 
                 order.State = GetStateFromExecutionReportStatus(state.ExecutionReportStatus, state.CompletionTime != null);
 
+                bool skipOrderEvent = false;
+
+                if (order.State == OrderStateType.None
+                    && state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusUnspecified)
+                {   // sentinel None из helper'а + UNSPECIFIED: классифицируем по стадиям;
+                    // не классифицируется — событие не испускаем, трейды и терминальная чистка ниже идут как шли
+                    if (TryClassifyUnspecified(state.LotsExecuted, state.LotsRequested, out OrderStateType classifiedState))
+                    {
+                        order.State = classifiedState;
+                    }
+                    else
+                    {
+                        skipOrderEvent = true;
+                    }
+                }
+
                 if (order.State == OrderStateType.Active
                     && order.TypeOrder == OrderPriceType.Limit
                     && order.Price == 0)
@@ -4495,17 +6836,30 @@ namespace OsEngine.Market.Servers.TInvest
                     return; // ignore such status
                 }
 
-                if (IsCancelOrderInClearing(order))
+                if (IsCancelOrderInClearing(order, state))
                 {   // это у нас отзыв ордера в клиринг вечерний. Фьючерсная площадка
                     return;
                 }
 
                 LogOrderInFullLog(order, "StopChildOrder");
 
-                MyOrderEvent?.Invoke(order);
+                if (!skipOrderEvent)
+                {
+                    MyOrderEvent?.Invoke(order);
+                }
 
                 // трейды дочерней заявки
                 ProcessStopOrderChildOrderTrades(state, security);
+
+                if (order.State == OrderStateType.Done
+                    || order.State == OrderStateType.Cancel
+                    || order.State == OrderStateType.Fail)
+                {   // стоп отработал и дочерняя заявка завершилась, пара больше не нужна
+                    lock (_orderNumbersLocker)
+                    {
+                        _stopOrderNumbers.Remove(state.TradeOrderId);
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -4539,12 +6893,12 @@ namespace OsEngine.Market.Servers.TInvest
                         trade.Price = trade.Price * (security.NominalCurrent / 100);
                     }
 
-                    trade.Volume = orderTrade.Quantity / security.Lot;
+                    trade.Volume = orderTrade.Quantity / GetLotSizeForTrade(state, security);
                     trade.NumberOrderParent = state.OrderId; // привязываем к дочерней биржевой заявке, а не к стоп-ордеру
                     trade.NumberTrade = orderTrade.TradeId;
                     trade.Time = TimeZoneInfo.ConvertTimeFromUtc(orderTrade.DateTime.ToDateTime(), _mskTimeZone); // convert to MSK
 
-                    if (trade.Time == DateTime.Parse("01.01.1970 03:00:00"))
+                    if (trade.Time == new DateTime(1970, 1, 1, 3, 0, 0))
                     {
                         trade.Time = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _mskTimeZone); // fix trade time
                     }
@@ -4595,7 +6949,7 @@ namespace OsEngine.Market.Servers.TInvest
                 stateRequest.OrderId = stopFromServer.ExchangeOrderId;
                 stateRequest.AccountId = order.PortfolioNumber;
 
-                OrderState state = _ordersClient.GetOrderState(stateRequest, _gRpcMetadata);
+                OrderState state = _ordersClient.GetOrderState(stateRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
 
                 if (state == null)
                 {
@@ -4630,9 +6984,28 @@ namespace OsEngine.Market.Servers.TInvest
 
                 childOrder.State = GetStateFromExecutionReportStatus(state.ExecutionReportStatus, false);
 
+                bool skipOrderEvent = false;
+
+                if (childOrder.State == OrderStateType.None
+                    && state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusUnspecified)
+                {   // sentinel None из helper'а + UNSPECIFIED из refetch'а дочерней: классифицируем по стадиям,
+                    // не классифицируется — событие пропускаем, обработку Stages/trades ниже не ломаем
+                    if (TryClassifyUnspecified(state.LotsExecuted, state.LotsRequested, out OrderStateType classifiedState))
+                    {
+                        childOrder.State = classifiedState;
+                    }
+                    else
+                    {
+                        skipOrderEvent = true;
+                    }
+                }
+
                 LogOrderInFullLog(childOrder, source);
 
-                MyOrderEvent?.Invoke(childOrder);
+                if (!skipOrderEvent)
+                {
+                    MyOrderEvent?.Invoke(childOrder);
+                }
 
                 if (state.Stages == null
                     || state.Stages.Count == 0)
@@ -4655,9 +7028,8 @@ namespace OsEngine.Market.Servers.TInvest
                         trade.Price = trade.Price * (security.NominalCurrent / 100);
                     }
 
-                    decimal lot = security.Lot > 0 ? security.Lot : 1;
-
-                    trade.Volume = stage.Quantity / lot;
+                    // OrderStage.quantity по контракту API уже в лотах - не делим
+                    trade.Volume = stage.Quantity;
                     trade.NumberOrderParent = stopFromServer.ExchangeOrderId; // привязываем к дочерней биржевой заявке
                     trade.NumberTrade = stage.TradeId;
                     trade.Time = TimeZoneInfo.ConvertTimeFromUtc(stage.ExecutionTime.ToDateTime(), _mskTimeZone);// convert to MSK
@@ -4685,13 +7057,31 @@ namespace OsEngine.Market.Servers.TInvest
         #region 9 Trade
 
         private RateGate _rateGateOrders = new RateGate(98, TimeSpan.FromMinutes(1)); // https://russianinvestments.github.io/investAPI/limits/
-        private string _rageGateOrdersLocker = "_rageGateOrdersLocker";
+        private readonly object _rageGateOrdersLocker = new object();
 
-        private RateGate _rateGatePostOrders = new RateGate(500, TimeSpan.FromMinutes(1));
-        private string _rageGatePostOrdersLocker = "_rageGatePostOrdersLocker";
+        // Метод postOrder: лимит 300 запр/мин. Держим 290 с запасом
+        private RateGate _rateGatePostOrders = new RateGate(290, TimeSpan.FromMinutes(1));
+        private readonly object _rageGatePostOrdersLocker = new object();
 
         // Сервис стоп-ордеров: лимит 50 запр/мин суммарно по всем методам и счетам. Держим 45 с запасом
         private RateGate _rateGateStopOrders = new RateGate(45, TimeSpan.FromMinutes(1));
+
+        // единая точка отказа по заявке: статус Fail + событие, чтобы робот не ждал её вечно.
+        // Текст ошибки прикладываем к самой заявке (Comment) - роботам не нужно
+        // искать причину в общем логе коннектора
+        private void CreateOrderFail(Order order, string brokerMessage = null)
+        {
+            if (string.IsNullOrEmpty(brokerMessage) == false)
+            {
+                order.Comment = brokerMessage;
+            }
+
+            order.State = OrderStateType.Fail;
+
+            LogOrderInFullLog(order);
+
+            MyOrderEvent?.Invoke(order);
+        }
 
         public void SendOrder(Order order)
         {
@@ -4714,13 +7104,38 @@ namespace OsEngine.Market.Servers.TInvest
 
                 if (security == null)
                 {
-                    security = _pollSubscribedSecurities.Find((sec) => sec.Name == order.SecurityNameCode);
+                    lock (_pollLocker)
+                    {
+                        security = _pollSubscribedSecurities.Find((sec) => sec.Name == order.SecurityNameCode);
+                    }
                 }
 
                 if (security == null)
                 {
                     security = _securities.Find((sec) =>
                     sec.Name == order.SecurityNameCode);
+                }
+
+                if (security == null)
+                {
+                    SendLogMessage(OsLocalization.Market.Label291 + "\nSecurity not found: " + order.SecurityNameCode, LogMessageType.Error);
+                    CreateOrderFail(order, "Security not found: " + order.SecurityNameCode);
+                    return;
+                }
+
+                if (order.Volume <= 0)
+                {
+                    SendLogMessage(OsLocalization.Market.Label291 + "\nVolume is zero: " + order.SecurityNameCode, LogMessageType.Error);
+                    CreateOrderFail(order, "Volume is zero: " + order.SecurityNameCode);
+                    return;
+                }
+
+                if (order.TypeOrder == OrderPriceType.Limit
+                    && order.Price == 0)
+                {
+                    SendLogMessage(OsLocalization.Market.Label291 + "\nPrice is zero: " + order.SecurityNameCode, LogMessageType.Error);
+                    CreateOrderFail(order, "Price is zero: " + order.SecurityNameCode);
+                    return;
                 }
 
                 decimal orderPrice = order.Price;
@@ -4734,11 +7149,13 @@ namespace OsEngine.Market.Servers.TInvest
                 PostOrderRequest request = new PostOrderRequest();
                 request.Direction = order.Side == Side.Buy ? OrderDirection.Buy : OrderDirection.Sell;
                 request.OrderType = order.TypeOrder == OrderPriceType.Limit ? OrderType.Limit : OrderType.Market; // еще есть BestPrice
-                request.Quantity = Convert.ToInt32(order.Volume);
+                request.Quantity = Convert.ToInt64(order.Volume);
                 request.Price = ConvertToQuotation(orderPrice);
                 request.ConfirmMarginTrade = true;
 
-                if (security.SecurityType == SecurityType.Bond) // set price type to points in case security type is bond
+                // цены облигаций (в % от номинала) и фьючерсов (в пунктах) шлём как пункты
+                if (security.SecurityType == SecurityType.Bond
+                    || security.SecurityType == SecurityType.Futures)
                 {
                     request.PriceType = PriceType.Point;
                 }
@@ -4763,9 +7180,18 @@ namespace OsEngine.Market.Servers.TInvest
                 Guid newUid = Guid.NewGuid();
                 string orderId = newUid.ToString();
 
+                int trimmedEntries = 0;
+
                 lock (_orderNumbersLocker)
                 {
+                    trimmedEntries = SweepOrderMapsUnderLock();
                     _orderNumbers.Add(orderId, order.NumberUser);
+                    _orderNumberAddedUtc[orderId] = DateTime.UtcNow;
+                }
+
+                if (trimmedEntries > 0)
+                {
+                    SendLogMessage($"Order maps trimmed: {trimmedEntries} entries older than {OrderMapEntryMaxAge.TotalHours} h removed (map over cap {OrderMapTrimThreshold})", LogMessageType.System);
                 }
 
                 _orderPrices[orderId] = order.Price;
@@ -4807,11 +7233,7 @@ namespace OsEngine.Market.Servers.TInvest
                             + ", " + OsLocalization.Market.Label303 + " " + order.Price + " " + order.Side
                             , LogMessageType.Error);
 
-                    order.State = OrderStateType.Fail;
-
-                    LogOrderInFullLog(order);
-
-                    MyOrderEvent!(order);
+                    CreateOrderFail(order, message);
 
                     return;
                 }
@@ -4819,39 +7241,55 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     SendLogMessage(OsLocalization.Market.Label291 + "\n" + exception.Message, LogMessageType.Error);
 
-                    order.State = OrderStateType.Fail;
-
-                    LogOrderInFullLog(order);
-
-                    MyOrderEvent!(order);
+                    CreateOrderFail(order, exception.Message);
 
                     return;
                 }
 
                 if (response.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusRejected)
                 {
-                    order.State = OrderStateType.Fail;
+                    // отказ в приёме заявки: причина видна только здесь - пишем Error до сворачивания в Fail
+                    SendLogMessage($"Order rejected by broker. Security: {order.SecurityNameCode}, NumberUser: {order.NumberUser}, Side: {order.Side}, Volume: {order.Volume}, Price: {order.Price}. Message: {response.Message}", LogMessageType.Error);
+
+                    // синхронный отказ терминален, маппинг больше не нужен
+                    lock (_orderNumbersLocker)
+                    {
+                        _orderNumbers.Remove(orderId);
+                        _orderNumberAddedUtc.TryRemove(orderId, out _);
+                    }
+
+                    _orderPrices.TryRemove(orderId, out _);
+
+                    CreateOrderFail(order, response.Message);
                 }
                 else
                 {
                     order.State = OrderStateType.Active;
-                    order.NumberMarket = response.OrderId;
 
-                    if (_lastMyOrderStateDataTime.AddSeconds(5) < DateTime.UtcNow)
-                    {   // Сбрасываем счётчики жизни потока принимающего статусы ордеров
-                        // если он отсох, надо чтобы через 3 секунды уже переподключался.
-                        _lastMyOrderStateDataTime = DateTime.UtcNow.AddSeconds(-177);
-                        _lastTryReconnectOrdersStream = DateTime.Now.AddMinutes(-1);
+                    // BUG-0802 G4: биржевой номер принимаем только подтверждённой формы.
+                    // Псевдо-id в этом ответе означал бы вечный mismatch на каждом рефетче
+                    // (снимок сверяется с ответом) до LostAfterActive хаба; без присваивания
+                    // NumberMarket остаётся пустым и его штатно доносит стрим-событие с
+                    // настоящим id (оно проходит форм-гейд). Формы pseudo-id — как в гейде New
+                    if (IsBrokerOrderIdConfirmed(response.OrderId))
+                    {
+                        order.NumberMarket = response.OrderId;
                     }
+                    else
+                    {
+                        SendLogMessage($"DIAG|b0802 site=post. Broker accepted order with unconfirmed order id, NumberMarket not set: NumberUser: {order.NumberUser}, orderId: {response.OrderId}", LogMessageType.System);
+                    }
+
+                    LogOrderInFullLog(order);
+
+                    MyOrderEvent?.Invoke(order);
                 }
-
-                LogOrderInFullLog(order);
-
-                MyOrderEvent!(order);
             }
             catch (Exception exception)
             {
                 SendLogMessage(OsLocalization.Market.Label291 + "\n" + exception, LogMessageType.Error);
+
+                CreateOrderFail(order, exception.Message);
             }
         }
 
@@ -4879,7 +7317,7 @@ namespace OsEngine.Market.Servers.TInvest
                         + "Пожалуйста посчитайте обеспечение и баланс. И в соответствии с этим настройте роботов. ", LogMessageType.Error);
 
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -4902,11 +7340,11 @@ namespace OsEngine.Market.Servers.TInvest
 
             PostOrderResponse response = null;
 
-            Metadata metaData = GetMetaData(order.SecurityNameCode);
+            Metadata metaData = _gRpcMetadata;
 
             try
             {
-                response = _ordersClient.PostOrder(request, metaData);
+                response = _ordersClient.PostOrder(request, metaData, deadline: DateTime.UtcNow + _unaryTimeout);
             }
             catch (RpcException ex)
             {
@@ -4914,10 +7352,15 @@ namespace OsEngine.Market.Servers.TInvest
 
                 if (message.Contains("Internal network error"))
                 {
-                    OrderStateType orderStateType = GetOrderStatus(order);
+                    OrderStateType orderStateType = GetOrderStatusWithTrades(order, true, "post_retry");
 
                     if (orderStateType == OrderStateType.None)
                     {
+                        lock (_rageGatePostOrdersLocker)
+                        {
+                            _rateGatePostOrders.WaitToProceed();
+                        }
+
                         return PostOrderPrivateLoop(request, attemptNumber, order);
                     }
                     else
@@ -4932,14 +7375,90 @@ namespace OsEngine.Market.Servers.TInvest
             return response;
         }
 
-        private Dictionary<string, TinSecuritiesData> _tSecurities = new Dictionary<string, TinSecuritiesData>();
-
-        private Metadata GetMetaData(string securityName)
+        // возврат маппинга на место после неудачной перестановки заявки
+        private void RestoreOrderMapping(string oldRequestId, int numberUser)
         {
-            return _gRpcMetadata;
+            if (oldRequestId == null)
+            {
+                return;
+            }
+
+            lock (_orderNumbersLocker)
+            {
+                if (_orderNumbers.ContainsKey(oldRequestId) == false)
+                {
+                    _orderNumbers.Add(oldRequestId, numberUser);
+                    _orderNumberAddedUtc[oldRequestId] = DateTime.UtcNow;
+                }
+            }
         }
 
+        // при быстрой серии перестановок брокер может не отменить предыдущую заявку:
+        // внутренний cancel бьёт по ещё не зарегистрированной на бирже заявке и теряется.
+        // Проверяем старый номер и добиваем его вручную. Событие Cancel по нему
+        // придёт со старым requestId, которого уже нет в мапе - стрим его проглотит
+        private void VerifyReplacedOrderIsClosed(string accountId, string oldNumberMarket)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(oldNumberMarket))
+                {
+                    return;
+                }
+
+                lock (_rageGateOrdersLocker)
+                {
+                    _rateGateOrders.WaitToProceed();
+                }
+
+                GetOrderStateRequest stateRequest = new GetOrderStateRequest();
+                stateRequest.OrderId = oldNumberMarket;
+                stateRequest.AccountId = accountId;
+
+                OrderState oldState = _ordersClient.GetOrderState(stateRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                if (oldState == null)
+                {
+                    return;
+                }
+
+                if (oldState.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusNew
+                    || oldState.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusPartiallyfill)
+                {
+                    SendLogMessage("Replaced order is still active on broker, cancelling: " + oldNumberMarket, LogMessageType.System);
+
+                    lock (_rageGateOrdersLocker)
+                    {
+                        _rateGateOrders.WaitToProceed();
+                    }
+
+                    CancelOrderRequest cancelRequest = new CancelOrderRequest();
+                    cancelRequest.OrderId = oldNumberMarket;
+                    cancelRequest.AccountId = accountId;
+
+                    _ordersClient.CancelOrder(cancelRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+                }
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage("Error verifying replaced order. " + ex.ToString(), LogMessageType.System);
+            }
+        }
+
+        // сериализация перестановок: два быстрых вызова по одной заявке
+        // не должны читать один и тот же старый биржевой номер,
+        // иначе один ReplaceOrder падает, а лишнее звено цепочки остаётся живым у брокера
+        private object _changeOrderPriceLocker = new object();
+
         public void ChangeOrderPrice(Order order, decimal newPrice)
+        {
+            lock (_changeOrderPriceLocker)
+            {
+                ChangeOrderPriceInternal(order, newPrice);
+            }
+        }
+
+        private void ChangeOrderPriceInternal(Order order, decimal newPrice)
         {
             try
             {
@@ -4954,17 +7473,19 @@ namespace OsEngine.Market.Servers.TInvest
                     return;
                 }
 
-                lock (_orderNumbersLocker)
+                if (order.State != OrderStateType.Active
+                    && order.State != OrderStateType.Partial)
                 {
-                    // remove old Uuid/NumberUser from list
-                    foreach (KeyValuePair<string, int> kvp in _orderNumbers)
-                    {
-                        if (kvp.Value == order.NumberUser)
-                        {
-                            _orderNumbers.Remove(kvp.Key);
-                            break;
-                        }
-                    }
+                    SendLogMessage("Can`t change order price because it`s not in Active state", LogMessageType.System);
+                    return;
+                }
+
+                long quantityLeft = Convert.ToInt64(order.Volume - order.VolumeExecute);
+
+                if (quantityLeft <= 0)
+                {
+                    SendLogMessage("Can`t change order price because nothing left to execute", LogMessageType.System);
+                    return;
                 }
 
                 Security security = _securities.Where(s => _securityStreamMap.ContainsKey(s.NameId)).FirstOrDefault((sec) =>
@@ -4972,7 +7493,10 @@ namespace OsEngine.Market.Servers.TInvest
 
                 if (security == null)
                 {
-                    security = _pollSubscribedSecurities.Find((sec) => sec.Name == order.SecurityNameCode);
+                    lock (_pollLocker)
+                    {
+                        security = _pollSubscribedSecurities.Find((sec) => sec.Name == order.SecurityNameCode);
+                    }
                 }
 
                 if (security == null)
@@ -4981,57 +7505,92 @@ namespace OsEngine.Market.Servers.TInvest
                     sec.Name == order.SecurityNameCode);
                 }
 
+                if (security == null)
+                {
+                    SendLogMessage("ChangeOrderPrice. Security not found: " + order.SecurityNameCode, LogMessageType.Error);
+                    return;
+                }
+
+                // ReplaceOrder у брокера неатомарен: сначала отменяет старую заявку,
+                // потом выставляет новую. Цену за пределами лимитов отсекаем локально,
+                // не трогая заявку на бирже
+                if (security.PriceLimitHigh > 0
+                    && newPrice > security.PriceLimitHigh)
+                {
+                    SendLogMessage("ChangeOrderPrice rejected locally. Price above limit: " + newPrice + " > " + security.PriceLimitHigh, LogMessageType.System);
+                    return;
+                }
+
+                if (security.PriceLimitLow > 0
+                    && newPrice < security.PriceLimitLow)
+                {
+                    SendLogMessage("ChangeOrderPrice rejected locally. Price below limit: " + newPrice + " < " + security.PriceLimitLow, LogMessageType.System);
+                    return;
+                }
+
+                decimal priceToSend = newPrice;
+
                 if (security.SecurityType == SecurityType.Bond
                     && security.NominalCurrent != 0)
                 {
-                    newPrice = newPrice / (security.NominalCurrent / 100);
+                    priceToSend = priceToSend / (security.NominalCurrent / 100);
                 }
 
                 ReplaceOrderRequest request = new ReplaceOrderRequest();
                 request.AccountId = order.PortfolioNumber;
                 request.OrderId = order.NumberMarket;
                 request.ConfirmMarginTrade = true;
+                request.Quantity = quantityLeft;
+                request.Price = ConvertToQuotation(priceToSend);
+
+                // цены облигаций (в % от номинала) и фьючерсов (в пунктах) шлём как пункты
+                if (security.SecurityType == SecurityType.Bond
+                    || security.SecurityType == SecurityType.Futures)
+                {
+                    request.PriceType = PriceType.Point;
+                }
+
+                string newRequestId = Guid.NewGuid().ToString();
+                request.IdempotencyKey = newRequestId;
+
+                // старый маппинг снимаем ДО вызова: при перестановке брокер отменит старую заявку,
+                // и её Cancel из стрима должен быть отброшен как «не наш», иначе движок
+                // пометит ордер отменённым посреди перестановки. При неудаче - вернём обратно
+                string oldRequestId = null;
 
                 lock (_orderNumbersLocker)
                 {
-                    Guid newUid = Guid.NewGuid();
-                    string orderId = newUid.ToString();
+                    foreach (KeyValuePair<string, int> kvp in _orderNumbers)
+                    {
+                        if (kvp.Value == order.NumberUser)
+                        {
+                            oldRequestId = kvp.Key;
+                            break;
+                        }
+                    }
 
-                    _orderNumbers.Add(orderId, order.NumberUser);
-                    request.IdempotencyKey = orderId;
-
-                    _orderPrices[orderId] = newPrice;
+                    if (oldRequestId != null)
+                    {
+                        _orderNumbers.Remove(oldRequestId);
+                        _orderNumberAddedUtc.TryRemove(oldRequestId, out _);
+                    }
                 }
-
-                request.Quantity = Convert.ToInt32(order.Volume - order.VolumeExecute);
-
-                if (request.Quantity <= 0 || order.State != OrderStateType.Active)
-                {
-                    SendLogMessage("Can`t change order price because it`s not in Active state", LogMessageType.System);
-                    return;
-                }
-
-                request.Price = ConvertToQuotation(newPrice);
 
                 PostOrderResponse response = null;
 
                 try
                 {
-                    response = _ordersClient.ReplaceOrder(request, _gRpcMetadata);
+                    response = _ordersClient.ReplaceOrder(request, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                 }
                 catch (RpcException ex)
                 {
                     string message = GetGRPCErrorMessage(ex);
                     SendLogMessage($"Error replacing order. Info: {message}", LogMessageType.System);
 
-                    order.State = OrderStateType.Fail;
+                    RestoreOrderMapping(oldRequestId, order.NumberUser);
 
-                    LogOrderInFullLog(order);
-
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(order);
-                    }
+                    // брокер мог отменить старую заявку и не выставить новую - сверяем факт
+                    GetOrderStatusWithTrades(order, false, "ChangeOrderPrice");
 
                     return;
                 }
@@ -5039,52 +7598,61 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     SendLogMessage("Error on order Execution \n" + exception.Message, LogMessageType.System);
 
-                    order.State = OrderStateType.Fail;
+                    RestoreOrderMapping(oldRequestId, order.NumberUser);
 
-                    LogOrderInFullLog(order);
-
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(order);
-                    }
+                    GetOrderStatusWithTrades(order, false, "ChangeOrderPrice");
 
                     return;
                 }
 
                 if (response.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusRejected)
                 {
-                    order.State = OrderStateType.Fail;
+                    SendLogMessage($"Replace order rejected by broker. Security: {order.SecurityNameCode}, NumberUser: {order.NumberUser}, NumberMarket: {order.NumberMarket}, Side: {order.Side}, Volume: {order.Volume}, Price: {order.Price}. Message: {response.Message}", LogMessageType.Error);
+
+                    RestoreOrderMapping(oldRequestId, order.NumberUser);
+
+                    GetOrderStatusWithTrades(order, false, "ChangeOrderPrice");
+
+                    return;
+                }
+
+                lock (_orderNumbersLocker)
+                {
+                    _orderNumbers[newRequestId] = order.NumberUser;
+                    _orderNumberAddedUtc[newRequestId] = DateTime.UtcNow;
+                    _orderPrices[newRequestId] = newPrice; // цена робота: пункты для фьючерсов, абсолют для облигаций
+                }
+
+                order.State = OrderStateType.Active;
+
+                string oldNumberMarket = order.NumberMarket;
+
+                // BUG-0802 G4 (тот же форм-гейд, что на PostOrder): псевдо-id в ответе Replace
+                // не записываем в NumberMarket и старый биржевой номер не оставляем — он уже
+                // отменён на бирже, рефетч по нему дал бы ложный Cancel. Пустой номер штатно
+                // доносит стрим-событие с настоящим id (проходит форм-гейд), до него — missed-check
+                if (IsBrokerOrderIdConfirmed(response.OrderId))
+                {
+                    order.NumberMarket = response.OrderId;
                 }
                 else
                 {
-                    // А теперь записываем новые данные для нового ордера
-                    order.State = OrderStateType.Active;
-                    order.NumberMarket = response.OrderId;
-
-                    lock (_orderNumbersLocker)
-                    {
-                        order.NumberUser = _orderNumbers[response.OrderRequestId];
-                    }
-
-                    if (security.SecurityType == SecurityType.Bond
-                        && security.NominalCurrent != 0)
-                    {
-                        newPrice = newPrice / 100 * security.NominalCurrent;
-                    }
-
-                    order.Price = newPrice;
-
-                    order.Volume = request.Quantity;
-                    order.VolumeExecute = 0;
-                    order.TimeCallBack = TimeZoneInfo.ConvertTimeFromUtc(response.ResponseMetadata.ServerTime.ToDateTime(), _mskTimeZone);// convert to MSK
+                    order.NumberMarket = "";
+                    SendLogMessage($"DIAG|b0802 site=replace. Replace response with unconfirmed order id, NumberMarket cleared: NumberUser: {order.NumberUser}, orderId: {response.OrderId}", LogMessageType.System);
                 }
+
+                order.Price = newPrice;
+                order.Volume = quantityLeft;
+                order.VolumeExecute = 0;
+                order.TimeCallBack = TimeZoneInfo.ConvertTimeFromUtc(response.ResponseMetadata.ServerTime.ToDateTime(), _mskTimeZone);// convert to MSK
 
                 LogOrderInFullLog(order);
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(order);
-                }
+                MyOrderEvent?.Invoke(order);
+
+                // при быстрой серии перестановок брокер может не отменить предыдущую заявку -
+                // проверяем старый номер и добиваем его вручную
+                VerifyReplacedOrderIsClosed(order.PortfolioNumber, oldNumberMarket);
             }
             catch (Exception error)
             {
@@ -5094,12 +7662,25 @@ namespace OsEngine.Market.Servers.TInvest
 
         List<string> _cancelOrderNums = new List<string>();
 
-        private string _cancelOrdersLocker = "_cancelOrdersLocker";
+        private readonly object _cancelOrdersLocker = new object();
+
+        // BUG-0123: подтверждения однозначного «Order not found» от брокера по NumberMarket
+        private Dictionary<string, int> _orderNotFoundConfirms = new Dictionary<string, int>();
+
+        private readonly object _orderNotFoundConfirmsLocker = new object();
 
         public bool CancelOrder(Order order)
         {
             try
             {
+                if (string.IsNullOrEmpty(order.NumberMarket))
+                {
+                    // без биржевого номера отзывать нечего - брокеру не зовём
+                    SendLogMessage("Can't cancel order without market number. " + order.SecurityNameCode
+                        + " " + order.NumberUser, LogMessageType.System);
+                    return false;
+                }
+
                 lock (_cancelOrdersLocker)
                 {
                     int countTryRevokeOrder = 0;
@@ -5135,7 +7716,12 @@ namespace OsEngine.Market.Servers.TInvest
                 if (order.TypeOrder == OrderPriceType.StopLimit
                     || order.TypeOrder == OrderPriceType.StopMarket)
                 {
-                    return CancelStopOrder(order);
+                    bool stopResult = CancelStopOrder(order);
+                    if (stopResult)
+                    {
+                        ClearCancelTry(order.NumberMarket);
+                    }
+                    return stopResult;
                 }
 
                 CancelOrderRequest request = new CancelOrderRequest();
@@ -5144,53 +7730,76 @@ namespace OsEngine.Market.Servers.TInvest
 
                 CancelOrderResponse response = null;
 
-                Metadata metaData = GetMetaData(order.SecurityNameCode);
+                Metadata metaData = _gRpcMetadata;
+
+                string cancelErrorMessage = null;
 
                 try
                 {
-                    response = _ordersClient.CancelOrder(request, metaData);
+                    response = _ordersClient.CancelOrder(request, metaData, deadline: DateTime.UtcNow + _unaryTimeout);
                 }
                 catch (RpcException ex)
                 {
-                    string message = GetGRPCErrorMessage(ex);
-                    SendLogMessage(OsLocalization.Market.Label293 + "\n" + message, LogMessageType.Error);
+                    // не логируем сразу: сначала уточним фактический статус заявки,
+                    // чтобы отличить штатную гонку отмены с исполнением от реального отказа
+                    cancelErrorMessage = GetGRPCErrorMessage(ex);
                 }
                 catch (Exception exception)
                 {
-                    SendLogMessage(OsLocalization.Market.Label293 + "\n" +
-                        exception.Message + "  " + order.SecurityClassCode, LogMessageType.Error);
+                    cancelErrorMessage = exception.Message + "  " + order.SecurityClassCode;
                 }
 
                 if (response != null)
                 {
-                    if (_lastMyOrderStateDataTime.AddSeconds(5) < DateTime.UtcNow)
-                    {   // Сбрасываем счётчики жизни потока принимающего статусы ордеров
-                        // если он отсох, надо чтобы через 3 секунды уже переподключался.
-                        _lastMyOrderStateDataTime = DateTime.UtcNow.AddSeconds(-177);
-                        _lastTryReconnectOrdersStream = DateTime.Now.AddMinutes(-1);
-                    }
-
+                    ClearCancelTry(order.NumberMarket);
                     return true;
                 }
-                else
-                {
-                    OrderStateType state = GetOrderStatus(order);
 
-                    if (state == OrderStateType.None)
+                OrderStateType state = GetOrderStatus(order);
+
+                if (cancelErrorMessage != null)
+                {
+                    if (state == OrderStateType.Done
+                        || state == OrderStateType.Cancel
+                        || state == OrderStateType.Partial)
                     {
-                        return false;
-                    }
-                    else
-                    {
+                        // заявка уже исполнена или отменена до нашего запроса - это не авария
+                        SendLogMessage("Cancel was not needed, order already " + state + ": "
+                            + order.SecurityNameCode + " " + order.NumberMarket
+                            + ". Broker message: " + cancelErrorMessage, LogMessageType.System);
+
+                        ClearCancelTry(order.NumberMarket);
                         return true;
                     }
+
+                    // заявка жива или статус не установлен - реальный отказ отмены
+                    SendLogMessage(OsLocalization.Market.Label293 + "\n" + cancelErrorMessage, LogMessageType.Error);
+
+                    return false;
                 }
+
+                if (state == OrderStateType.None)
+                {
+                    return false;
+                }
+
+                ClearCancelTry(order.NumberMarket);
+                return true;
             }
             catch (Exception exception)
             {
                 SendLogMessage(OsLocalization.Market.Label293 + "\n" + exception.ToString(), LogMessageType.System);
             }
             return false;
+        }
+
+        // Отзыв успешен — снимаем записи попыток отзыва этого номера. Семантика «>=2 неудачи подряд» сохранена
+        private void ClearCancelTry(string numberMarket)
+        {
+            lock (_cancelOrdersLocker)
+            {
+                _cancelOrderNums.RemoveAll(x => x == numberMarket);
+            }
         }
 
         public void CancelAllOrders()
@@ -5207,6 +7816,7 @@ namespace OsEngine.Market.Servers.TInvest
                 }
             }
 
+            // K1: стопы только свои (фильтр в GetAllActiveStopOrders) — «отменить всё» не трогает ручные/чужие стопы
             List<Order> stopOrders = GetAllActiveStopOrders();
 
             for (int i = 0; stopOrders != null && i < stopOrders.Count; i++)
@@ -5233,6 +7843,7 @@ namespace OsEngine.Market.Servers.TInvest
                 }
             }
 
+            // K1: стопы только свои (фильтр в GetAllActiveStopOrders) — отмена по бумаге не трогает ручные/чужие стопы
             List<Order> stopOrders = GetAllActiveStopOrders();
 
             for (int i = 0; stopOrders != null && i < stopOrders.Count; i++)
@@ -5269,12 +7880,10 @@ namespace OsEngine.Market.Servers.TInvest
 
                 LogOrderInFullLog(orders[i]);
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
 
+            // K1: чужие стопы не реплеятся в MyOrderEvent (фильтр в GetAllActiveStopOrders)
             List<Order> stopOrders = GetAllActiveStopOrders();
 
             for (int i = 0; stopOrders != null && i < stopOrders.Count; i++)
@@ -5283,36 +7892,112 @@ namespace OsEngine.Market.Servers.TInvest
 
                 LogOrderInFullLog(stopOrders[i]);
 
-                if (MyOrderEvent != null)
+                MyOrderEvent?.Invoke(stopOrders[i]);
+            }
+        }
+
+        /// <summary>
+        /// Биржевой id заявки подтверждён по форме: непустой и не псевдо-id (uuid).
+        /// Тот же критерий, что в гейде статуса New в потоке стрима; по пустому или псевдо-id
+        /// событие/ответ брокера применять к живой заявке нельзя (BUG-0802/bug-0801)
+        /// </summary>
+        private static bool IsBrokerOrderIdConfirmed(string orderId)
+        {
+            return !string.IsNullOrEmpty(orderId) && orderId.Split('-').Length <= 3;
+        }
+
+        // BUG-0802 G2: ответ на рефетч применим, только пока живой номер заявки не отстал от
+        // снимка, по которому запрос строился (snapshot taken after rate-gate). Чистая функция —
+        // пин P11 харнесса BUG-0802. Пустой live — заявка ещё не зарегистрирована, ответ не наш
+        private static bool ShouldApplyRefetchedState(string liveNumberMarket, string brokerOrderIdSnapshot)
+        {
+            return liveNumberMarket == brokerOrderIdSnapshot;
+        }
+
+        // BUG-0802 G3: bounded-снос пары _orderNumbers/_orderPrices при переполнении карты —
+        // заявки, чьи подтверждённые терминалы так и не пришли (вечно-pseudo id у брокера),
+        // иначе оседают на весь процесс. Вызов только под _orderNumbersLocker, точка — постинг.
+        // Удалённая пара живой заявки восстанавливается каналом recreate (выше по GetOrderStatusWithTrades)
+        // Возвращает число снесённых пар: лог пишется вызывающим ВНЕ _orderNumbersLocker (review-013/019)
+        private int SweepOrderMapsUnderLock()
+        {
+            if (_orderNumbers.Count <= OrderMapTrimThreshold)
+            {
+                return 0;
+            }
+
+            DateTime cutoff = DateTime.UtcNow - OrderMapEntryMaxAge;
+            int removed = 0;
+
+            List<string> stale = new List<string>();
+            foreach (KeyValuePair<string, DateTime> entry in _orderNumberAddedUtc)
+            {
+                if (entry.Value < cutoff)
                 {
-                    MyOrderEvent(stopOrders[i]);
+                    stale.Add(entry.Key);
                 }
             }
+
+            foreach (string requestId in stale)
+            {
+                _orderNumbers.Remove(requestId);
+                _orderNumberAddedUtc.TryRemove(requestId, out _);
+                _orderPrices.TryRemove(requestId, out _);
+                removed++;
+            }
+
+            return removed;
         }
 
         public OrderStateType GetOrderStatusWithTrades(Order order, bool processTrades, string source = "")
         {
+            // без биржевого номера заявки на бирже нет: None без вызова API и без расхода rate-gate (и без ANE на OrderId=null)
+            if (string.IsNullOrEmpty(order.NumberMarket))
+            {
+                SendLogMessage("GetOrderStatusWithTrades. Пустой биржевой номер заявки, NumberUser: " + order.NumberUser, LogMessageType.System);
+                return OrderStateType.None;
+            }
+
             lock (_rageGateOrdersLocker)
             {
                 _rateGateOrders.WaitToProceed();
             }
 
+            // Снимок биржевого номера после rate-gate: по нему строится запрос и по нему сверяется ответ (BUG-0802, review-013 minor).
+            // До ожидания брать было поздно: живой order.NumberMarket гонит с перестановкой :7175 в ChangeOrderPrice,
+            // а сверка со значением «до ожидания» давала бы ложный mismatch при легитимной перестановке за время ожидания
+            string brokerOrderIdSnapshot = order.NumberMarket;
+
             try
             {
                 // запрашиваем состояние ордера
                 GetOrderStateRequest getOrderStateRequest = new GetOrderStateRequest();
-                getOrderStateRequest.OrderId = order.NumberMarket;
+                getOrderStateRequest.OrderId = brokerOrderIdSnapshot;
                 getOrderStateRequest.AccountId = order.PortfolioNumber;
+
+                if (order.TimeCreate != DateTime.MinValue)
+                {
+                    getOrderStateRequest.OrderDate = TimeZoneInfo.ConvertTimeToUtc(order.TimeCreate, _mskTimeZone).ToTimestamp();
+                }
 
                 OrderState state = null;
                 try
                 {
-                    state = _ordersClient.GetOrderState(getOrderStateRequest, _gRpcMetadata);
+                    state = _ordersClient.GetOrderState(getOrderStateRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                 }
                 catch (RpcException ex)
                 {
                     string message = GetGRPCErrorMessage(ex);
+
                     SendLogMessage($"Error getting order state. Info: {message}", LogMessageType.System);
+
+                    if (IsOrderNotFoundError(message))
+                    {
+                        // Заместо безусловного терминала #2064: один not-found убивает живую заявку
+                        // на гонке регистрации в пути постинга (гейт source) и мутирует hub-объект из чужого треда.
+                        // Терминал — двумя подтверждениями через NoteOrderNotFound, возврат остаётся None (контракт).
+                        NoteOrderNotFound(order, source);
+                    }
 
                     Thread.Sleep(1);
                     return OrderStateType.None;
@@ -5320,11 +8005,25 @@ namespace OsEngine.Market.Servers.TInvest
                 catch (Exception ex)
                 {
                     SendLogMessage("Error getting order state " + order.SecurityNameCode + " exception: " + ex.ToString(), LogMessageType.System);
-                    SendLogMessage("Server data was: " + state.ToString(), LogMessageType.System);
 
                     Thread.Sleep(1);
                     return OrderStateType.None;
                 }
+                // BUG-0802/bug-0801: состояние из ответа применяем только при подтверждённой идентичности.
+                // Сверка со снимком номера на входе: живое order.NumberMarket гонит с :7175 (ChangeOrderPrice).
+                // Гейд до NoteOrderFound: не сбрасывать счётчик not-found по неподтверждённому ответу (контур BUG-0123)
+                if (string.IsNullOrEmpty(state.OrderId))
+                {
+                    SendLogMessage($"DIAG|b0802 site=refetch. Order state response with empty OrderId, not applied. NumberUser: {order.NumberUser}, source: {source}", LogMessageType.System);
+                    return OrderStateType.None;
+                }
+                if (state.OrderId != brokerOrderIdSnapshot)
+                {
+                    SendLogMessage($"DIAG|b0802 site=refetch. Order state response mismatch, not applied. NumberUser: {order.NumberUser}, source: {source}, orderId: {state.OrderId}, requested: {brokerOrderIdSnapshot}", LogMessageType.System);
+                    return OrderStateType.None;
+                }
+                NoteOrderFound(order.NumberMarket); // успешный опрос: заявка у брокера есть, снимаем подтверждения
+
                 Order newOrder = new Order();
 
                 Security security = _securities.FirstOrDefault(s => s.Name == order.SecurityNameCode);
@@ -5334,14 +8033,59 @@ namespace OsEngine.Market.Servers.TInvest
                     return OrderStateType.None;
                 }
 
+                // BUG-0802 G1: пустой OrderRequestId в ответе не приписываем ни одной заявке —
+                // маппинг с пустым ключом отравил бы гейд идентичности стрима (Add("") стал бы
+                // валидным ключом для чужих событий). Ответ с валидным OrderId, но без request-id
+                // для нас неприменим: None без эмиссии
+                if (string.IsNullOrEmpty(state.OrderRequestId))
+                {
+                    SendLogMessage($"DIAG|b0802 site=refetch. Order state response with empty OrderRequestId, not applied. NumberUser: {order.NumberUser}, source: {source}", LogMessageType.System);
+                    return OrderStateType.None;
+                }
+
+                // BUG-0802 G2 (PR-note 5): re-сверка снимка непосредственно перед применением.
+                // Живой номер мог смениться с момента снимка (:7166 ChangeOrderPrice) — ответ на
+                // старый запрос протух, применяем только пока live == снимок; хаб переполлит
+                // уже новым номером на следующем тике
+                if (ShouldApplyRefetchedState(order.NumberMarket, brokerOrderIdSnapshot) == false)
+                {
+                    SendLogMessage($"DIAG|b0802 site=refetch. Order number changed during request, response stale, not applied. NumberUser: {order.NumberUser}, source: {source}, live: {order.NumberMarket}, requested: {brokerOrderIdSnapshot}", LogMessageType.System);
+                    return OrderStateType.None;
+                }
+
+                // BUG-0802/bug-0801 (review-20261201-013): маппинг из ответа создаётся только здесь,
+                // только после пройденного гейда идентичности (state.OrderId == снимок доказал ответ на наш запрос)
+                // и только для заявки с живым NumberUser — это единственный канал восстановления сохранённых
+                // активных заявок хаба (active_orders.db) после рестарта процесса. Без NumberGen.
+                bool mappingRecreated = false;
+                bool mappingUnknown = false;
                 lock (_orderNumbersLocker)
                 {
-                    if (!_orderNumbers.ContainsKey(state.OrderRequestId))
+                    if (_orderNumbers.TryGetValue(state.OrderRequestId, out int numberUserFromMap))
                     {
-                        order.NumberUser = order.NumberUser != 0 ? order.NumberUser : NumberGen.GetNumberOrder(StartProgram.IsOsTrader);
-                        _orderNumbers.Add(state.OrderRequestId, order.NumberUser);
+                        newOrder.NumberUser = numberUserFromMap;
                     }
-                    newOrder.NumberUser = _orderNumbers[state.OrderRequestId];
+                    else if (order.NumberUser != 0)
+                    {
+                        _orderNumbers.Add(state.OrderRequestId, order.NumberUser);
+                        _orderNumberAddedUtc[state.OrderRequestId] = DateTime.UtcNow;
+                        newOrder.NumberUser = order.NumberUser;
+                        mappingRecreated = true;
+                    }
+                    else
+                    {
+                        mappingUnknown = true;
+                    }
+                }
+                if (mappingUnknown)
+                {
+                    // Ответ, не приписываемый ни одной нашей заявке (NumberUser == 0): None, маппинг не создаём
+                    SendLogMessage($"DIAG|b0802 site=refetch. Order state response with unknown OrderRequestId, not applied. NumberUser: {order.NumberUser}, source: {source}", LogMessageType.System);
+                    return OrderStateType.None;
+                }
+                if (mappingRecreated)
+                {
+                    SendLogMessage($"DIAG|b0802 site=refetch. Mapping recreated from identity-confirmed response. NumberUser: {order.NumberUser}, source: {source}", LogMessageType.System);
                 }
 
                 newOrder.NumberMarket = state.OrderId;
@@ -5360,7 +8104,31 @@ namespace OsEngine.Market.Servers.TInvest
 
                 if (state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusUnspecified)
                 {
-                    newOrder.State = OrderStateType.None;
+                    // UNSPECIFIED у живой заявки — гонка постинга, а не состояние:
+                    // классифицируем по стадиям, иначе держим предыдущее состояние вместо None
+                    if (state.LotsExecuted > 0 && state.LotsExecuted == state.LotsRequested)
+                    {
+                        newOrder.State = OrderStateType.Done;
+                    }
+                    else if (state.LotsExecuted > 0)
+                    {
+                        newOrder.State = state.LotsRequested > 0
+                            ? OrderStateType.Partial
+                            : OrderStateType.Active;
+                    }
+                    else
+                    {
+                        newOrder.State = order.State;
+                        // transient-echo may carry blank quantities: hold live params of the caller order
+                        // (hub replaces the live order wholesale, :412), broker echo fields are not trusted here
+                        newOrder.Volume = order.Volume;
+                        newOrder.VolumeExecute = order.VolumeExecute;
+                        newOrder.Price = order.Price;
+                        newOrder.TimeCallBack = order.TimeCallBack;
+                        newOrder.NumberMarket = order.NumberMarket;
+                        newOrder.Side = order.Side;
+                        newOrder.TypeOrder = order.TypeOrder;
+                    }
                 }
                 else if (state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusFill)
                 {
@@ -5386,11 +8154,12 @@ namespace OsEngine.Market.Servers.TInvest
                     newOrder.State = OrderStateType.Partial;
                 }
 
-                if (MyOrderEvent != null)
+                var h = MyOrderEvent;
+                if (h != null)
                 {
                     LogOrderInFullLog(newOrder, source);
 
-                    MyOrderEvent(newOrder);
+                    h(newOrder);
                 }
 
                 if (processTrades && (newOrder.State == OrderStateType.Done || newOrder.State == OrderStateType.Partial))
@@ -5457,7 +8226,7 @@ namespace OsEngine.Market.Servers.TInvest
 
             for (int i = 0; i < _myPortfolios.Count; i++)
             {
-                List<Order> newOrders = GetAllOrdersFromExchangeByPortfolio(_myPortfolios[i].Number, onlyActive);
+                List<Order> newOrders = GetAllOrdersFromExchangeByPortfolio(_myPortfolios[i].Number, onlyActive, out _);
                 if (newOrders != null && newOrders.Count > 0)
                 {
                     orders.AddRange(newOrders);
@@ -5467,12 +8236,95 @@ namespace OsEngine.Market.Servers.TInvest
             return orders;
         }
 
-        private List<Order> GetAllOrdersFromExchangeByPortfolio(string accountId, bool onlyActive)
+        // История заявок — скользящее окно в часах: период «от полуночи» растёт в течение дня и биржа его отбивает.
+        // История заявок: две фазы - свежие 30 минут (всегда полные), потом час перед ними.
+        // Лимиты брокера (фактура live): span ~1ч проходит, шире - «maximum request period exceeded»,
+        // ответ молча усекается до 100 заявок; без from биржа отвечает «Missing parameter: 'from'».
+        // запрос заявок за окно [fromUtc, toUtc]. При усечении/отказе сужаем окно от хвоста:
+        // свежая часть важнее
+        private GetOrdersResponse RequestOrdersWindow(string accountId, bool historyFilters, DateTime fromUtc, DateTime toUtc, out bool wasCapped)
         {
-            lock (_rageGateOrdersLocker)
+            wasCapped = false;
+
+            DateTime from = fromUtc;
+            DateTime to = toUtc;
+
+            for (int attempt = 0; attempt < 6; attempt++)
             {
-                _rateGateOrders.WaitToProceed();
+                lock (_rageGateOrdersLocker)
+                {
+                    _rateGateOrders.WaitToProceed();
+                }
+
+                GetOrdersRequest getOrdersRequest = new GetOrdersRequest();
+                getOrdersRequest.AccountId = accountId;
+
+                if (historyFilters)
+                {
+                    getOrdersRequest.AdvancedFilters = new GetOrdersRequest.Types.GetOrdersRequestFilters();
+                    getOrdersRequest.AdvancedFilters.ExecutionStatus.Add(OrderExecutionReportStatus.ExecutionReportStatusCancelled);
+                    getOrdersRequest.AdvancedFilters.ExecutionStatus.Add(OrderExecutionReportStatus.ExecutionReportStatusRejected);
+                    getOrdersRequest.AdvancedFilters.ExecutionStatus.Add(OrderExecutionReportStatus.ExecutionReportStatusFill);
+                    getOrdersRequest.AdvancedFilters.From = from.ToTimestamp();
+                    getOrdersRequest.AdvancedFilters.To = to.ToTimestamp();
+                }
+
+                try
+                {
+                    GetOrdersResponse response = _ordersClient.GetOrders(getOrdersRequest, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
+
+                    if (historyFilters
+                        && response != null
+                        && response.Orders.Count >= 100)
+                    {
+                        TimeSpan span = to - from;
+
+                        if (span.TotalMinutes > 5)
+                        {
+                            wasCapped = true;
+                            from = to - TimeSpan.FromTicks(span.Ticks / 2);
+                            continue;
+                        }
+                    }
+
+                    return response;
+                }
+                catch (RpcException ex)
+                {
+                    string message = GetGRPCErrorMessage(ex);
+
+                    if (message.IndexOf("maximum request period exceeded", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        TimeSpan span = to - from;
+
+                        if (span.TotalMinutes > 5)
+                        {
+                            from = to - TimeSpan.FromTicks(span.Ticks / 2);
+                            continue;
+                        }
+                    }
+
+                    if (message.Contains("no server message") == false)
+                    {
+                        SendLogMessage($"Error getting all orders. Info: {message}", LogMessageType.System);
+                    }
+
+                    return null;
+                }
+                catch (Exception exception)
+                {
+                    SendLogMessage("Get all orders request error. " + exception.ToString(), LogMessageType.System);
+                    return null;
+                }
             }
+
+            return null;
+        }
+
+        private List<Order> GetAllOrdersFromExchangeByPortfolio(string accountId, bool onlyActive, out bool failed)
+        {
+            failed = true;
+            failed = true;
 
             if (_securities == null
                 || _securities.Count == 0)
@@ -5480,24 +8332,85 @@ namespace OsEngine.Market.Servers.TInvest
                 return null;
             }
 
-            try
+            GetOrdersResponse response = null;
+
+            if (onlyActive)
             {
-                GetOrdersRequest getOrdersRequest = new GetOrdersRequest();
-                getOrdersRequest.AccountId = accountId;
+                bool cappedActive;
+                response = RequestOrdersWindow(accountId, false, DateTime.MinValue, DateTime.MinValue, out cappedActive);
+            }
+            else
+            {
+                // история двумя фазами: сначала узкое окно свежих (гарантированно полное),
+                // потом час перед ними
+                DateTime utcNow = DateTime.UtcNow;
+                DateTime dayStart = utcNow.Date;
 
-                if (onlyActive == false)
+                DateTime recentFrom = utcNow.AddMinutes(-5);
+                if (recentFrom < dayStart)
                 {
-                    getOrdersRequest.AdvancedFilters = new GetOrdersRequest.Types.GetOrdersRequestFilters();
-                    getOrdersRequest.AdvancedFilters.ExecutionStatus.Add(OrderExecutionReportStatus.ExecutionReportStatusCancelled);
-                    getOrdersRequest.AdvancedFilters.ExecutionStatus.Add(OrderExecutionReportStatus.ExecutionReportStatusRejected);
-                    getOrdersRequest.AdvancedFilters.ExecutionStatus.Add(OrderExecutionReportStatus.ExecutionReportStatusFill);
-
-                    getOrdersRequest.AdvancedFilters.From = DateTime.UtcNow.Date.ToTimestamp();
-                    getOrdersRequest.AdvancedFilters.To = DateTime.UtcNow.ToTimestamp();
+                    recentFrom = dayStart;
                 }
 
-                GetOrdersResponse response = _ordersClient.GetOrders(getOrdersRequest, _gRpcMetadata);
+                bool cappedRecent;
+                GetOrdersResponse recentResponse = RequestOrdersWindow(accountId, true, recentFrom, utcNow, out cappedRecent);
 
+                // потом час перед ними (брокер отбивает окна шире ~1-2 часов)
+                DateTime restFrom = recentFrom.AddHours(-1);
+                if (restFrom < dayStart)
+                {
+                    restFrom = dayStart;
+                }
+
+                GetOrdersResponse olderResponse = null;
+
+                if (restFrom < recentFrom)
+                {
+                    bool cappedOlder;
+                    olderResponse = RequestOrdersWindow(accountId, true, restFrom, recentFrom, out cappedOlder);
+                }
+
+                if (recentResponse == null
+                    && olderResponse == null)
+                {
+                    return null;
+                }
+
+                // слияние двух фаз с дедупликацией по биржевому номеру
+                response = new GetOrdersResponse();
+
+                if (recentResponse != null)
+                {
+                    response.Orders.AddRange(recentResponse.Orders);
+                }
+
+                if (olderResponse != null)
+                {
+                    for (int i = 0; i < olderResponse.Orders.Count; i++)
+                    {
+                        OrderState older = olderResponse.Orders[i];
+
+                        bool alreadyHave = false;
+
+                        for (int j = 0; j < response.Orders.Count; j++)
+                        {
+                            if (response.Orders[j].OrderId == older.OrderId)
+                            {
+                                alreadyHave = true;
+                                break;
+                            }
+                        }
+
+                        if (alreadyHave == false)
+                        {
+                            response.Orders.Add(older);
+                        }
+                    }
+                }
+            }
+
+            try
+            {
                 if (response != null)
                 {
                     List<Order> osEngineOrders = new List<Order>();
@@ -5514,6 +8427,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                         Order newOrder = new Order();
 
+                        newOrder.ServerType = ServerType.TInvest;
                         newOrder.SecurityNameCode = security.Name;
                         newOrder.Volume = state.LotsRequested;
                         newOrder.VolumeExecute = state.LotsExecuted;
@@ -5543,13 +8457,29 @@ namespace OsEngine.Market.Servers.TInvest
 
                         }
 
-                        newOrder.NumberMarket = state.OrderId;
+                        if (IsBrokerOrderIdConfirmed(state.OrderId))
+                        {
+                            newOrder.NumberMarket = state.OrderId;
+                        }
+                        else
+                        {
+                            // Reissue must carry the mapped state; an unconfirmed broker id stays out of NumberMarket
+                            SendLogMessage($"DIAG|b0802 site=reconnect. Order state with unconfirmed order id, NumberMarket not set. NumberUser: {newOrder.NumberUser}, orderId: {state.OrderId}", LogMessageType.System);
+                        }
                         newOrder.TimeCallBack = TimeZoneInfo.ConvertTimeFromUtc(state.OrderDate.ToDateTime(), _mskTimeZone);// convert to MSK
                         newOrder.Side = state.Direction == OrderDirection.Buy ? Side.Buy : Side.Sell;
 
                         if (state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusUnspecified)
-                        {
-                            newOrder.State = OrderStateType.None;
+                        {   // UNSPECIFIED — гонка постинга, не состояние: классифицируем по стадиям;
+                            // не классифицируется — строку в список не добавляем, следующим опросом заявка вернётся со статусом
+                            if (TryClassifyUnspecified(state.LotsExecuted, state.LotsRequested, out OrderStateType classifiedState))
+                            {
+                                newOrder.State = classifiedState;
+                            }
+                            else
+                            {
+                                continue;
+                            }
                         }
                         else if (state.ExecutionReportStatus == OrderExecutionReportStatus.ExecutionReportStatusFill)
                         {
@@ -5577,20 +8507,12 @@ namespace OsEngine.Market.Servers.TInvest
                         osEngineOrders.Add(newOrder);
                     }
 
+                    failed = false;   // только на полностью размеченном ответе: бросок в маппинге должен остаться failed=true
                     return osEngineOrders;
                 }
                 else
                 {
                     SendLogMessage("Get all orders request error. ", LogMessageType.System);
-                }
-            }
-            catch (RpcException ex)
-            {
-                string message = GetGRPCErrorMessage(ex);
-
-                if (message.Contains("no server message") == false)
-                {
-                    SendLogMessage($"Error getting all orders. Info: {message}", LogMessageType.System);
                 }
             }
             catch (Exception exception)
@@ -5609,7 +8531,7 @@ namespace OsEngine.Market.Servers.TInvest
 
             for (int i = 0; i < _myPortfolios.Count; i++)
             {
-                List<Order> newOrders = GetAllOrdersFromExchangeByPortfolio(_myPortfolios[i].Number, true);
+                List<Order> newOrders = GetAllOrdersFromExchangeByPortfolio(_myPortfolios[i].Number, true, out _);
                 if (newOrders != null && newOrders.Count > 0)
                 {
                     orders.AddRange(newOrders);
@@ -5643,7 +8565,7 @@ namespace OsEngine.Market.Servers.TInvest
 
             if (ordersActive.Count > 1)
             {
-                ordersActive = ordersActive.OrderBy(x => x.TimeCallBack).ToList();
+                ordersActive = ordersActive.OrderByDescending(x => x.TimeCallBack).ToList();
             }
 
             // 3 берём из массива по индексам
@@ -5676,14 +8598,29 @@ namespace OsEngine.Market.Servers.TInvest
             // 1 берём все ордера
 
             List<Order> orders = new List<Order>();
+            bool historyFailed = false;
 
             for (int i = 0; i < _myPortfolios.Count; i++)
             {
-                List<Order> newOrders = GetAllOrdersFromExchangeByPortfolio(_myPortfolios[i].Number, false);
+                bool failed;
+                List<Order> newOrders = GetAllOrdersFromExchangeByPortfolio(_myPortfolios[i].Number, false, out failed);
+                if (failed)
+                {
+                    historyFailed = true;
+                    continue;
+                }
+
                 if (newOrders != null && newOrders.Count > 0)
                 {
                     orders.AddRange(newOrders);
                 }
+            }
+
+            if (historyFailed)
+            {   // заявки не получены — доклеивать стопы и выдавать это как историю нельзя.
+                // System, не Error: Error на поллинге журнала = ErrorLogMessageBox каждые 5 секунд
+                SendLogMessage("GetHistoricalOrders: orders request failed", LogMessageType.System);
+                return null;
             }
 
             List<Order> historicalStopOrders = GetHistoricalStopOrders();
@@ -5712,7 +8649,7 @@ namespace OsEngine.Market.Servers.TInvest
 
             if (ordersDontActive.Count > 1)
             {
-                ordersDontActive = ordersDontActive.OrderBy(x => x.TimeCallBack).ToList();
+                ordersDontActive = ordersDontActive.OrderByDescending(x => x.TimeCallBack).ToList();
             }
 
             // 3 берём из массива по индексам
@@ -5751,7 +8688,10 @@ namespace OsEngine.Market.Servers.TInvest
 
                 if (security == null)
                 {
-                    security = _pollSubscribedSecurities.Find((sec) => sec.Name == order.SecurityNameCode);
+                    lock (_pollLocker)
+                    {
+                        security = _pollSubscribedSecurities.Find((sec) => sec.Name == order.SecurityNameCode);
+                    }
                 }
 
                 if (security == null)
@@ -5764,11 +8704,7 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     SendLogMessage(OsLocalization.Market.Label291 + "\nSecurity not found: " + order.SecurityNameCode, LogMessageType.Error);
 
-                    order.State = OrderStateType.Fail;
-
-                    LogOrderInFullLog(order);
-
-                    MyOrderEvent!(order);
+                    CreateOrderFail(order, "Security not found: " + order.SecurityNameCode);
 
                     return;
                 }
@@ -5777,11 +8713,7 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     SendLogMessage(OsLocalization.Market.Label291 + "\nVolume is zero: " + order.SecurityNameCode, LogMessageType.Error);
 
-                    order.State = OrderStateType.Fail;
-
-                    LogOrderInFullLog(order);
-
-                    MyOrderEvent!(order);
+                    CreateOrderFail(order, "Volume is zero: " + order.SecurityNameCode);
 
                     return;
                 }
@@ -5816,21 +8748,17 @@ namespace OsEngine.Market.Servers.TInvest
                     request.Price = ConvertToQuotation(orderPrice);
                 }
 
-                if (security.SecurityType == SecurityType.Bond) // set price type to points in case security type is bond
+                // цены облигаций (в % от номинала) и фьючерсов (в пунктах) шлём как пункты
+                if (security.SecurityType == SecurityType.Bond
+                    || security.SecurityType == SecurityType.Futures)
                 {
                     request.PriceType = PriceType.Point;
                 }
 
-                // генерируем новый номер ордера и добавляем его в словарь
+                // Клиентский GUID нужен только для request.OrderId: рабочий маппинг стопа — _stopOrderNumbers по StopOrderId,
+                // в _orderNumbers/_orderPrices GUID стоп-заявки не читается ни на одном пути и оседал навсегда (BUG-0306)
                 Guid newUid = Guid.NewGuid();
                 string orderId = newUid.ToString();
-
-                lock (_orderNumbersLocker)
-                {
-                    _orderNumbers.Add(orderId, order.NumberUser);
-                }
-
-                _orderPrices[orderId] = order.Price;
 
                 request.OrderId = orderId;
 
@@ -5838,7 +8766,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                 try
                 {
-                    response = _stopOrdersClient.PostStopOrder(request, _gRpcMetadata);
+                    response = _stopOrdersClient.PostStopOrder(request, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
                 }
                 catch (RpcException ex)
                 {
@@ -5869,11 +8797,7 @@ namespace OsEngine.Market.Servers.TInvest
                             + ", " + OsLocalization.Market.Label303 + " " + order.Price + " " + order.Side
                             , LogMessageType.Error);
 
-                    order.State = OrderStateType.Fail;
-
-                    LogOrderInFullLog(order);
-
-                    MyOrderEvent!(order);
+                    CreateOrderFail(order, message);
 
                     return;
                 }
@@ -5881,11 +8805,7 @@ namespace OsEngine.Market.Servers.TInvest
                 {
                     SendLogMessage(OsLocalization.Market.Label291 + "\n" + exception.Message, LogMessageType.Error);
 
-                    order.State = OrderStateType.Fail;
-
-                    LogOrderInFullLog(order);
-
-                    MyOrderEvent!(order);
+                    CreateOrderFail(order, exception.Message);
 
                     return;
                 }
@@ -5906,16 +8826,23 @@ namespace OsEngine.Market.Servers.TInvest
                     }
                 }
 
-                MyOrderEvent!(order);
+                MyOrderEvent?.Invoke(order);
             }
             catch (Exception exception)
             {
                 SendLogMessage(OsLocalization.Market.Label291 + "\n" + exception, LogMessageType.Error);
+
+                CreateOrderFail(order, exception.Message);
             }
         }
 
         private bool CancelStopOrder(Order order, string source = "")
         {
+            if (string.IsNullOrEmpty(order.NumberMarket))
+            {
+                SendLogMessage(OsLocalization.Market.Label293 + " Пустой биржевой номер заявки, NumberUser: " + order.NumberUser, LogMessageType.Error);
+                return false;
+            }
             _rateGateStopOrders.WaitToProceed();
 
             CancelStopOrderRequest request = new CancelStopOrderRequest();
@@ -5926,7 +8853,7 @@ namespace OsEngine.Market.Servers.TInvest
 
             try
             {
-                response = _stopOrdersClient.CancelStopOrder(request, _gRpcMetadata);
+                response = _stopOrdersClient.CancelStopOrder(request, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
             }
             catch (RpcException ex)
             {
@@ -5999,6 +8926,14 @@ namespace OsEngine.Market.Servers.TInvest
                                 RemoveActiveStopOrderUnsafe(order.NumberMarket);
                             }
 
+                            if (serverStatus != StopOrderStatusOption.StopOrderStatusExecuted)
+                            {   // сверка подтвердила терминал без активации, маппинг больше не нужен
+                                lock (_orderNumbersLocker)
+                                {
+                                    _stopOrderNumbers.Remove(order.NumberMarket);
+                                }
+                            }
+
                             if (serverStatus == StopOrderStatusOption.StopOrderStatusExecuted)
                             {
                                 ProcessStopOrderTrades(order, stopsFromServer[i], source);
@@ -6054,6 +8989,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                         Order newOrder = new Order();
 
+                        newOrder.ServerType = ServerType.TInvest;
                         newOrder.SecurityNameCode = security.Name;
                         newOrder.SecurityClassCode = security.NameClass;
                         newOrder.PortfolioNumber = _myPortfolios[i].Number;
@@ -6088,9 +9024,9 @@ namespace OsEngine.Market.Servers.TInvest
                                 newOrder.NumberUser = _stopOrderNumbers[stop.StopOrderId];
                             }
                             else
-                            {
-                                newOrder.NumberUser = NumberGen.GetNumberOrder(StartProgram.IsOsTrader);
-                                _stopOrderNumbers.Add(stop.StopOrderId, newOrder.NumberUser);
+                            {   // не наш стоп-ордер (ручной или выставленный вне этого экземпляра). Пропускаем только его,
+                                // без фабрики NumberUser и без пополнения _stopOrderNumbers — как обычные заявки
+                                continue;
                             }
                         }
 
@@ -6154,6 +9090,11 @@ namespace OsEngine.Market.Servers.TInvest
                             continue;
                         }
 
+                        if (stop.Status == StopOrderStatusOption.StopOrderStatusUnspecified)
+                        {   // StopOrderStatusUnspecified — unset-поле, не состояние. None-строку в историю не добавляем
+                            continue;
+                        }
+
                         Security security = GetSecurityByIdFast(stop.InstrumentUid);
 
                         if (security == null)
@@ -6163,6 +9104,7 @@ namespace OsEngine.Market.Servers.TInvest
 
                         Order newOrder = new Order();
 
+                        newOrder.ServerType = ServerType.TInvest;
                         newOrder.SecurityNameCode = security.Name;
                         newOrder.SecurityClassCode = security.NameClass;
                         newOrder.PortfolioNumber = _myPortfolios[i].Number;
@@ -6218,9 +9160,10 @@ namespace OsEngine.Market.Servers.TInvest
                                 newOrder.NumberUser = _stopOrderNumbers[stop.StopOrderId];
                             }
                             else
-                            {
-                                newOrder.NumberUser = NumberGen.GetNumberOrder(StartProgram.IsOsTrader);
-                                _stopOrderNumbers.Add(stop.StopOrderId, newOrder.NumberUser);
+                            {   // не наш стоп-ордер (ручной или выставленный вне этого экземпляра) либо наш,
+                                // но уже снятый на терминале. Пропускаем только его,
+                                // без фабрики NumberUser и без пополнения _stopOrderNumbers — как обычные заявки
+                                continue;
                             }
                         }
 
@@ -6244,6 +9187,25 @@ namespace OsEngine.Market.Servers.TInvest
         #endregion
 
         #region 10 Helpers
+
+        // лотность для пересчёта объёма сделки из штук в лоты:
+        // сначала из самого события стрима, потом из справочника бумаг
+        private decimal GetLotSizeForTrade(OrderStateStreamResponse.Types.OrderState state, Security security)
+        {
+            if (state != null
+                && state.LotSize > 0)
+            {
+                return state.LotSize;
+            }
+
+            if (security != null
+                && security.Lot > 0)
+            {
+                return security.Lot;
+            }
+
+            return 1;
+        }
 
         private OrderStateType GetStateFromStopOrderStatus(StopOrderStatusOption status)
         {
@@ -6274,7 +9236,7 @@ namespace OsEngine.Market.Servers.TInvest
             request.AccountId = accountId;
             request.Status = status;
 
-            GetStopOrdersResponse response = _stopOrdersClient.GetStopOrders(request, _gRpcMetadata);
+            GetStopOrdersResponse response = _stopOrdersClient.GetStopOrders(request, _gRpcMetadata, deadline: DateTime.UtcNow + _unaryTimeout);
 
             if (response == null)
             {
@@ -6289,6 +9251,80 @@ namespace OsEngine.Market.Servers.TInvest
             }
 
             return result;
+        }
+
+        private bool IsOrderNotFoundError(string grpcMessage)
+        {
+            return grpcMessage != null && grpcMessage.IndexOf("Order not found", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        // «Order not found» от брокера дважды подряд => терминальный Cancel (BUG-0123).
+        // Возврат None не меняем — это штатный контракт для коллеров; сигнал событием
+        private void NoteOrderNotFound(Order order, string source)
+        {
+            if (!string.IsNullOrEmpty(source))
+            {   // считаем только hub-опрос и верификацию после отзыва; ретрай постинга — не факт смерти заявки
+                return;
+            }
+
+            if (string.IsNullOrEmpty(order.NumberMarket))
+            {
+                return;
+            }
+
+            int count = 0;
+
+            lock (_orderNotFoundConfirmsLocker)
+            {
+                _orderNotFoundConfirms.TryGetValue(order.NumberMarket, out count);
+                count++;
+
+                if (count < 2)
+                {
+                    _orderNotFoundConfirms[order.NumberMarket] = count;
+                }
+                else
+                {
+                    _orderNotFoundConfirms.Remove(order.NumberMarket);
+                }
+            }
+
+            if (count < 2)
+            {
+                SendLogMessage("Order " + order.NumberMarket + " not found at broker, confirmation 1/2", LogMessageType.System);
+                return;
+            }
+
+            SendLogMessage("Order " + order.NumberMarket + " not found at broker twice. Marked Cancel.", LogMessageType.Error);
+
+            // новая копия: hub-объект мутируется из стрим/робот-тредов, в событие даём своё
+            Order deadOrder = new Order();
+            deadOrder.NumberUser = order.NumberUser;
+            deadOrder.NumberMarket = order.NumberMarket;
+            deadOrder.SecurityNameCode = order.SecurityNameCode;
+            deadOrder.SecurityClassCode = order.SecurityClassCode;
+            deadOrder.PortfolioNumber = order.PortfolioNumber;
+            deadOrder.Side = order.Side;
+            deadOrder.TypeOrder = order.TypeOrder;
+            deadOrder.Price = order.Price;
+            deadOrder.Volume = order.Volume;
+            deadOrder.TimeCreate = order.TimeCreate;
+            deadOrder.State = OrderStateType.Cancel;
+
+            MyOrderEvent?.Invoke(deadOrder);
+        }
+
+        private void NoteOrderFound(string numberMarket)
+        {
+            if (string.IsNullOrEmpty(numberMarket))
+            {
+                return;
+            }
+
+            lock (_orderNotFoundConfirmsLocker)
+            {
+                _orderNotFoundConfirms.Remove(numberMarket);
+            }
         }
 
         private string GetGRPCErrorMessage(RpcException exception)
@@ -6365,7 +9401,28 @@ namespace OsEngine.Market.Servers.TInvest
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent?.Invoke(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "TInvest";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;
@@ -6377,27 +9434,25 @@ namespace OsEngine.Market.Servers.TInvest
         #endregion
     }
 
-    public class MarketDataStreamWrapper
-    {
-        public AsyncDuplexStreamingCall<MarketDataRequest, MarketDataResponse> StreamClient { get; set; }
-        public List<MarketDataRequest> Subscriptions { get; set; } = new List<MarketDataRequest>();
-        public bool IsConnected { get; set; }
-        public DateTime LastMessageTime { get; set; }
-        public string Name { get; set; } // For logging purposes
-        public Task ReadingTask { get; set; }
-    }
-
-    public class TinSecuritiesData
-    {
-        public DateTime TimeOfTrade;
-
-        public int OrdersCount;
-    }
-
     public class TinSecuritiesRisksFutures
     {
         public decimal MarginBuyCoeffClient;
 
         public decimal MarginSellCoeffClient;
+    }
+
+    // исполненная стоп-заявка, ожидающая дозапроса данных с сервера
+    public class StopOrderExecution
+    {
+        public StopOrderExecution(Order order, string accountId, string stopOrderId)
+        {
+            Order = order;
+            AccountId = accountId;
+            StopOrderId = stopOrderId;
+        }
+
+        public Order Order;
+        public string AccountId;
+        public string StopOrderId;
     }
 }

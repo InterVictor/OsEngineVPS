@@ -20,6 +20,7 @@ using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 
@@ -30,7 +31,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
         public XTFuturesServer(int uniqueNumber)
         {
             ServerNum = uniqueNumber;
-            XTServerSpotRealization realization = new XTServerSpotRealization();
+            XTFuturesRealization realization = new XTFuturesRealization();
             ServerRealization = realization;
 
             CreateParameterString(OsLocalization.Market.ServerParamPublicKey, "");
@@ -41,11 +42,11 @@ namespace OsEngine.Market.Servers.XT.XTFutures
         }
 
 
-        public class XTServerSpotRealization : IServerRealization
+        public class XTFuturesRealization : IServerRealization
         {
             #region 1 Constructor, Status, Connection
 
-            public XTServerSpotRealization()
+            public XTFuturesRealization()
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
 
@@ -77,6 +78,10 @@ namespace OsEngine.Market.Servers.XT.XTFutures
             public void Connect(WebProxy proxy)
             {
                 _myProxy = proxy;
+
+                // состояние стыковки стакана — на живое соединение, старое с прошлого Connect не переносим
+                _depthStates.Clear();
+
                 _publicKey = ((ServerParameterString)ServerParameters[0]).Value;
                 _secretKey = ((ServerParameterPassword)ServerParameters[1]).Value;
 
@@ -90,6 +95,14 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 try
                 {
                     IRestResponse responseMessage = CreatePublicQuery("/future/public/client", Method.GET);
+
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage("Connect: response is null", LogMessageType.Error);
+                        ServerStatus = ServerConnectStatus.Disconnect;
+                        DisconnectEvent?.Invoke();
+                        return;
+                    }
 
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
@@ -136,6 +149,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 {
                     UnsubscribeFromAllWebSockets();
                     _subscribedSecurities.Clear();
+                    _depthStates.Clear();
                     DeleteWebSocketConnection();
                     _allDepths.Clear();
                 }
@@ -209,7 +223,13 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 {
                     IRestResponse response = CreatePublicQuery("/future/market/v3/public/symbol/list", Method.GET, "");
 
-                    if (response.StatusCode == HttpStatusCode.OK && response != null)
+                    if (response == null)
+                    {
+                        SendLogMessage("GetSecurities: response is null", LogMessageType.Error);
+                        return;
+                    }
+
+                    if (response.StatusCode == HttpStatusCode.OK)
                     {
                         XTFuturesResponseRest<XTFuturesSymbolListResult> securityList =
                             JsonConvert.DeserializeObject<XTFuturesResponseRest<XTFuturesSymbolListResult>>(response.Content);
@@ -217,6 +237,9 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         if (securityList.returnCode.Equals("0") && securityList.msgInfo.Equals("SUCCESS", StringComparison.OrdinalIgnoreCase))
                         {
                             SendLogMessage("Securities loaded. Count: " + securityList.result.symbols.Count, LogMessageType.System);
+
+                            // symbol/list — полный снимок API: каждый приём заменяет список целиком, накопления между приёмами нет
+                            List<Security> newSecurities = new List<Security>();
 
                             for (int i = 0; i < securityList.result.symbols.Count; i++)
                             {
@@ -242,17 +265,46 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                                 newSecurity.State = SecurityStateType.Activ;
                                 newSecurity.PriceStep = symbols.minStepPrice.ToDecimal();
-                                newSecurity.Decimals = Convert.ToInt32(symbols.pricePrecision);
+
+                                if (!int.TryParse(symbols.pricePrecision, out int pricePrecision))
+                                {
+                                    // XT отдаёт невалидную pricePrecision: одна битая запись не должна рвать весь список
+                                    SendLogMessage(("GetSecurities: skip " + symbols.symbol + ", bad pricePrecision: " + symbols.pricePrecision).Replace("\r", "\\r").Replace("\n", "\\n"), LogMessageType.System);
+                                    continue;
+                                }
+
+                                newSecurity.Decimals = pricePrecision;
+
+                                // XT отдаёт несогласованные pricePrecision/minStepPrice (bug-0527). Шаг цены — сетка ордеров, доверяем ему
+                                int stepDecimals = newSecurity.PriceStep.ToStringWithNoEndZero().DecimalsCount();
+
+                                if (stepDecimals > 0 && stepDecimals != newSecurity.Decimals)
+                                {
+                                    SendLogMessage(("XTFutures WARNING FIX0526 Decimals adjusted by PriceStep. Symbol: " + symbols.symbol + " | pricePrecision: " + symbols.pricePrecision + " | minStepPrice: " + symbols.minStepPrice + " | Decimals: " + stepDecimals).Replace("\r", "\\r").Replace("\n", "\\n"), LogMessageType.System);
+                                    newSecurity.Decimals = stepDecimals;
+                                }
+
                                 newSecurity.PriceStepCost = newSecurity.PriceStep;
                                 newSecurity.DecimalsVolume = symbols.contractSize.DecimalsCount();
                                 newSecurity.MinTradeAmount = symbols.contractSize.ToDecimal();
                                 newSecurity.MinTradeAmountType = MinTradeAmountType.Contract;
                                 newSecurity.VolumeStep = symbols.contractSize.ToDecimal();
 
-                                _listSecurities.Add(newSecurity);
+                                newSecurities.Add(newSecurity);
                             }
 
-                            SecurityEvent?.Invoke(_listSecurities);
+                            // гейт вырожденного снимка (review-20261121-012): пустой после фильтра успех не обнуляет список —
+                            // AServer рефетчит только при пустом своём (:1429), пустая публикация мертва (:2384)
+                            if (newSecurities.Count > 0)
+                            {
+                                _listSecurities = newSecurities;
+
+                                SecurityEvent?.Invoke(_listSecurities);
+                            }
+                            else
+                            {
+                                SendLogMessage("XTFutures WARNING FIX0573 Securities response empty after filter. Previous list kept", LogMessageType.System);
+                            }
                         }
                         else
                         {
@@ -448,7 +500,13 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     IRestResponse response = CreatePrivateQuery("/future/user/v1/position", Method.GET);
 
-                    if (response == null || response.StatusCode != HttpStatusCode.OK || string.IsNullOrWhiteSpace(response.Content))
+                    if (response == null)
+                    {
+                        SendLogMessage("CreateQueryPositions: response is null", LogMessageType.Error);
+                        return;
+                    }
+
+                    if (response.StatusCode != HttpStatusCode.OK || string.IsNullOrWhiteSpace(response.Content))
                     {
                         SendLogMessage($"CreateQueryPositions: {response.StatusCode} || {response.Content}", LogMessageType.Error);
                         return;
@@ -681,12 +739,14 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     IRestResponse responseMessage = CreatePublicQuery("/future/market/v1/public/q/kline", Method.GET, param);
 
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage("CreateQueryCandles: response is null", LogMessageType.Error);
+                        return null;
+                    }
+
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
-                        if (responseMessage == null)
-                        {
-                            return null;
-                        }
 
                         XTFuturesResponseRest<List<XTFuturesCandle>> symbols = JsonConvert.DeserializeObject<XTFuturesResponseRest<List<XTFuturesCandle>>>(responseMessage.Content);
 
@@ -747,9 +807,13 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
             #region 6 WebSocket creation
 
-            private List<WebSocket> _webSocketPublic = new List<WebSocket>();
+            private List<WebSocketDeflate> _webSocketPublic = new List<WebSocketDeflate>();
 
-            private WebSocket _webSocketPrivate;
+            // Все отправки публичного сокета идут под этим локом (SendPublic): конкурентные отправки
+            // в ClientWebSocket бросают InvalidOperationException, порядок UNSUB->SUB нужен recovery-паре
+            private readonly object _publicSendLock = new object();
+
+            private WebSocketDeflate _webSocketPrivate;
 
             private readonly string _webSocketPrivateUrl = "wss://fstream.xt.com/ws/user";
 
@@ -757,6 +821,8 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
             private void CreatePublicWebSocketConnect()
             {
+                WebSocketDeflate newSocket = null;
+
                 try
                 {
                     if (FIFOListWebSocketPublicMessage == null)
@@ -764,19 +830,27 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         FIFOListWebSocketPublicMessage = new ConcurrentQueue<string>();
                     }
 
-                    _webSocketPublic.Add(CreateNewPublicSocket());
+                    newSocket = CreateNewPublicSocket();
                 }
                 catch (Exception ex)
                 {
                     SendLogMessage($"{ex.Message} {ex.StackTrace}", LogMessageType.Error);
                 }
+
+                // Local catch swallows creation failure; throw outside it so Connect rejects the session like an empty listenKey.
+                if (newSocket == null)
+                {
+                    throw new InvalidOperationException("XTFutures public socket creation failed.");
+                }
+
+                _webSocketPublic.Add(newSocket);
             }
 
-            private WebSocket CreateNewPublicSocket()
+            private WebSocketDeflate CreateNewPublicSocket()
             {
                 try
                 {
-                    WebSocket webSocketPublicNew = new WebSocket(_webSocketPublicUrl);
+                    WebSocketDeflate webSocketPublicNew = new WebSocketDeflate(_webSocketPublicUrl);
 
                     if (_myProxy != null)
                     {
@@ -788,7 +862,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                     webSocketPublicNew.OnMessage += WebSocketPublicNew_OnMessage;
                     webSocketPublicNew.OnError += WebSocketPublicNew_OnError;
                     webSocketPublicNew.OnClose += WebSocketPublicNew_OnClose;
-                    webSocketPublicNew.ConnectAsync();
+                    webSocketPublicNew.ConnectAsync(TimeSpan.FromSeconds(30));
 
                     return webSocketPublicNew;
                 }
@@ -808,7 +882,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         return;
                     }
 
-                    _webSocketPrivate = new WebSocket(_webSocketPrivateUrl);
+                    _webSocketPrivate = new WebSocketDeflate(_webSocketPrivateUrl);
 
                     if (_myProxy != null)
                     {
@@ -820,7 +894,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                     _webSocketPrivate.OnClose += _webSocketPrivate_OnClose;
                     _webSocketPrivate.OnMessage += _webSocketPrivate_OnMessage;
                     _webSocketPrivate.OnError += _webSocketPrivate_OnError;
-                    _webSocketPrivate.ConnectAsync();
+                    _webSocketPrivate.ConnectAsync(TimeSpan.FromSeconds(30));
                 }
                 catch (Exception exception)
                 {
@@ -836,7 +910,13 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                     {
                         for (int i = 0; i < _webSocketPublic.Count; i++)
                         {
-                            WebSocket webSocketPublic = _webSocketPublic[i];
+                            WebSocketDeflate webSocketPublic = _webSocketPublic[i];
+
+                            // A null element must not abort unsubscribe of the remaining sockets.
+                            if (webSocketPublic == null)
+                            {
+                                continue;
+                            }
 
                             webSocketPublic.OnOpen -= WebSocketPublicNew_OnOpen;
                             webSocketPublic.OnClose -= WebSocketPublicNew_OnClose;
@@ -878,7 +958,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 }
             }
 
-            private string _socketActivateLocker = "socketAcvateLocker";
+            private readonly object _socketActivateLocker = new object();
 
             private void CheckSocketsActivate()
             {
@@ -898,7 +978,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         return;
                     }
 
-                    WebSocket webSocketPublic = _webSocketPublic[0];
+                    WebSocketDeflate webSocketPublic = _webSocketPublic[0];
 
                     if (webSocketPublic == null
                         || webSocketPublic?.ReadyState != WebSocketState.Open)
@@ -934,7 +1014,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                         SendLogMessage(message, LogMessageType.Error);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
+                    }
+                    else
+                    {
+                        // 0680: закрытие при уже Disconnect раньше молчало — так же молчал и отказ сервера в handshake
+                        SendLogMessage($"{this.GetType().Name} WebSocket Public closed while Disconnect. Code: {e?.Code} Reason: {e?.Reason}", LogMessageType.System);
                     }
                 }
                 catch (Exception ex)
@@ -949,6 +1034,8 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 {
                     if (ServerStatus == ServerConnectStatus.Disconnect)
                     {
+                        // 0680: ошибка при Disconnect не терялась только на бумаге — отказ в handshake пропадал совсем
+                        SendLogMessage($"{this.GetType().Name} WebSocket Public error while Disconnect. {e?.Exception?.ToString()}", LogMessageType.Error);
                         return;
                     }
 
@@ -1032,6 +1119,8 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 {
                     if (ServerStatus == ServerConnectStatus.Disconnect)
                     {
+                        // 0680: здесь сутки не было видно 426 «permessage-deflate is required» от приватного канала
+                        SendLogMessage($"{this.GetType().Name} WebSocket Private error while Disconnect. {e?.Exception?.ToString()}", LogMessageType.Error);
                         return;
                     }
 
@@ -1106,6 +1195,11 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         ServerStatus = ServerConnectStatus.Disconnect;
                         DisconnectEvent?.Invoke();
                     }
+                    else
+                    {
+                        // 0680: то же, что для публичного: закрытие в состоянии Disconnect должно быть видно
+                        SendLogMessage($"{this.GetType().Name} WebSocket Private closed while Disconnect. Code: {e?.Code} Reason: {e?.Reason}", LogMessageType.System);
+                    }
                 }
                 catch (Exception exception)
                 {
@@ -1148,18 +1242,22 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                         for (int i = 0; i < _webSocketPublic.Count; i++)
                         {
-                            WebSocket webSocketPublic = _webSocketPublic[i];
+                            WebSocketDeflate webSocketPublic = _webSocketPublic[i];
 
                             if (webSocketPublic != null
                                 && webSocketPublic?.ReadyState == WebSocketState.Open)
                             {
-                                webSocketPublic.SendAsync("ping");
+                                // Q2 (решение ОдБ r7): ping некритичен, TrySendPublic пропускает цикл при
+                                // занятом convoy и сам залогирует — карусель не ждёт висючий send >30 с
+                                TrySendPublic(webSocketPublic, "ping");
                             }
                             else
                             {
                                 Disconnect();
                             }
                         }
+
+                        CheckDepthStates();
 
                         if (_webSocketPrivate != null &&
                             (_webSocketPrivate.ReadyState == WebSocketState.Open ||
@@ -1208,43 +1306,70 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     _subscribedSecurities.Add(security.Name);
 
+                    // состояние стакана на символ живёт ровно столько, сколько подписка (чистка в Dispose/Connect)
+                    GetDepthState(security.Name);
+
                     if (_webSocketPublic.Count == 0)
                     {
                         return;
                     }
 
-                    WebSocket webSocketPublic = _webSocketPublic[_webSocketPublic.Count - 1];
+                    WebSocketDeflate webSocketPublic = _webSocketPublic[_webSocketPublic.Count - 1];
 
                     if (webSocketPublic.ReadyState == WebSocketState.Open
                         && _subscribedSecurities.Count != 0
                         && _subscribedSecurities.Count % 50 == 0)
                     {
                         // creating a new socket
-                        WebSocket newSocket = CreateNewPublicSocket();
+                        WebSocketDeflate newSocket = CreateNewPublicSocket();
 
-                        DateTime timeEnd = DateTime.Now.AddSeconds(10);
-
-                        while (newSocket.ReadyState != WebSocketState.Open)
+                        // Creation failed and was already logged. Abort the rotation and keep the current socket.
+                        if (newSocket == null)
                         {
-                            Thread.Sleep(1000);
-
-                            if (timeEnd < DateTime.Now)
-                            {
-                                break;
-                            }
+                            SendLogMessage($"{this.GetType().Name} Public socket creation failed during subscription split. Rotation aborted.", LogMessageType.Error);
                         }
-
-                        if (newSocket.ReadyState == WebSocketState.Open)
+                        else
                         {
-                            _webSocketPublic.Add(newSocket);
-                            webSocketPublic = newSocket;
+                            DateTime timeEnd = DateTime.Now.AddSeconds(10);
+
+                            while (newSocket.ReadyState != WebSocketState.Open)
+                            {
+                                Thread.Sleep(1000);
+
+                                if (timeEnd < DateTime.Now)
+                                {
+                                    break;
+                                }
+                            }
+
+                            if (newSocket.ReadyState == WebSocketState.Open)
+                            {
+                                _webSocketPublic.Add(newSocket);
+                                webSocketPublic = newSocket;
+                            }
+                            else
+                            {
+                                // Detach handlers before disposal so a late close of the unopened socket cannot reach connector events.
+                                try
+                                {
+                                    newSocket.OnOpen -= WebSocketPublicNew_OnOpen;
+                                    newSocket.OnMessage -= WebSocketPublicNew_OnMessage;
+                                    newSocket.OnError -= WebSocketPublicNew_OnError;
+                                    newSocket.OnClose -= WebSocketPublicNew_OnClose;
+                                    newSocket.Dispose();
+                                }
+                                catch (Exception ex)
+                                {
+                                    SendLogMessage($"{this.GetType().Name} split socket cleanup failed: {ex.GetType().Name}: {ex.Message}", LogMessageType.Error);
+                                }
+                            }
                         }
                     }
 
                     if (webSocketPublic != null)
                     {
-                        webSocketPublic.SendAsync($"{{\"method\":\"SUBSCRIBE\",\"params\":[\"depth_update@{security.Name}\", \"depth@{security.Name},20,100ms\"],\"id\":\"1126\"}}");
-                        webSocketPublic.SendAsync($"{{\"method\":\"SUBSCRIBE\",\"params\":[\"trade@{security.Name}\"],\"id\":\"1127\"}}");
+                        SendPublic(webSocketPublic, $"{{\"method\":\"SUBSCRIBE\",\"params\":[\"depth_update@{security.Name}\", \"depth@{security.Name},20,100ms\"],\"id\":\"1126\"}}");
+                        SendPublic(webSocketPublic, $"{{\"method\":\"SUBSCRIBE\",\"params\":[\"trade@{security.Name}\"],\"id\":\"1127\"}}");
                     }
                 }
                 catch (Exception exception)
@@ -1262,7 +1387,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                     {
                         for (int i = 0; i < _webSocketPublic.Count; i++)
                         {
-                            WebSocket webSocketPublic = _webSocketPublic[i];
+                            WebSocketDeflate webSocketPublic = _webSocketPublic[i];
 
                             try
                             {
@@ -1274,8 +1399,9 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                                         {
                                             string securityName = _subscribedSecurities[j];
 
-                                            webSocketPublic.SendAsync($"{{\"method\": \"UNSUBSCRIBE\", \"params\": [\"depth_update@{securityName}\",\"depth@{securityName},{20}\"], \"id\": \"1252\"}}");
-                                            webSocketPublic.SendAsync($"{{\"method\": \"UNSUBSCRIBE\", \"params\": [\"trades@{securityName}\"], \"id\": \"1253\"}}");
+                                            // Unsubscribe matches a channel by exact string, so this payload mirrors the SUBSCRIBE params.
+                                            SendPublic(webSocketPublic, $"{{\"method\": \"UNSUBSCRIBE\", \"params\": [\"depth_update@{securityName}\",\"depth@{securityName},20,100ms\"], \"id\": \"1252\"}}");
+                                            SendPublic(webSocketPublic, $"{{\"method\": \"UNSUBSCRIBE\", \"params\": [\"trade@{securityName}\"], \"id\": \"1253\"}}");
                                         }
                                     }
                                 }
@@ -1414,7 +1540,19 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                         XTFuturesResponseWebSocket<object> action = JsonConvert.DeserializeAnonymousType(message, new XTFuturesResponseWebSocket<object>());
 
-                        if (action == null || action.topic == null)
+                        if (action == null)
+                        {
+                            continue;
+                        }
+
+                        string ackLine = BuildPrivateAckLogLine(action, out bool isAckError);
+                        if (ackLine != null)
+                        {
+                            SendLogMessage(ackLine, isAckError ? LogMessageType.Error : LogMessageType.System);
+                            continue;
+                        }
+
+                        if (action.topic == null)
                         {
                             continue;
                         }
@@ -1451,11 +1589,92 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 }
             }
 
+            // The ack reply separator varies: '=' in live wrapper, ':"' in documented raw form.
+            private static readonly Regex _ackListenKeyPattern =
+                new Regex("(listenKey\"?\\s*[:=]\\s*\"?)[^\"',\\s}]+", RegexOptions.IgnoreCase);
+
+            // Null for non-ack. Both topic "ack" and topicless {id,code,msg} forms are subscribe replies.
+            private static string BuildPrivateAckLogLine(XTFuturesResponseWebSocket<object> action, out bool isError)
+            {
+                isError = false;
+                if (action == null)
+                {
+                    return null;
+                }
+
+                bool isAck = action.topic == null
+                    ? (action.code.HasValue || !string.IsNullOrEmpty(action.msg) || !string.IsNullOrEmpty(action.id))
+                    : action.topic.Equals("ack", StringComparison.OrdinalIgnoreCase);
+                if (!isAck)
+                {
+                    return null;
+                }
+
+                isError = action.code.HasValue && action.code.Value != 0;
+                string id = string.IsNullOrEmpty(action.id) ? "-" : action.id;
+                string msg = MaskListenKey(action.msg);
+
+                if (isError)
+                {
+                    string failLine = "XT Futures private ack failed: id=" + id + " code=" + action.code.Value;
+                    if (!string.IsNullOrEmpty(msg))
+                    {
+                        failLine += " msg=" + msg;
+                    }
+                    return failLine;
+                }
+
+                if (!action.code.HasValue)
+                {
+                    if (!string.IsNullOrEmpty(msg))
+                    {
+                        return "XT Futures private ack: id=" + id + " code=absent msg=" + msg;
+                    }
+                    return "XT Futures private ack: id=" + id + " code=absent";
+                }
+
+                return "XT Futures private ack: id=" + id + " code=" + action.code.Value;
+            }
+
+            // Ack msg can quote the listen key value after '=' or ':'. The value is a credential.
+            private static string MaskListenKey(string msg)
+            {
+                if (string.IsNullOrEmpty(msg))
+                {
+                    return msg;
+                }
+                return _ackListenKeyPattern.Replace(msg, "$1***");
+            }
+
             private List<MarketDepth> _allDepths = new List<MarketDepth>();
 
-            private bool _snapshotInitialized = false;
+            // BUG-0626: состояние стыковки стакана было на два флага (:1510/:1512) на всё соединение —
+            // снапшот любого символа ре-анкорил чужой, лента диффов умирала (live CROSS-детекты 82.5%).
+            // Стыковочные поля (LastU/SnapshotInitialized/DesyncAt/LastMalformedLog) мутирует только
+            // PublicMessageReader. ConnectionCheck (CheckDepthStates) трогает лишь ResyncFailures/
+            // LastDesyncLog и при эскалации выводит символ из учёта через TryRemove.
+            // 64-битные поля читаются из Check-треда без локов: атомность x64 явно не
+            // проверялась, наихудший риск — один лишний цикл эскалации.
+            private ConcurrentDictionary<string, DepthSymbolState> _depthStates =
+                new ConcurrentDictionary<string, DepthSymbolState>(StringComparer.OrdinalIgnoreCase);
 
-            private long _lastSeqNum = -1;
+            private class DepthSymbolState
+            {
+                public bool SnapshotInitialized;
+                public long LastU;                 // 0 = не засечён; пол принятых снапов/диффов, ниже не опускается
+                public DateTime DesyncAt;          // default = desync не было; принятый снап сбрасывает (R-a)
+                public DateTime LastDesyncLog;
+                public int ResyncFailures;
+                public DateTime LastMalformedLog;  // троттл Error по некорректным seq-полям (U17)
+            }
+
+            private static readonly TimeSpan DesyncErrorThrottle = TimeSpan.FromSeconds(5);   // Error + перезаказ на символ
+            private static readonly TimeSpan EscalationAfter = TimeSpan.FromSeconds(60);
+            private const int EscalationCycles = 3;
+            private static readonly TimeSpan NoSnapshotLogOncePer = TimeSpan.FromHours(1);
+            // Q2 (решение ОдБ r7): самоограничение convoya публичных отправок для некритичных мест
+            // (ping карусели, recovery-пара): висючий send не должен задерживать карусель >30 с
+            private const int SendLockTimeoutMs = 2000;
 
             private DateTime _lastTimeMd = DateTime.MinValue;
 
@@ -1468,13 +1687,47 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     XTFuturesSnapshotDepth depth = responseDepth?.data;
 
-                    if (depth == null)
+                    if (depth == null
+                        || string.IsNullOrEmpty(depth.s))
                     {
+                        // U17: null-s шёл бы в GetOrAdd(null)->ArgumentNullException и жрался хендлером — Error-шторм
                         return;
                     }
 
-                    _lastSeqNum = Convert.ToInt64(depth.id);
-                    _snapshotInitialized = true;
+                    DepthSymbolState state = GetDepthState(depth.s);
+
+                    if (!long.TryParse(depth.id, out long snapshotId)
+                        || snapshotId == 0)
+                    {
+                        // U17: id снапа — якорь пола; неформат = discard кадра без изменения состояния, Error с троттлом
+                        if (DateTime.Now - state.LastMalformedLog > DesyncErrorThrottle)
+                        {
+                            state.LastMalformedLog = DateTime.Now;
+                            SendLogMessage($"Depth snapshot malformed id {depth.s} id={depth.id}", LogMessageType.Error);
+                        }
+
+                        return;
+                    }
+
+                    if (snapshotId < state.LastU)
+                    {
+                        // Устаревший снап (например, WS-кадр, вышедший до re-SUB и пришедший после него,
+                        // или запоздалый дубль снапа): применение подменило бы свежий книг молчаливо устаревшим,
+                        // а пропущенные диффы не долечатся — стакан был бы испорчен без детекта
+                        return;
+                    }
+
+                    state.LastU = snapshotId;
+                    state.SnapshotInitialized = true;
+
+                    if (state.DesyncAt != default(DateTime))
+                    {
+                        // U26 (Q1): принятый снап = завершённый resync, стакан свежий на id снапа.
+                        // На тихом символе дифф может не прийти и за час — успех не должен зависеть от него,
+                        // а лестница — рвать живое соединение в ожидании
+                        state.DesyncAt = default(DateTime);
+                        state.ResyncFailures = 0;
+                    }
 
                     MarketDepth newDepth = new MarketDepth();
 
@@ -1542,6 +1795,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     XTFuturesUpdateDepth marketDepth = resp?.data;
 
+                    if (marketDepth == null
+                        || string.IsNullOrEmpty(marketDepth.s))
+                    {
+                        return;
+                    }
+
                     MarketDepth depth = _allDepths.Find(d => d.SecurityNameCode == marketDepth.s);
 
                     if (depth == null)
@@ -1553,21 +1812,68 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         return;
                     }
 
-                    if (!_snapshotInitialized)
+                    DepthSymbolState state = GetDepthState(marketDepth.s);
+
+                    if (!state.SnapshotInitialized)
                     {
+                        // диффы до первого снапа — отброс без детекта: иначе первый же дифф здорового символа
+                        // встанет раньше снапшота и уйдёт в эскалацию против класса «снапа никогда не было»
                         return;
                     }
 
-                    if (_lastSeqNum != -1 && Convert.ToInt64(marketDepth.fu) != _lastSeqNum + 1)
+                    if (!long.TryParse(marketDepth.fu, out long fu)
+                        || !long.TryParse(marketDepth.u, out long u)
+                        || fu == 0
+                        || u == 0)
                     {
-                        _snapshotInitialized = false;
-                        _lastSeqNum = -1;
+                        // U17: отсутствующее/мусорное seq-поле — discard кадра без изменения состояния.
+                        // fu == 0 (Convert.ToInt64(null)) проходил бы гейт fu>LastU+1 как непрерывный —
+                        // приём через дыру, база на таком кадре детектировала. Error троттлится, не на кадр
+                        if (DateTime.Now - state.LastMalformedLog > DesyncErrorThrottle)
+                        {
+                            state.LastMalformedLog = DateTime.Now;
+                            SendLogMessage($"Depth malformed seq frame {marketDepth.s} fu={marketDepth.fu} u={marketDepth.u}", LogMessageType.Error);
+                        }
+
                         return;
                     }
 
-                    _lastSeqNum = Convert.ToInt64(marketDepth.fu);
+                    if (u <= state.LastU)
+                    {
+                        // дубликат или отставший кадр (включая приземлённый на снап u == id): discard, это не desync.
+                        // id снапа ведёт head диффов на лаг биржи (live-замер ~2 с, tr367): на активном символе
+                        // discard по u <= LastU — штатный режим, а не поломка: события кадра уже в принятом
+                        // полном снапе, книгу актуализирует поток depth@ ~10 Гц. Детект остаётся в двух
+                        // случаях: овертейк диффа над полом или смерть снап-ленты (тогда молчаливый
+                        // разрыв поднимает лестница эскалации)
+                        return;
+                    }
 
-                    depth.Time = DateTime.UtcNow;
+                    if (fu > state.LastU + 1)
+                    {
+                        // реальный разрыв: читатель только выставляет флаг, ResyncFailures растёт в ConnectionCheck,
+                        // чтобы «тихая смерть» (молчание depth_update@ после детекта) тоже эскалировалась
+                        state.DesyncAt = DateTime.Now;
+
+                        if (DateTime.Now - state.LastDesyncLog > DesyncErrorThrottle)
+                        {
+                            state.LastDesyncLog = DateTime.Now;
+                            state.SnapshotInitialized = false;
+                            SendLogMessage($"Depth desync {marketDepth.s} fu={fu} expected={state.LastU + 1}", LogMessageType.Error);
+                            ResubscribeDepth(marketDepth.s);
+                        }
+
+                        return;
+                    }
+
+                    // приймается overlap-батч (fu <= LastU < u: уровни в payload абсолютные, применение идемпотентно)
+                    // и строгий fu == LastU + 1. Пол двигается только при приёме.
+                    // U26: success-сброс лестницы живёт в SnapshotDepth (принятый снап = resync завершён),
+                    // дифф после снапа принимается обычным гейтом и лестницу больше не ждёт
+                    state.LastU = u;
+
+                    // guard обязан видеть итоговое время биржи, иначе emit-время не защищено (WServerTester Error 13)
+                    depth.Time = TimeManager.GetDateTimeFromTimeStamp(Convert.ToInt64(marketDepth.t));
 
                     if (depth.Time <= _lastTimeMd)
                     {
@@ -1579,12 +1885,8 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         _lastTimeMd = depth.Time;
                     }
 
-                    _lastTimeMd = depth.Time;
-
                     ApplyLevels(marketDepth.b, depth.Bids, isBid: true);
                     ApplyLevels(marketDepth.a, depth.Asks, isBid: false);
-
-                    depth.Time = TimeManager.GetDateTimeFromTimeStamp(Convert.ToInt64(marketDepth.t));
 
                     List<MarketDepthLevel> topBids = new List<MarketDepthLevel>();
 
@@ -1674,6 +1976,160 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 {
                     levels.Sort((a, b) => a.Price.CompareTo(b.Price));
                 }
+            }
+
+            private DepthSymbolState GetDepthState(string symbol)
+            {
+                return _depthStates.GetOrAdd(symbol, key => new DepthSymbolState());
+            }
+
+            private void ResubscribeDepth(string symbol)
+            {
+                if (_webSocketPublic.Count == 0)
+                {
+                    return;
+                }
+
+                // то же правило выбора сокета, что у Subscribe(): читатель не знает, с какого сокета пришёл кадр
+                WebSocketDeflate webSocketPublic = _webSocketPublic[_webSocketPublic.Count - 1];
+
+                if (webSocketPublic == null
+                    || webSocketPublic.ReadyState != WebSocketState.Open)
+                {
+                    return;
+                }
+
+                // Q2 (решение ОдБ r7): висючий send не вешает читателя — не взяли лок за 2 с, пропускаем,
+                // детект перезаказывается по троттлу. Пара под одним удержанием: «UNSUB ушёл, SUB пропущен»
+                // недопустим — на мёртвой ленте новых детектов нет, UNSUB без SUB оставил бы символ без стакана
+                if (!Monitor.TryEnter(_publicSendLock, SendLockTimeoutMs))
+                {
+                    SendLogMessage($"Depth re-subscribe skipped for {symbol}, send lock busy", LogMessageType.Error);
+                    return;
+                }
+
+                try
+                {
+                    // Channels below match the SUBSCRIBE payload so each unsubscribe removes its own channel.
+                    // _subscribedSecurities не снимаем: подписка живая, идемпотентный SUB переохлаждает стрим
+                    SendPublic(webSocketPublic, $"{{\"method\":\"UNSUBSCRIBE\",\"params\":[\"depth_update@{symbol}\",\"depth@{symbol},20,100ms\"],\"id\":\"1301\"}}");
+                    SendPublic(webSocketPublic, $"{{\"method\":\"SUBSCRIBE\",\"params\":[\"depth_update@{symbol}\", \"depth@{symbol},20,100ms\"],\"id\":\"1302\"}}");
+                }
+                finally
+                {
+                    Monitor.Exit(_publicSendLock);
+                }
+            }
+
+            private void SendPublic(WebSocketDeflate webSocket, string message)
+            {
+                try
+                {
+                    if (webSocket == null)
+                    {
+                        return;
+                    }
+
+                    // общий лок + ожидаемый SendSync: конкурентные отправки в ClientWebSocket запрещены,
+                    // а fire-and-forget не гарантирует порядок даже двух подряд (отсюда UNSUB->SUB пары)
+                    lock (_publicSendLock)
+                    {
+                        webSocket.SendSync(message).GetAwaiter().GetResult();
+                    }
+                }
+                catch (Exception exception)
+                {
+                    SendLogMessage("XT public socket send error: " + exception, LogMessageType.Error);
+                }
+            }
+
+            private bool TrySendPublic(WebSocketDeflate webSocket, string message)
+            {
+                // Q2 (решение ОдБ r7): только для некритичных мест (ping карусели): висючий send блокирует
+                // convoy, ждать его дольше 2 с вреднее пропуска цикла. Subscribe/Unsubscribe остаются
+                // блокирующими — потерять подписку хуже, чем подождать
+                if (!Monitor.TryEnter(_publicSendLock, SendLockTimeoutMs))
+                {
+                    SendLogMessage("XT public send skipped, send lock busy: " + message, LogMessageType.Error);
+                    return false;
+                }
+
+                try
+                {
+                    SendPublic(webSocket, message); // монитор реентрелен; null-проверка и catch — в SendPublic
+                }
+                finally
+                {
+                    Monitor.Exit(_publicSendLock);
+                }
+
+                return true;
+            }
+
+            private void CheckDepthStates()
+            {
+                DateTime now = DateTime.Now;
+
+                foreach (KeyValuePair<string, DepthSymbolState> pair in _depthStates.ToArray())
+                {
+                    DepthSymbolState state = pair.Value;
+
+                    if (state.DesyncAt != default(DateTime))
+                    {
+                        if (now - state.DesyncAt > EscalationAfter)
+                        {
+                            // R-a (решение ОдБ r7): успех эпизода = принятый после desync снап — он сбрасывает
+                            // DesyncAt в SnapshotDepth, поэтому сюда доходит только «десинк, а снапа нет».
+                            // Читатель ре-фрешит DesyncAt на каждом новом детекте, поэтому при живом потоке
+                            // событий со стыковкой не по правилу 60-с окно откладывается. Это bounded, не шторм:
+                            // перезаказ — не чаще троттла 5 с/символ; на реально мёртвом стриме новых детектов
+                            // нет, окно истекает и эскалация идёт
+                            state.ResyncFailures++;
+
+                            if (state.ResyncFailures >= EscalationCycles)
+                            {
+                                // U19 (класс 0334): символ снимается первым, Error — под catch, Disconnect —
+                                // после. Бросок подписчика логов не должен срезать единственную защиту
+                                _depthStates.TryRemove(pair.Key, out _);
+
+                                try
+                                {
+                                    SendLogMessage($"Depth resync failed x{state.ResyncFailures} for {pair.Key}, disconnecting", LogMessageType.Error);
+                                }
+                                catch (Exception exception)
+                                {
+                                    // канал логов сломан — Disconnect обязан состояться всё равно
+                                    System.Diagnostics.Debug.WriteLine(exception);
+                                }
+
+                                Disconnect();
+                            }
+                        }
+                    }
+                    else if (!state.SnapshotInitialized
+                             && IsDepthSymbolSubscribed(pair.Key))
+                    {
+                        // символ без снапшота никогда (неходякий/тонкий стакан) под эскалацию не попадает — только редкий Error
+                        if (now - state.LastDesyncLog > NoSnapshotLogOncePer)
+                        {
+                            state.LastDesyncLog = now;
+                            SendLogMessage($"no depth snapshot for {pair.Key}", LogMessageType.Error);
+                        }
+                    }
+                }
+            }
+
+            private bool IsDepthSymbolSubscribed(string symbol)
+            {
+                for (int i = 0; i < _subscribedSecurities.Count; i++)
+                {
+                    if (_subscribedSecurities[i].Equals(symbol, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
             }
 
             private void UpdateTrade(string message)
@@ -2006,13 +2462,21 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
             private decimal GetVolume(string securityName)
             {
+                // приём symbol/list заменяет список целиком в любой момент — читаем один снимок ссылки (прецедент bug-0257)
+                List<Security> securities = _listSecurities;
+
+                if (securities == null)
+                {
+                    return 1;
+                }
+
                 decimal minVolume = 1;
 
-                for (int i = 0; i < _listSecurities.Count; i++)
+                for (int i = 0; i < securities.Count; i++)
                 {
-                    if (_listSecurities[i].Name == securityName)
+                    if (securities[i].Name == securityName)
                     {
-                        minVolume = _listSecurities[i].MinTradeAmount;
+                        minVolume = securities[i].MinTradeAmount;
                         break;
                     }
                 }
@@ -2109,6 +2573,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     IRestResponse responseMessage = CreatePrivateQuery("/future/trade/v1/order/cancel-all", Method.POST, null, body);
 
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage("CancelAllOrders: response is null", LogMessageType.Error);
+                        return;
+                    }
+
                     XTFuturesResponseRest<string> stateResponse = JsonConvert.DeserializeObject<XTFuturesResponseRest<string>>(responseMessage.Content);
 
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
@@ -2139,6 +2609,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         new JsonSerializerSettings { NullValueHandling = NullValueHandling.Ignore });
 
                     IRestResponse responseMessage = CreatePrivateQuery("/future/trade/v1/order/cancel-all", Method.POST, null, body: jsonRequest);
+
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage("CancelAllOrdersToSecurity: response is null", LogMessageType.Error);
+                        return;
+                    }
 
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
@@ -2177,6 +2653,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                     };
 
                     IRestResponse response = CreatePrivateQuery("/future/trade/v1/order/cancel", Method.POST, query: null, body: body);
+
+                    if (response == null)
+                    {
+                        SendLogMessage("CancelOrder: response is null", LogMessageType.Error);
+                        return false;
+                    }
 
                     if (response.StatusCode == HttpStatusCode.OK)
                     {
@@ -2237,10 +2719,7 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         continue;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(orders[i]);
-                    }
+                    MyOrderEvent?.Invoke(orders[i]);
                 }
             }
 
@@ -2270,6 +2749,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 try
                 {
                     IRestResponse responseMessage = CreatePrivateQuery("/future/trade/v1/order/list-open-order", Method.POST);
+
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage("GetAllOpenOrders: response is null", LogMessageType.Error);
+                        return;
+                    }
 
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
@@ -2431,6 +2916,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     IRestResponse response = CreatePrivateQuery("/future/trade/v1/order/trade-list", Method.GET, query: "orderId=" + orderIdStr);
 
+                    if (response == null)
+                    {
+                        SendLogMessage("CreateQueryMyTrade: response is null", LogMessageType.Error);
+                        return;
+                    }
+
                     if (response.StatusCode == HttpStatusCode.OK)
                     {
                         XTFuturesResponseRest<XTFuturesTradeHistoryResult> stateResponse =
@@ -2567,6 +3058,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
                     IRestResponse responseMessage = CreatePrivateQuery("/future/trade/v1/order/list-history", Method.GET, query);
 
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage("GetAllHistoricalOrders: response is null", LogMessageType.Error);
+                        return;
+                    }
+
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
                         XTFuturesResponseRest<XTFuturesOrderResult> stateResponse =
@@ -2682,6 +3179,12 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                 {
                     IRestResponse responseMessage = CreatePrivateQuery("/future/user/v1/user/listen-key", Method.GET);
 
+                    if (responseMessage == null)
+                    {
+                        SendLogMessage("GetListenKey: response is null", LogMessageType.Error);
+                        return null;
+                    }
+
                     XTFuturesResponseRest<string> stateResponse = JsonConvert.DeserializeObject<XTFuturesResponseRest<string>>(responseMessage.Content);
 
                     if (stateResponse == null)
@@ -2741,6 +3244,15 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                     request.AddHeader("Accept", "application/json");
 
                     IRestResponse response = client.Execute(request);
+
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                    {
+                        SendLogMessage("CreatePublicQuery error. Url: " + path + ". ResponseStatus: "
+                            + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                            + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                            LogMessageType.Error);
+                    }
                     return response;
                 }
                 catch (Exception exception)
@@ -2811,7 +3323,17 @@ namespace OsEngine.Market.Servers.XT.XTFutures
                         request.AddParameter("application/json", bodyString, ParameterType.RequestBody);
                     }
 
-                    return client.Execute(request);
+                    IRestResponse response = client.Execute(request);
+
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                    {
+                        SendLogMessage("CreatePrivateQuery error. Url: " + path + ". ResponseStatus: "
+                            + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                            + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+                    return response;
                 }
                 catch (Exception exception)
                 {
@@ -2827,7 +3349,28 @@ namespace OsEngine.Market.Servers.XT.XTFutures
 
             private void SendLogMessage(string message, LogMessageType messageType)
             {
-                LogMessageEvent?.Invoke(message, messageType);
+                Action<string, LogMessageType> handler = LogMessageEvent;
+                if (handler == null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    handler(message, messageType);
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+                }
+            }
+
+            private const string LogParkConnectorName = "XTFutures";
+
+            private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+            {
+                string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+                return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
             }
 
             public event Action<string, LogMessageType> LogMessageEvent;

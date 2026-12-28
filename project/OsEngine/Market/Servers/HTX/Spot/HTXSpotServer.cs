@@ -119,6 +119,15 @@ namespace OsEngine.Market.Servers.HTX.Spot
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("Connect error. Url: " + "https://" + _baseUrl + "/v2/market-status" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     CreatePublicWebSocketConnect();
@@ -233,6 +242,15 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetSecurities error. Url: " + "https://" + _baseUrl + "/v1/settings/common/market-symbols" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -610,17 +628,22 @@ namespace OsEngine.Market.Servers.HTX.Spot
                 return null;
             }
 
-            int countNeedToLoad = GetCountCandlesToLoad();
+            string interval = GetInterval(timeFrameBuilder.TimeFrameTimeSpan);
 
-            List<Candle> allCandles = new List<Candle>();
+            // Эндпоинт /market/history/kline не принимает start/end и отдаёт только последние N свечей от now,
+            // поэтому count считается от DateTime.UtcNow до startTime (покрытие окна), а не от его длины.
+            int countNeedToLoad = (int)Math.Ceiling((DateTime.UtcNow - startTime).TotalMinutes / tfTotalMinutes);
 
             if (countNeedToLoad > _limitCandles)
             {
+                SendLogMessage($"Candle history: requested {countNeedToLoad} candles exceeds K-line API limit, truncated to {_limitCandles}. Window start: {startTime:O}", LogMessageType.System);
                 countNeedToLoad = _limitCandles;
-                SendLogMessage("Maximum interval is 2000 candles from today!", LogMessageType.Error);
             }
 
-            string interval = GetInterval(timeFrameBuilder.TimeFrameTimeSpan);
+            if (countNeedToLoad < 1)
+            {
+                countNeedToLoad = 1;
+            }
 
             List<Candle> candles = RequestCandleHistory(security.Name, interval, countNeedToLoad);
 
@@ -629,60 +652,16 @@ namespace OsEngine.Market.Servers.HTX.Spot
                 return null;
             }
 
-            if (allCandles.Count > 0
-                && allCandles[allCandles.Count - 1].TimeStart == candles[0].TimeStart)
-            {
-                candles.RemoveAt(0);
-            }
+            // Ответ может выходить за запрошенное окно (данные только "последние N от now"), срезаем по окну.
+            List<Candle> candlesInWindow = candles.Where(c => c.TimeStart >= startTime && c.TimeStart <= endTime).ToList();
 
-            if (candles.Count == 0)
+            if (candlesInWindow.Count == 0)
             {
+                SendLogMessage($"Candle history: window is empty after trim to [{startTime:O} - {endTime:O}], period {interval}. Window is older than the K-line API reachable range.", LogMessageType.System);
                 return null;
             }
 
-            Candle last = candles[candles.Count - 1];
-
-            if (last.TimeStart >= endTime)
-
-            {
-                for (int i = 0; i < candles.Count; i++)
-                {
-                    if (candles[i].TimeStart <= endTime)
-                    {
-                        allCandles.Add(candles[i]);
-                    }
-                }
-            }
-
-            allCandles.AddRange(candles);
-
-            if (allCandles != null && allCandles.Count > 0)
-            {
-                for (int i = 1; i < allCandles.Count; i++)
-                {
-                    if (allCandles[i - 1].TimeStart == allCandles[i].TimeStart)
-                    {
-                        allCandles.RemoveAt(i);
-                        i--;
-                    }
-                }
-            }
-
-            return allCandles;
-        }
-
-        private int GetCountCandlesToLoad()
-        {
-            for (int i = 0; i < ServerParameters.Count; i++)
-            {
-                if (ServerParameters[i].Name.Equals(OsLocalization.Market.ServerParam6))
-                {
-                    ServerParameterInt Param = (ServerParameterInt)ServerParameters[i];
-                    return Param.Value;
-                }
-            }
-
-            return 300;
+            return candlesInWindow;
         }
 
         private bool CheckTime(DateTime startTime, DateTime endTime, DateTime actualTime)
@@ -757,6 +736,15 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("RequestCandleHistory error. Url: " + "https://" + _baseUrl + "/market/history/kline" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -966,7 +954,7 @@ namespace OsEngine.Market.Servers.HTX.Spot
             }
         }
 
-        private string _lockerCheckActivateionSockets = "lockerCheckActivateionSockets";
+        private readonly object _lockerCheckActivateionSockets = new object();
 
         private void CheckActivationSockets()
         {
@@ -1084,7 +1072,7 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1183,7 +1171,7 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1341,6 +1329,8 @@ namespace OsEngine.Market.Servers.HTX.Spot
                     _webSocketPublic.Add(newSocket);
                     webSocketPublic = newSocket;
                 }
+                // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                else { AbandonPublicSocket(newSocket); }
             }
 
             string clientId = "";
@@ -1358,6 +1348,33 @@ namespace OsEngine.Market.Servers.HTX.Spot
                     topic = $"market.{security.Name}.ticker";
                     webSocketPublic.SendAsync($"{{ \"sub\": \"{topic}\",\"id\": \"{clientId}\" }}");
                 }
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= webSocketPublic_OnOpen;
+                socket.OnClose -= webSocketPublic_OnClose;
+                socket.OnMessage -= webSocketPublic_OnMessage;
+                socket.OnError -= webSocketPublic_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2279,10 +2296,7 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
             for (int i = 0; i < ordersOpenAll.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(ordersOpenAll[i]);
-                }
+                MyOrderEvent?.Invoke(ordersOpenAll[i]);
             }
         }
 
@@ -2522,10 +2536,7 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
                 for (int i = 0; i < tradesByMyOrder.Count; i++)
                 {
-                    if (MyTradeEvent != null)
-                    {
-                        MyTradeEvent(tradesByMyOrder[i]);
-                    }
+                    MyTradeEvent?.Invoke(tradesByMyOrder[i]);
                 }
             }
 
@@ -2940,6 +2951,15 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
             IRestResponse response = client.Execute(request);
 
+            // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+            if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+            {
+                SendLogMessage("CreatePrivateQuery error. Url: " + "https://" + _baseUrl + path + ". ResponseStatus: "
+                    + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                    + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                    LogMessageType.Error);
+            }
+
             return response;
         }
 
@@ -3024,7 +3044,28 @@ namespace OsEngine.Market.Servers.HTX.Spot
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "HTXSpot";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

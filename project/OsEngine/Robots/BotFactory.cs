@@ -116,7 +116,7 @@ namespace OsEngine.Robots
         {
             Assembly assembly = typeof(BotPanel).Assembly;
             Dictionary<string, Type> bots = new Dictionary<string, Type>();
-            foreach (Type type in assembly.GetTypes())
+            foreach (Type type in AssemblyTypesScanner.GetTypesSafe(assembly, "BotFactory"))
             {
                 if (type.IsPublic && !type.IsAbstract && typeof(BotPanel).IsAssignableFrom(type))
                 {
@@ -573,7 +573,7 @@ namespace OsEngine.Robots
         public static bool NeedToReloadOptimizerBots = true; // Renamed for clarity
         private static List<string> _optimizerBotsWithParam = new List<string>();
         private static readonly object _optimizerBotsLocker = new object();
-        private const string OptimizerBotsFileName = "Engine\\OptimizerBots.txt";
+        private static readonly string OptimizerBotsFileName = EnginePaths.Get("OptimizerBots.txt");
 
 
         private static void LoadOptimizerBotsNamesFromFile()

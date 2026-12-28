@@ -29,6 +29,7 @@ final class ProfileStore {
     // Keep the alias so existing password-only profiles can be migrated once.
     private static final String KEY_ALIAS = "osengine_mobile_ssh_password";
     private static final String IDS = "vps_ids";
+    private static final String FIRST_REMOVED = "first_vps_removed";
 
     private final SharedPreferences prefs;
 
@@ -45,7 +46,9 @@ final class ProfileStore {
             id = id.trim();
             if (!id.isEmpty() && id.matches("[0-9]+") && !result.contains(id)) result.add(id);
         }
-        if (!result.contains(TerminalKey.FIRST_VPS)) result.add(0, TerminalKey.FIRST_VPS);
+        // "1" is there unless the user removed it while another VPS exists; the list is never empty
+        if (!result.contains(TerminalKey.FIRST_VPS) && (result.isEmpty() || !prefs.getBoolean(FIRST_REMOVED, false)))
+            result.add(0, TerminalKey.FIRST_VPS);
         return result;
     }
 
@@ -73,13 +76,14 @@ final class ProfileStore {
         return id;
     }
 
-    /** forgets a VPS (its address, user, key and name); the first VPS cannot be removed, only emptied */
+    /** forgets a VPS (its address, user, key and name); the last remaining VPS cannot be removed */
     void remove(String id) {
-        if (TerminalKey.FIRST_VPS.equals(id)) return;
         List<String> all = ids();
-        all.remove(id);
+        if (all.size() < 2 || !all.remove(id)) return;
         String s = suffix(id);
-        prefs.edit().putString(IDS, join(all)).remove("vps_name" + s).remove("ssh_host" + s)
+        prefs.edit().putString(IDS, join(all))
+            .putBoolean(FIRST_REMOVED, prefs.getBoolean(FIRST_REMOVED, false) || TerminalKey.FIRST_VPS.equals(id))
+            .remove("vps_name" + s).remove("ssh_host" + s)
             .remove("ssh_user" + s).remove("auto_connect" + s).remove("ssh_private_key_encrypted" + s)
             .remove("private_key_host" + s).remove("private_key_user" + s).remove("private_key_comment" + s)
             .remove("ssh_password_encrypted" + s).remove("password_host" + s).remove("password_user" + s)

@@ -670,6 +670,23 @@ public final class ChartActivity extends Activity {
             }
         }
 
+        /** the price scale to the right of the chart: a value at every grid line, top = highest price */
+        private void drawPriceScale(Canvas canvas, double low, double high, float right, float top, float bottom) {
+            double step = (high - low) / 4;
+            int decimals = (int) Math.max(0, Math.min(8, Math.ceil(-Math.log10(step)) + 1));
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(getColor(R.color.text_secondary));
+            float room = getWidth() - right - dp(4);
+            for (int j = 0; j < 5; j++) {
+                String text = String.format(java.util.Locale.US, "%." + decimals + "f", high - step * j);
+                paint.setTextSize(dp(10));
+                float width = paint.measureText(text);
+                if (width > room) paint.setTextSize(dp(10) * room / width);   // long prices shrink to fit
+                float y = top + (bottom - top) * j / 4f;
+                canvas.drawText(text, right + dp(3), y + paint.getTextSize() * .35f, paint);
+            }
+        }
+
         private String compact(double value) {
             return java.math.BigDecimal.valueOf(value).round(new java.math.MathContext(4))
                 .stripTrailingZeros().toPlainString();
@@ -721,6 +738,7 @@ public final class ChartActivity extends Activity {
                 float y = top + (bottom - top) * j / 4f;
                 canvas.drawLine(left, y, right, y, paint);
             }
+            drawPriceScale(canvas, low, high, right, top, bottom);
             float bar = (right - left) / Math.max(1, end - start);
             for (int i = start; i < end; i++) {
                 JSONObject candle = candles.optJSONObject(i);

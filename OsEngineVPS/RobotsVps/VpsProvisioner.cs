@@ -38,6 +38,42 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         public static string LocalPath(string fileName) =>
             Path.Combine(AppDomain.CurrentDomain.BaseDirectory, PackageFolder, fileName);
 
+        // One place for the build package that every copy of OsEngineVPS on this computer sees (%LOCALAPPDATA%\OsEngineVPS\VpsServer):
+        // headless/build-package.sh puts each new package there as well, so a client started from another folder (another clone,
+        // Google Drive) does not keep offering an old package.
+        public static string SharedPackageFolder =>
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OsEngineVPS", PackageFolder);
+
+        // The build package to install: the newer (by file time) of the one next to this program and the shared one.
+        // Returns the path next to the program when neither exists (for the "put the package here" messages).
+        public static string PackagePath()
+        {
+            string own = LocalPath(PackageFileName);
+            string shared = Path.Combine(SharedPackageFolder, PackageFileName);
+
+            if (!File.Exists(shared)) return own;
+            if (!File.Exists(own)) return shared;
+
+            return File.GetLastWriteTimeUtc(shared) > File.GetLastWriteTimeUtc(own) ? shared : own;
+        }
+
+        // When the build package was made (file time, UTC); null when there is no package
+        public static DateTime? LocalPackageTimeUtc()
+        {
+            string path = PackagePath();
+            return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : null;
+        }
+
+        // A terminal that runs another build installed AFTER the local package was made runs a newer build: "Update build" would
+        // put it back on the older one. Such terminals are not updated (a deliberate rollback is done with app.prev on the server).
+        // Terminals installed before versioning (no install time) are not treated as newer.
+        public static bool RunsNewerBuild(VpsInstance instance, string localVersion, DateTime? localTimeUtc) =>
+            instance.Build != localVersion
+            && !string.IsNullOrEmpty(instance.Build)
+            && instance.BuildTimeUtc.HasValue
+            && localTimeUtc.HasValue
+            && instance.BuildTimeUtc.Value > localTimeUtc.Value.AddMinutes(1);
+
         // Uploads what the server is missing and runs osengine-setup.sh, showing its progress in the log.
         // Safe on a working server: the script only fills in what is absent ("repair" mode).
         // instanceName: VpsRemoteSession.MainInstance for the main terminal, otherwise an extra terminal
@@ -77,7 +113,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 }
                 else
                 {
-                    string packagePath = LocalPath(PackageFileName);
+                    string packagePath = PackagePath();
                     if (!File.Exists(packagePath)) throw new FileNotFoundException("Server build package not found", packagePath);
 
                     using FileStream package = File.OpenRead(packagePath);
@@ -110,6 +146,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
                 _log("Server is ready");
                 await InstallReleaseToolAsync(sftp, ssh, cancel).ConfigureAwait(false);
+                await TryInstallSystemUpdateToolAsync(sftp, ssh, cancel).ConfigureAwait(false);
             }
             finally
             {
@@ -165,15 +202,39 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         private const string RemoteUpdateScript = "/tmp/osengine-update.sh";
 
         // SHA-256 of the local build package, first 8 chars — the same short id the server shows per terminal.
+        // Cached by path, size and file time: the windows ask for it on every refresh, the package is ~65 MB.
         public static string LocalPackageVersion()
         {
-            string path = LocalPath(PackageFileName);
+            string path = PackagePath();
             if (!File.Exists(path)) return null;
 
-            using FileStream stream = File.OpenRead(path);
-            byte[] hash = System.Security.Cryptography.SHA256.HashData(stream);
-            return Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 8);
+            FileInfo info = new FileInfo(path);
+            string key = path + "|" + info.Length + "|" + info.LastWriteTimeUtc.Ticks;
+
+            lock (_versionLocker)
+            {
+                if (_versionKey == key) return _version;
+            }
+
+            string version;
+            using (FileStream stream = File.OpenRead(path))
+            {
+                byte[] hash = System.Security.Cryptography.SHA256.HashData(stream);
+                version = Convert.ToHexString(hash).ToLowerInvariant().Substring(0, 8);
+            }
+
+            lock (_versionLocker)
+            {
+                _versionKey = key;
+                _version = version;
+            }
+
+            return version;
         }
+
+        private static readonly object _versionLocker = new object();
+        private static string _versionKey;
+        private static string _version;
 
         // Uploads the local build package once and updates the terminals one by one with osengine-update.sh
         // (new build next to the old one, switch, health check, automatic rollback). Terminals that already run
@@ -181,7 +242,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         public async Task UpdateBuildAsync(IReadOnlyList<VpsInstance> instances, CancellationToken cancel)
         {
             string scriptPath = LocalPath(UpdateScriptFileName);
-            string packagePath = LocalPath(PackageFileName);
+            string packagePath = PackagePath();
             if (!File.Exists(scriptPath)) throw new FileNotFoundException("Update script not found", scriptPath);
             if (!File.Exists(packagePath)) throw new FileNotFoundException("Server build package not found", packagePath);
 
@@ -197,6 +258,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 string script = File.ReadAllText(scriptPath).Replace("\r\n", "\n");
                 await UploadAsync(sftp, new MemoryStream(Encoding.UTF8.GetBytes(script)), RemoteUpdateScript, "update script", cancel).ConfigureAwait(false);
                 await InstallReleaseToolAsync(sftp, ssh, cancel).ConfigureAwait(false);
+                await TryInstallSystemUpdateToolAsync(sftp, ssh, cancel).ConfigureAwait(false);
 
                 using (FileStream package = File.OpenRead(packagePath))
                 {
@@ -246,13 +308,155 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             return command.Result.Trim();
         }
 
-        // Reboots the whole VPS. The command returns at once; the SSH tunnel reconnects by itself and the
-        // terminals start with the server (their services are enabled).
-        public async Task RebootAsync(CancellationToken cancel)
+        // ---- updates of the VPS itself: Ubuntu packages, kernel, reboot (osengine-sysupdate on the server) ----
+
+        public const string SystemUpdateFileName = "osengine-sysupdate.sh";
+        private const string RemoteSystemUpdate = "/tmp/osengine-sysupdate.sh";
+        private const string SystemUpdateTool = "/usr/local/sbin/osengine-sysupdate";
+
+        // Uploads osengine-sysupdate and runs its "install": the tool itself, the boot queue (after a boot the terminals start one by
+        // one, not all at once: together they exceed the Binance request limit of the IP) and the needrestart exception. Restarts nothing.
+        private async Task InstallSystemUpdateToolAsync(SftpClient sftp, SshClient ssh, CancellationToken cancel)
+        {
+            string path = LocalPath(SystemUpdateFileName);
+            if (!File.Exists(path)) throw new FileNotFoundException("System update script not found", path);
+
+            string text = File.ReadAllText(path).Replace("\r\n", "\n");
+            await UploadAsync(sftp, new MemoryStream(Encoding.UTF8.GetBytes(text)), RemoteSystemUpdate, "system update tool", cancel).ConfigureAwait(false);
+            int exitCode = await RunStreamingAsync(ssh, $"bash {RemoteSystemUpdate} install; rc=$?; rm -f {RemoteSystemUpdate}; exit $rc", cancel).ConfigureAwait(false);
+            if (exitCode != 0) throw new InvalidOperationException($"The system update tool was not installed (exit code {exitCode})");
+        }
+
+        // The same as a side step of a deploy or a build update: a failure is only written to the log
+        private async Task TryInstallSystemUpdateToolAsync(SftpClient sftp, SshClient ssh, CancellationToken cancel)
+        {
+            try
+            {
+                await InstallSystemUpdateToolAsync(sftp, ssh, cancel).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log("The system update tool was not installed: " + ex.Message);
+            }
+        }
+
+        // Installs / refreshes the tool and reads what is waiting on the server. Changes no Ubuntu package.
+        public async Task<VpsSystemState> CheckSystemAsync(CancellationToken cancel)
         {
             using SshClient ssh = new SshClient(_credentials.CreateConnectionInfo());
             await _credentials.ConnectAsync(ssh, _log, cancel).ConfigureAwait(false);
-            Run(ssh, "nohup sh -c 'sleep 2; systemctl reboot' >/dev/null 2>&1 &");
+            using SftpClient sftp = new SftpClient(_credentials.CreateConnectionInfo());
+            await _credentials.ConnectAsync(sftp, _log, cancel).ConfigureAwait(false);
+
+            await InstallSystemUpdateToolAsync(sftp, ssh, cancel).ConfigureAwait(false);
+
+            List<string> lines = new List<string>();
+            int exitCode = await RunStreamingAsync(ssh, SystemUpdateTool + " check", cancel, lines.Add).ConfigureAwait(false);
+            VpsSystemState state = VpsSystemState.Parse(lines);
+
+            if (exitCode != 0 || state == null)
+            {
+                throw new InvalidOperationException($"The server could not be checked (exit code {exitCode}) — see the lines above");
+            }
+
+            return state;
+        }
+
+        // Installs the waiting packages. Works on the server as a unit of its own: a lost connection does not interrupt it.
+        public async Task ApplySystemUpdatesAsync(CancellationToken cancel)
+        {
+            using SshClient ssh = new SshClient(_credentials.CreateConnectionInfo());
+            ssh.KeepAliveInterval = TimeSpan.FromSeconds(30);
+            await _credentials.ConnectAsync(ssh, _log, cancel).ConfigureAwait(false);
+
+            int exitCode = await RunStreamingAsync(ssh, SystemUpdateTool + " apply", cancel).ConfigureAwait(false);
+
+            if (exitCode != 0)
+            {
+                throw new InvalidOperationException($"System update: exit code {exitCode} — see the lines above");
+            }
+        }
+
+        // Planned reboot of the whole VPS: the server checks that it will boot, waits for the beginning of a candle, stops the
+        // terminals and reboots; after the boot the terminals start one by one and the server compares them with the state before.
+        // Returns when that check is finished (10-30 minutes in all) and throws if something is not as before.
+        public async Task RebootAsync(CancellationToken cancel)
+        {
+            using (SshClient ssh = new SshClient(_credentials.CreateConnectionInfo()))
+            {
+                ssh.KeepAliveInterval = TimeSpan.FromSeconds(30);
+                await _credentials.ConnectAsync(ssh, _log, cancel).ConfigureAwait(false);
+
+                using (SftpClient sftp = new SftpClient(_credentials.CreateConnectionInfo()))
+                {
+                    await _credentials.ConnectAsync(sftp, _log, cancel).ConfigureAwait(false);
+                    await InstallSystemUpdateToolAsync(sftp, ssh, cancel).ConfigureAwait(false);
+                }
+
+                List<string> lines = new List<string>();
+
+                try
+                {
+                    await RunStreamingAsync(ssh, SystemUpdateTool + " reboot", cancel, lines.Add).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // the reboot closes the connection
+                }
+
+                string fail;
+                lock (lines) fail = lines.FirstOrDefault(l => l.StartsWith("FAIL", StringComparison.Ordinal));
+                if (fail != null) throw new InvalidOperationException("The VPS was not rebooted: " + fail.Substring(4).Trim());
+            }
+
+            _log("Waiting for the server and for the check of the terminals after the boot...");
+            await WaitForRebootResultAsync(cancel).ConfigureAwait(false);
+        }
+
+        private async Task WaitForRebootResultAsync(CancellationToken cancel)
+        {
+            // up to 15 min before the reboot (if the connection was lost while waiting for the candle) + 25 min of the check
+            DateTime deadline = DateTime.UtcNow.AddMinutes(45);
+            HashSet<string> shown = new HashSet<string>();
+
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(20), cancel).ConfigureAwait(false);
+                string status;
+
+                try
+                {
+                    using SshClient ssh = new SshClient(_credentials.CreateConnectionInfo());
+                    await _credentials.ConnectAsync(ssh, _ => { }, cancel).ConfigureAwait(false);
+                    using SshCommand command = ssh.RunCommand(SystemUpdateTool + " status");
+                    status = command.Result;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // still rebooting
+                    continue;
+                }
+
+                string[] all = status.Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToArray();
+                bool back = all.Any(l => l.StartsWith("OK the server is back", StringComparison.Ordinal));
+                if (!back) continue;
+
+                foreach (string line in all.SkipWhile(l => !l.StartsWith("OK the server is back", StringComparison.Ordinal)))
+                {
+                    if (shown.Add(line)) _log("  " + line);
+                }
+
+                if (all.Contains("RUNNING")) continue;
+
+                if (all.Any(l => l.StartsWith("FAIL", StringComparison.Ordinal)))
+                {
+                    throw new InvalidOperationException("The VPS is back, but not everything is as before the reboot — see the lines above");
+                }
+
+                return;
+            }
+
+            throw new InvalidOperationException("No result of the check after the reboot in 45 minutes — press \"System updates...\" to see the state of the server");
         }
 
         // Local folder for data backups: VpsBackups\<host>\<terminal> next to OsEngine.exe.
@@ -432,7 +636,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         }
 
         // Runs a command and passes every output line to the log as it arrives.
-        private async Task<int> RunStreamingAsync(SshClient ssh, string commandText, CancellationToken cancel)
+        private async Task<int> RunStreamingAsync(SshClient ssh, string commandText, CancellationToken cancel, Action<string> onLine = null)
         {
             using SshCommand command = ssh.CreateCommand(commandText + " 2>&1");
             Task execution = command.ExecuteAsync(cancel);
@@ -443,7 +647,13 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 string line;
                 while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
                 {
-                    if (line.Length > 0) _log("  " + line);
+                    if (line.Length == 0) continue;
+                    _log("  " + line);
+
+                    if (onLine != null)
+                    {
+                        lock (onLine.Target ?? onLine) onLine(line);
+                    }
                 }
             });
 
@@ -471,6 +681,50 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
             result.Position = 0;
             return result;
+        }
+    }
+
+    // The answer of "osengine-sysupdate check": its last line "STATE key=value ..." plus the lines about packages and warnings.
+    internal sealed class VpsSystemState
+    {
+        public int Updates { get; private set; }
+        public int Security { get; private set; }
+        public int Terminals { get; private set; }
+        public bool RebootRequired { get; private set; }
+        public bool BootQueue { get; private set; }
+        public string Kernel { get; private set; }
+        public string NewestKernel { get; private set; }
+
+        // stopped terminals whose autostart is on: a reboot starts them
+        public IReadOnlyList<string> StartAfterReboot { get; private set; }
+        public IReadOnlyList<string> Packages { get; private set; }
+        public IReadOnlyList<string> Warnings { get; private set; }
+
+        public static VpsSystemState Parse(IReadOnlyList<string> lines)
+        {
+            string last = lines.LastOrDefault(l => l.StartsWith("STATE ", StringComparison.Ordinal));
+            if (last == null) return null;
+
+            Dictionary<string, string> values = last.Substring(6).Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                .Select(p => p.Split('=', 2)).Where(p => p.Length == 2)
+                .GroupBy(p => p[0]).ToDictionary(g => g.Key, g => g.First()[1]);
+
+            string Value(string key) => values.TryGetValue(key, out string value) ? value : "";
+            int Number(string key) => int.TryParse(Value(key), out int number) ? number : 0;
+
+            return new VpsSystemState
+            {
+                Updates = Number("updates"),
+                Security = Number("security"),
+                Terminals = Number("terminals"),
+                RebootRequired = Value("reboot") == "yes",
+                BootQueue = Value("queue") == "yes",
+                Kernel = Value("kernel"),
+                NewestKernel = Value("newest"),
+                StartAfterReboot = Value("startsafterreboot").Split(',', StringSplitOptions.RemoveEmptyEntries).Where(s => s != "-").ToList(),
+                Packages = lines.Where(l => l.StartsWith("  ", StringComparison.Ordinal)).Select(l => l.Trim()).ToList(),
+                Warnings = lines.Where(l => l.StartsWith("WARN ", StringComparison.Ordinal)).Select(l => l.Substring(5)).ToList()
+            };
         }
     }
 }

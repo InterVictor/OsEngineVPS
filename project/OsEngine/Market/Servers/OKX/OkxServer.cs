@@ -4,6 +4,7 @@
 */
 
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using OsEngine.Entity;
 using OsEngine.Entity.WebSocketOsEngine;
 using OsEngine.Language;
@@ -61,7 +62,7 @@ namespace OsEngine.Market.Servers.OKX
         }
     }
 
-    public class OkxServerRealization : IServerRealization
+    public class OkxServerRealization : IServerRealization, IServerExchangeStop
     {
         #region 1 Constructor, Status, Connection
 
@@ -189,16 +190,41 @@ namespace OsEngine.Market.Servers.OKX
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    SendLogMessage($"/api/v5/public/time - Server is not available or there is no internet. \n" +
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе нет причины отказа
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    if (string.IsNullOrWhiteSpace(err))
+                    {
+                        // HTTP-отказ: ответ получен, RestSharp 105 при 4xx/5xx не заполняет ErrorMessage
+                        string body = response.Content ?? string.Empty;
+                        if (!string.IsNullOrEmpty(_secretKey)) body = body.Replace(_secretKey, "***");
+                        body = body.Replace("\r", " ").Replace("\n", " ");
+                        if (body.Length > 300) body = body.Substring(0, 300) + "...";
+                        err = $"HTTP {(int)response.StatusCode} ({response.StatusCode}). Body: {body}";
+                    }
+                    bool serverResponded = response.ResponseStatus == ResponseStatus.Completed
+                        && response.ErrorException == null && string.IsNullOrEmpty(response.ErrorMessage);
+
+                    if (serverResponded)
+                    {
+                        // Ответ получен — соединение живое; VPN-подсказка здесь вводит в заблуждение
+                        SendLogMessage($"/api/v5/public/time - Server responded with an error. Error: {err}. Url: {_baseUrl}/api/v5/public/time",
+                            LogMessageType.Error);
+                    }
+                    else
+                    {
+                    SendLogMessage($"/api/v5/public/time - Server is not available or there is no internet. Error: {err}. Url: {_baseUrl}/api/v5/public/time. \n" +
                          " \n You may have forgotten to turn on the VPN", LogMessageType.Error);
+                    }
                     return;
                 }
             }
             catch (Exception exception)
             {
-                SendLogMessage($"/api/v5/public/time - Server is not available or there is no internet. \n" +
-                    exception.ToString() +
-                    " \n You may have forgotten to turn on the VPN", LogMessageType.Error);
+                SendLogMessage($"/api/v5/public/time - unexpected error while checking server availability. Url: {_baseUrl}/api/v5/public/time. \n" +
+                    exception.ToString(), LogMessageType.Error);
                 return;
             }
 
@@ -209,7 +235,7 @@ namespace OsEngine.Market.Servers.OKX
             }
             catch (Exception exception)
             {
-                SendLogMessage($"/api/v5/public/time - Server is not available or there is no internet. \n" +
+                SendLogMessage($"WebSocket connect - Server is not available or there is no internet. \n" +
                     exception.ToString() +
                       " \n You may have forgotten to turn on the VPN", LogMessageType.Error);
                 return;
@@ -256,7 +282,7 @@ namespace OsEngine.Market.Servers.OKX
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -291,13 +317,13 @@ namespace OsEngine.Market.Servers.OKX
 
         private string _baseUrl = "https://www.okx.com";
 
-        private string _webSocketUrlPublic = "wss://ws.okx.com:8443/ws/v5/public";
+        private string _webSocketUrlPublic = "wss://ws.okx.com/ws/v5/public";
 
-        private string _webSocketUrlPrivate = "wss://ws.okx.com:8443/ws/v5/private";
+        private string _webSocketUrlPrivate = "wss://ws.okx.com/ws/v5/private";
 
-        private string _webSocketUrlPublicDemo = "wss://wspap.okx.com:8443/ws/v5/public";
+        private string _webSocketUrlPublicDemo = "wss://wspap.okx.com/ws/v5/public";
 
-        private string _webSocketUrlPrivateDemo = "wss://wspap.okx.com:8443/ws/v5/private";
+        private string _webSocketUrlPrivateDemo = "wss://wspap.okx.com/ws/v5/private";
 
         private bool _hedgeMode;
 
@@ -403,7 +429,11 @@ namespace OsEngine.Market.Servers.OKX
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    SendLogMessage($"GetSwapSecurities error. Status: {response.StatusCode}. {response.ErrorMessage} {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"GetSwapSecurities error. Status: {response.StatusCode}. {err} {response.Content}", LogMessageType.Error);
                     return null;
                 }
 
@@ -440,7 +470,11 @@ namespace OsEngine.Market.Servers.OKX
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    SendLogMessage($"GetFuturesContractsSecurities error. Status: {response.StatusCode}. {response.ErrorMessage} {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"GetFuturesContractsSecurities error. Status: {response.StatusCode}. {err} {response.Content}", LogMessageType.Error);
                     return null;
                 }
 
@@ -477,7 +511,11 @@ namespace OsEngine.Market.Servers.OKX
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    SendLogMessage($"GetOptionBaseSecurities error. Status: {response.StatusCode}. {response.ErrorMessage} {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"GetOptionBaseSecurities error. Status: {response.StatusCode}. {err} {response.Content}", LogMessageType.Error);
                     return null;
                 }
 
@@ -530,7 +568,11 @@ namespace OsEngine.Market.Servers.OKX
 
                     if (response.StatusCode != HttpStatusCode.OK)
                     {
-                        SendLogMessage($"GetOptionSecurities error. {baseSecurity} Status: {response.StatusCode}. {response.ErrorMessage} {response.Content}", LogMessageType.Error);
+                        string err = response.ErrorException == null
+                            ? response.ErrorMessage
+                            : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                        SendLogMessage($"GetOptionSecurities error. {baseSecurity} Status: {response.StatusCode}. {err} {response.Content}", LogMessageType.Error);
                         continue;
                     }
 
@@ -583,7 +625,11 @@ namespace OsEngine.Market.Servers.OKX
 
                 if (response.StatusCode != HttpStatusCode.OK)
                 {
-                    SendLogMessage($"GetSpotSecurities error. Status: {response.StatusCode}. {response.ErrorMessage} {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"GetSpotSecurities error. Status: {response.StatusCode}. {err} {response.Content}", LogMessageType.Error);
                     return null;
                 }
 
@@ -757,10 +803,7 @@ namespace OsEngine.Market.Servers.OKX
                 _securitiesDict[sec.Name] = sec;
             }
 
-            if (SecurityEvent != null)
-            {
-                SecurityEvent(securities);
-            }
+            SecurityEvent?.Invoke(securities);
         }
 
         // trading parameter mapping shared by UpdatePairs and the instruments channel push handler.
@@ -922,6 +965,12 @@ namespace OsEngine.Market.Servers.OKX
 
             List<Candle> candles = GetCandleDataHistory(security.Name, timeFrameBuilder.TimeFrameTimeSpan, CountCandlesNeedToLoad, TimeManager.GetTimeStampMilliSecondsToDateTime(endTime), isOsData);
 
+            if (candles == null)
+            {
+                // a page was not received: null puts the series into the retry registry of CandleManager
+                return null;
+            }
+
             for (int i = 0; i < candles.Count; i++)
             {
                 if (candles[i].TimeStart > endTime)
@@ -993,12 +1042,12 @@ namespace OsEngine.Market.Servers.OKX
         {
             CandlesResponse securityResponse = GetResponseDataCandles(nameSec, tf, NumberCandlesToLoad, DataEnd, isOsData);
 
-            List<Candle> candles = new List<Candle>();
-
             if (securityResponse == null)
             {
-                return candles;
+                return null;
             }
+
+            List<Candle> candles = new List<Candle>();
 
             ConvertCandles(securityResponse, candles);
 
@@ -1036,44 +1085,20 @@ namespace OsEngine.Market.Servers.OKX
 
                     bool useHistoryCandles = after < historyBorder;
 
-                    if (useHistoryCandles)
-                    {
-                        _rateGateCandlesHistory.WaitToProceed();
-                    }
-                    else
-                    {
-                        _rateGateCandles.WaitToProceed();
-                    }
-
                     string endpoint = useHistoryCandles ? "history-candles" : "candles";
 
                     string url = _baseUrl + $"/api/v5/market/{endpoint}?instId={nameSec}&bar={bar}&limit={limit}&after={after}";
 
-                    RestClient client = new RestClient(url);
+                    CandlesResponse page = GetCandlesPageWithRetries(url, useHistoryCandles);
 
-                    if (_myProxy != null)
+                    if (page == null)
                     {
-                        client.Proxy = _myProxy;
+                        // a skipped page would leave a silent gap inside the history. The whole request is failed
+                        return null;
                     }
 
-                    RestRequest request = new RestRequest(Method.GET);
-                    IRestResponse Response = client.Execute(request);
-
-                    if (Response.StatusCode == HttpStatusCode.OK)
-                    {
-                        CandlesResponse page = JsonConvert.DeserializeAnonymousType(Response.Content, new CandlesResponse());
-
-                        if (page == null || page.data == null)
-                        {
-                            break;
-                        }
-
-                        candlesResponse.data.AddRange(page.data);
-                    }
-                    else
-                    {
-                        SendLogMessage($"GetResponseDataCandles - {Response.StatusCode} || {Response.Content}", LogMessageType.Error);
-                    }
+                    // an empty page is legal: the instrument is younger than the requested window
+                    candlesResponse.data.AddRange(page.data);
 
                     // move the window back by limit bars, even if the page came back empty or short
                     after -= limit * timeFrameMs;
@@ -1086,6 +1111,78 @@ namespace OsEngine.Market.Servers.OKX
             catch (Exception error)
             {
                 SendLogMessage($"{error.Message} {error.StackTrace}", LogMessageType.Error);
+            }
+
+            return null;
+        }
+
+        private const int CandlesPageAttempts = 4;
+
+        // null - the page was not received after all attempts
+        private CandlesResponse GetCandlesPageWithRetries(string url, bool useHistoryCandles)
+        {
+            for (int attempt = 1; attempt <= CandlesPageAttempts; attempt++)
+            {
+                if (useHistoryCandles)
+                {
+                    _rateGateCandlesHistory.WaitToProceed();
+                }
+                else
+                {
+                    _rateGateCandles.WaitToProceed();
+                }
+
+                string err;
+
+                try
+                {
+                    RestClient client = new RestClient(url);
+
+                    if (_myProxy != null)
+                    {
+                        client.Proxy = _myProxy;
+                    }
+
+                    RestRequest request = new RestRequest(Method.GET);
+                    IRestResponse response = client.Execute(request);
+
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        CandlesResponse page = JsonConvert.DeserializeAnonymousType(response.Content, new CandlesResponse());
+
+                        // 50xxx - general errors of the exchange (busy, timeout, rate limit)
+                        bool isExchangeError = page != null
+                            && page.code != null
+                            && page.code.StartsWith("50");
+
+                        if (page != null && page.data != null && isExchangeError == false)
+                        {
+                            return page;
+                        }
+
+                        err = $"bad response: {response.Content}";
+                    }
+                    else
+                    {
+                        err = $"{response.StatusCode} || {response.Content}. Error: " + (response.ErrorException == null
+                            ? response.ErrorMessage
+                            : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message);
+                    }
+                }
+                catch (Exception error)
+                {
+                    err = error.GetType().Name + ": " + error.Message;
+                }
+
+                bool isLast = attempt == CandlesPageAttempts;
+
+                SendLogMessage($"GetResponseDataCandles - attempt {attempt}/{CandlesPageAttempts}: {err}. Url: {url}",
+                    isLast ? LogMessageType.Error : LogMessageType.System);
+
+                if (isLast == false)
+                {
+                    Thread.Sleep(1000 * attempt);
+                }
             }
 
             return null;
@@ -1267,7 +1364,11 @@ namespace OsEngine.Market.Servers.OKX
                 }
                 else
                 {
-                    SendLogMessage($"Trades request error: {response.StatusCode} - {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Trades request error: {response.StatusCode} - {response.Content}. Error: {err}", LogMessageType.Error);
                 }
             }
             catch (Exception error)
@@ -1300,13 +1401,32 @@ namespace OsEngine.Market.Servers.OKX
         // all accesses to the public sockets pool go through this locker:
         // the check-alive thread iterates it, the engine threads add sockets,
         // Dispose clears it — concurrent access must not tear the list
-        private string _webSocketPublicLocker = "_webSocketPublicLocker";
+        private readonly object _webSocketPublicLocker = new object();
 
         // seamless reconnect of public sockets: a dead socket is reconnected and resubscribed
         // on its own instead of restarting the whole connector (TInvest pattern)
         private bool _socketReconnectAllowed = true;
 
         private WebSocket _webSocketPrivate;
+
+        // App-level pong liveness (BUG-0053 half-open detection). A text "pong" from OKX stamps these
+        // ticks; CheckAliveWebSocket treats a socket as half-open (ReadyState stuck Open, silent) once the
+        // last pong is older than _pongStaleTimeout and reconnects it. On a healthy connection a pong comes
+        // back every ping cycle, so the stale branch never fires and behavior is unchanged.
+        // Interlocked: the receive thread writes, the check-alive thread reads.
+        private long _privateLastPongTicks;
+
+        // 3 check-alive cycles (the loop sleeps 20 000 ms) before a silent socket is treated as half-open
+        private static readonly TimeSpan _pongStaleTimeout = TimeSpan.FromSeconds(60);
+
+        // single funnel that (re)arms a public socket's pong stamp; used on creation and on socket swap
+        private void StampPublicAlive(OkxSocketWrapper wrapper)
+        {
+            if (wrapper != null)
+            {
+                Interlocked.Exchange(ref wrapper.LastPongTicks, DateTime.Now.Ticks);
+            }
+        }
 
         private void CreatePublicWebSocketConnect()
         {
@@ -1319,6 +1439,7 @@ namespace OsEngine.Market.Servers.OKX
 
                 OkxSocketWrapper firstWrapper = new OkxSocketWrapper();
                 firstWrapper.Socket = CreateNewPublicSocket();
+                StampPublicAlive(firstWrapper);
 
                 lock (_webSocketPublicLocker)
                 {
@@ -1391,6 +1512,10 @@ namespace OsEngine.Market.Servers.OKX
                 }
 
 
+                // fresh stamp at every (re)creation so a just-opened socket is not judged half-open
+                // before its first pong arrives (BUG-0053)
+                Interlocked.Exchange(ref _privateLastPongTicks, DateTime.Now.Ticks);
+
                 _webSocketPrivate.EmitOnPing = true;
                 _webSocketPrivate.OnOpen += WebSocketPrivate_Opened;
                 _webSocketPrivate.OnClose += WebSocketPrivate_Closed;
@@ -1456,7 +1581,7 @@ namespace OsEngine.Market.Servers.OKX
             }
         }
 
-        private string _socketActivateLocker = "socketActivateLocker";
+        private readonly object _socketActivateLocker = new object();
 
         private void CheckSocketsActivate()
         {
@@ -1598,6 +1723,14 @@ namespace OsEngine.Market.Servers.OKX
 
                 SendLogMessage($"Get account config failed: {errorText}", LogMessageType.Error);
                 return null;
+            }
+
+            if (_accountRole != message.data[0].roleType)
+            {
+                _accountRole = message.data[0].roleType;
+                SendLogMessage("OKX account role: " + _accountRole + (_accountRole == "1"
+                    ? " (lead trader, 4 orders per 2 seconds for each swap)"
+                    : ""), LogMessageType.System);
             }
 
             return message.data[0].posMode;
@@ -1743,6 +1876,12 @@ namespace OsEngine.Market.Servers.OKX
                 {
                     return;
                 }
+                if (e.Data == "pong")
+                { // app-level keepalive answer: stamp this socket's liveness (BUG-0053).
+                  // exact match; the Length==4 guard below is left untouched.
+                    StampPublicAlive(FindPublicSocketWrapper(sender as WebSocket));
+                    return;
+                }
                 if (e.Data.Length == 4)
                 { // pong message
                     return;
@@ -1875,6 +2014,11 @@ namespace OsEngine.Market.Servers.OKX
                 {
                     return;
                 }
+                if (e.Data == "pong")
+                { // app-level keepalive answer: stamp private liveness (BUG-0053)
+                    Interlocked.Exchange(ref _privateLastPongTicks, DateTime.Now.Ticks);
+                    return;
+                }
                 if (e.Data.Length == 4)
                 { // pong message
                     return;
@@ -1889,10 +2033,7 @@ namespace OsEngine.Market.Servers.OKX
 
                     // after a private reconnect the hub re-requests the active orders:
                     // order and trade events were not streamed while the socket was down
-                    if (ForceCheckOrdersAfterReconnectEvent != null)
-                    {
-                        ForceCheckOrdersAfterReconnectEvent();
-                    }
+                    ForceCheckOrdersAfterReconnectEvent?.Invoke();
                 }
 
                 if (_fIFOListWebSocketPrivateMessage == null)
@@ -1973,12 +2114,17 @@ namespace OsEngine.Market.Servers.OKX
                         OkxSocketWrapper wrapper = wrappers[i];
 
                         if (wrapper?.Socket != null
-                            && wrapper.Socket.ReadyState == WebSocketState.Open)
+                            && wrapper.Socket.ReadyState == WebSocketState.Open
+                            && DateTime.Now.Ticks - Interlocked.Read(ref wrapper.LastPongTicks) < _pongStaleTimeout.Ticks)
                         {
                             wrapper.Socket.SendAsync("ping");
                         }
                         else
                         {
+                            // half-open (ReadyState Open but pong stale) or dead socket. Re-arm the stamp so
+                            // the reconnect throttle, not a stale stamp, gates the next attempt
+                            StampPublicAlive(wrapper);
+
                             // reconnect only the dead socket instead of the whole connector.
                             // Mass failures (OKX maintenance, error 64008) hit all sockets at once:
                             // the reconnects go one by one with a pause, OKX allows
@@ -1988,12 +2134,27 @@ namespace OsEngine.Market.Servers.OKX
                     }
 
                     if (_webSocketPrivate != null &&
-                    (_webSocketPrivate.ReadyState == WebSocketState.Open))
+                    (_webSocketPrivate.ReadyState == WebSocketState.Open)
+                    && DateTime.Now.Ticks - Interlocked.Read(ref _privateLastPongTicks) < _pongStaleTimeout.Ticks)
                     {
                         _webSocketPrivate.SendAsync("ping");
                     }
                     else
                     {
+                        // half-open: ReadyState stuck Open but pong is stale. ReconnectPrivateSocket skips an
+                        // Open socket (guard at its start), so it must be force-torn-down first, otherwise a
+                        // silent half-open connection is never recovered. The dead-socket case is unchanged.
+                        if (_webSocketPrivate != null
+                            && _webSocketPrivate.ReadyState == WebSocketState.Open)
+                        {
+                            DetachPrivateSocketEvents(_webSocketPrivate);
+                            DisposeSocketAsync(_webSocketPrivate);
+                            _webSocketPrivate = null;
+                        }
+
+                        // re-arm the stamp so the fresh connection gets a fair pong window
+                        Interlocked.Exchange(ref _privateLastPongTicks, DateTime.Now.Ticks);
+
                         // the private socket is recreated seamlessly, like the public ones:
                         // no full connector restart. Full restart only after 3 failed attempts
                         ReconnectPrivateSocket();
@@ -2070,6 +2231,9 @@ namespace OsEngine.Market.Servers.OKX
                 // the Opened hook (instruments channel on the first socket) and the Closed lookup must see the final state
                 WebSocket newSocket = CreateNewPublicSocket();
                 wrapper.Socket = newSocket;
+                // socket swapped under the same wrapper: re-arm the pong stamp so the fresh connection
+                // is not judged half-open before its first pong arrives
+                StampPublicAlive(wrapper);
 
                 DateTime timeEnd = DateTime.Now.AddSeconds(10);
                 while (newSocket.ReadyState != WebSocketState.Open)
@@ -2116,7 +2280,7 @@ namespace OsEngine.Market.Servers.OKX
                 // a new connection has a fresh 480 requests/hour budget, no gate is needed
                 List<Dictionary<string, string>> argsCopy;
 
-                lock (wrapper.Subscriptions)
+                lock (wrapper.SubscriptionsLocker)
                 {
                     argsCopy = new List<Dictionary<string, string>>(wrapper.Subscriptions);
                 }
@@ -2267,7 +2431,7 @@ namespace OsEngine.Market.Servers.OKX
             });
         }
 
-        // diagnostics helper: counts TCP connections to the OKX websocket port on this IP.
+        // diagnostics helper: counts TCP connections to the OKX websocket host on this IP.
         // Includes REST keep-alive connections, other OsEngine instances and other apps,
         // so it is an upper estimate of the per-IP connection budget usage, not an exact number
         private int GetActiveOkxConnectionCount()
@@ -2277,11 +2441,17 @@ namespace OsEngine.Market.Servers.OKX
                 System.Net.NetworkInformation.TcpConnectionInformation[] connections =
                     System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections();
 
+                // OKX websockets use the default https port since port 8443 was retired, so the port alone
+                // would also count every other https connection: match the websocket host's addresses too
+                string webSocketUrl = _demoMode ? _webSocketUrlPublicDemo : _webSocketUrlPublic;
+                HashSet<IPAddress> okxAddresses = new HashSet<IPAddress>(Dns.GetHostAddresses(new Uri(webSocketUrl).Host));
+
                 int count = 0;
 
                 for (int i = 0; i < connections.Length; i++)
                 {
-                    if (connections[i].RemoteEndPoint.Port == 8443)
+                    if (connections[i].RemoteEndPoint.Port == 443
+                        && okxAddresses.Contains(connections[i].RemoteEndPoint.Address))
                     {
                         count++;
                     }
@@ -2373,6 +2543,7 @@ namespace OsEngine.Market.Servers.OKX
                     // up to 10 seconds of waiting must not stall the check-alive thread
                     OkxSocketWrapper newWrapper = new OkxSocketWrapper();
                     newWrapper.Socket = CreateNewPublicSocket();
+                    StampPublicAlive(newWrapper);
 
                     if (newWrapper.Socket != null)
                     {
@@ -2540,7 +2711,11 @@ namespace OsEngine.Market.Servers.OKX
                 }
                 else
                 {
-                    SendLogMessage($"GetFundingHistory error. Code: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"GetFundingHistory error. Code: {response.StatusCode} || msg: {response.Content}. Error: {err}", LogMessageType.Error);
                 }
             }
             catch (Exception error)
@@ -2570,7 +2745,7 @@ namespace OsEngine.Market.Servers.OKX
                 wrapper.Socket.SendAsync(JsonConvert.SerializeObject(subscribeRequest));
             }
 
-            lock (wrapper.Subscriptions)
+            lock (wrapper.SubscriptionsLocker)
             {
                 wrapper.Subscriptions.AddRange(args);
             }
@@ -2655,7 +2830,7 @@ namespace OsEngine.Market.Servers.OKX
                         // one frame per socket (OKX limits subscribe/unsubscribe/login to 480 per connection per hour)
                         List<Dictionary<string, string>> unsubscribeArgs;
 
-                        lock (wrappers[i].Subscriptions)
+                        lock (wrappers[i].SubscriptionsLocker)
                         {
                             unsubscribeArgs = new List<Dictionary<string, string>>(wrappers[i].Subscriptions);
                         }
@@ -3147,7 +3322,7 @@ namespace OsEngine.Market.Servers.OKX
 
                     Portfolios.Add(portfolioInitial);
 
-                    PortfolioEvent(Portfolios);
+                    PortfolioEvent?.Invoke(Portfolios);
                 }
 
                 if (assets.data == null ||
@@ -3760,10 +3935,7 @@ namespace OsEngine.Market.Servers.OKX
                         continue;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(newOrder);
-                    }
+                    MyOrderEvent?.Invoke(newOrder);
 
                     if (newOrder.State == OrderStateType.Partial
                         || newOrder.State == OrderStateType.Done)
@@ -3974,7 +4146,7 @@ namespace OsEngine.Market.Servers.OKX
                     //absend
                     //data.Rho = greeks.rho;
 
-                    AdditionalMarketDataEvent(data);
+                    AdditionalMarketDataEvent?.Invoke(data);
                 }
             }
             catch (Exception exception)
@@ -4168,7 +4340,111 @@ namespace OsEngine.Market.Servers.OKX
         // docs: 20 requests per 2 seconds for set position mode
         private RateGate _rateGatePositionMode = new RateGate(1, TimeSpan.FromMilliseconds(100));
 
+        // docs: for a lead trader (copy trading) place order is limited to 4 requests per 2 seconds on each lead instrument.
+        // Such orders go through their own queue: waiting in SendOrder would also hold cancels and other instruments
+        private OkxOrderThrottle _leadOrders = new OkxOrderThrottle(4, 2050, 3);
+
+        private AutoResetEvent _leadOrdersSignal = new AutoResetEvent(false);
+
+        private Thread _leadOrdersThread;
+
+        // roleType from account/config: 0 - general user, 1 - lead trader, 2 - copy trader. null - not known yet
+        private volatile string _accountRole;
+
+        private bool IsLeadOrder(Order order)
+        {
+            // while the role is unknown the strict limit is kept: it is safe for any account
+            return (string.IsNullOrEmpty(_accountRole) || _accountRole == "1")
+                && order.SecurityNameCode.EndsWith("-SWAP");
+        }
+
         public void SendOrder(Order order)
+        {
+            if (IsLeadOrder(order) == false)
+            {
+                SendOrderToExchange(order);
+                return;
+            }
+
+            _leadOrders.Enqueue(order);
+
+            if (_leadOrdersThread == null)
+            {
+                _leadOrdersThread = new Thread(LeadOrdersThreadArea);
+                _leadOrdersThread.Name = "OkxLeadOrders";
+                _leadOrdersThread.IsBackground = true;
+                _leadOrdersThread.Start();
+            }
+
+            _leadOrdersSignal.Set();
+        }
+
+        private void LeadOrdersThreadArea()
+        {
+            while (IsCompletelyDeleted == false)
+            {
+                try
+                {
+                    if (ServerStatus == ServerConnectStatus.Disconnect)
+                    {
+                        FailLeadOrders();
+                        _leadOrdersSignal.WaitOne(1000);
+                        continue;
+                    }
+
+                    Order order = _leadOrders.TryTake(Environment.TickCount64, out long waitMs);
+
+                    if (order == null)
+                    {
+                        // not longer than a second: the connection may be lost while orders are waiting
+                        _leadOrdersSignal.WaitOne(waitMs < 0 ? 1000 : (int)Math.Min(waitMs, 1000));
+                        continue;
+                    }
+
+                    try
+                    {
+                        SendOrderToExchange(order);
+                    }
+                    finally
+                    {
+                        _leadOrders.SetSent(order, Environment.TickCount64);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SendLogMessage($"LeadOrdersThreadArea - {ex.ToString()}", LogMessageType.Error);
+                    Thread.Sleep(1000);
+                }
+            }
+        }
+
+        // the connection is lost: waiting orders fail, as AServer does with new ones. Otherwise they would go out later at an old price
+        private void FailLeadOrders()
+        {
+            List<Order> orders = _leadOrders.TakeAll();
+
+            for (int i = 0; i < orders.Count; i++)
+            {
+                SendLogMessage($"Order {orders[i].NumberUser} ({orders[i].SecurityNameCode}) was waiting for the OKX rate limit " +
+                    "when the connection was lost. Order is not sent.", LogMessageType.Error);
+                CreateOrderFail(orders[i]);
+            }
+        }
+
+        // 50011 - rate limit reached: the order is not placed, it can be sent again
+        private bool TryRepeatByRateLimit(Order order, string code)
+        {
+            if (code != "50011"
+                || _leadOrders.TryReturn(order, Environment.TickCount64) == false)
+            {
+                return false;
+            }
+
+            SendLogMessage($"Order {order.NumberUser} ({order.SecurityNameCode}): OKX rate limit reached, the order will be sent again.", LogMessageType.System);
+            return true;
+        }
+
+        private void SendOrderToExchange(Order order)
         {
             _rateGatePlaceOrder.WaitToProceed();
 
@@ -4266,6 +4542,211 @@ namespace OsEngine.Market.Servers.OKX
             }
         }
 
+        #region Exchange emergency stop (IServerExchangeStop)
+
+        // Algo order "conditional" with a stop-loss only: slOrdPx -1 = market, closeFraction 1 = close the whole position
+        // (sz must be empty then; posSide net needs reduceOnly). One such full-close order per position is allowed.
+
+        private bool OkxExchangeStopAnswer(string content, out JObject obj, out string message)
+        {
+            obj = null;
+            message = null;
+
+            try
+            {
+                obj = JObject.Parse(content);
+            }
+            catch (Exception ex)
+            {
+                message = "Bad answer: " + content + " " + ex.Message;
+                return false;
+            }
+
+            string code = obj["code"]?.ToString();
+            JArray data = obj["data"] as JArray;
+            string sCode = data != null && data.Count > 0 ? data[0]["sCode"]?.ToString() : null;
+
+            if (code != "0" || (sCode != null && sCode != "0"))
+            {
+                string sMsg = data != null && data.Count > 0 ? data[0]["sMsg"]?.ToString() : null;
+                message = (sCode ?? code) + ": " + (string.IsNullOrEmpty(sMsg) ? obj["msg"]?.ToString() : sMsg);
+                return false;
+            }
+
+            return true;
+        }
+
+        public bool PlaceExchangeStop(string securityNameCode, Side positionDirection, decimal triggerPrice, decimal volume,
+            string clientId, out string exchangeId, out string message)
+        {
+            exchangeId = null;
+
+            if (triggerPrice <= 0)
+            {
+                message = "Trigger price is zero";
+                return false;
+            }
+
+            if (securityNameCode.EndsWith("-SWAP") == false)
+            {
+                message = "Exchange stop is supported only for SWAP";
+                return false;
+            }
+
+            decimal priceStep;
+            decimal volumeStep;
+            decimal minTradeAmount;
+            GetOrderSteps(securityNameCode, out priceStep, out volumeStep, out minTradeAmount);
+
+            string posSide = "net";
+
+            if (HedgeMode)
+            {
+                posSide = positionDirection == Side.Buy ? "long" : "short";
+            }
+
+            Dictionary<string, object> request = new Dictionary<string, object>();
+            request.Add("instId", securityNameCode);
+            request.Add("tdMode", _marginMode);
+            request.Add("side", positionDirection == Side.Buy ? "sell" : "buy");
+            request.Add("posSide", posSide);
+            request.Add("ordType", "conditional");
+            request.Add("slTriggerPx", TruncateToStep(triggerPrice, priceStep).ToString(CultureInfo.InvariantCulture));
+            request.Add("slOrdPx", "-1");
+            request.Add("slTriggerPxType", "last");
+            request.Add("closeFraction", "1");
+
+            if (posSide == "net")
+            {
+                request.Add("reduceOnly", true);
+            }
+
+            if (string.IsNullOrEmpty(clientId) == false)
+            {
+                request.Add("algoClOrdId", clientId);
+            }
+
+            request.Add("tag", "5faf8b0e85c1BCDE");
+
+            HttpResponseMessage res = SendPrivatePost($"{_baseUrl}/api/v5/trade/order-algo", JsonConvert.SerializeObject(request));
+            string content = res.Content.ReadAsStringAsync().Result;
+
+            JObject obj;
+
+            if (OkxExchangeStopAnswer(content, out obj, out message) == false)
+            {
+                message = "HTTP " + res.StatusCode + " " + message;
+                return false;
+            }
+
+            exchangeId = (obj["data"] as JArray)?[0]?["algoId"]?.ToString();
+
+            if (string.IsNullOrEmpty(exchangeId))
+            {
+                message = "No algoId in answer: " + content;
+                return false;
+            }
+
+            return true;
+        }
+
+        public bool CancelExchangeStop(string securityNameCode, string exchangeId, out string message)
+        {
+            List<Dictionary<string, string>> request = new List<Dictionary<string, string>>();
+            request.Add(new Dictionary<string, string> { { "algoId", exchangeId }, { "instId", securityNameCode } });
+
+            HttpResponseMessage res = SendPrivatePost($"{_baseUrl}/api/v5/trade/cancel-algos", JsonConvert.SerializeObject(request));
+            string content = res.Content.ReadAsStringAsync().Result;
+
+            JObject obj;
+
+            if (OkxExchangeStopAnswer(content, out obj, out message))
+            {
+                return true;
+            }
+
+            // 51400-51402: стопа уже нет (исполнен, снят или не существует). Стоп «закрыть всю позицию» OKX снимает сама,
+            // когда позиция закрыта (тейк сетки), поэтому для робота это успех, как и у других бирж
+            if (message != null && (message.StartsWith("51400") || message.StartsWith("51401") || message.StartsWith("51402")
+                || message.Contains("does not exist")))
+            {
+                message = "already gone: " + message;
+                return true;
+            }
+
+            message = "HTTP " + res.StatusCode + " " + message;
+            return false;
+        }
+
+        public List<ExchangeStopOrder> GetExchangeStops(string securityNameCode, out string message)
+        {
+            List<ExchangeStopOrder> result = new List<ExchangeStopOrder>();
+            string after = null;
+
+            for (int page = 0; page < 10; page++)
+            {
+                string url = $"{_baseUrl}/api/v5/trade/orders-algo-pending?ordType=conditional&instType=SWAP";
+
+                if (string.IsNullOrEmpty(securityNameCode) == false)
+                {
+                    url += "&instId=" + securityNameCode;
+                }
+
+                if (string.IsNullOrEmpty(after) == false)
+                {
+                    url += "&after=" + after;
+                }
+
+                HttpResponseMessage res = GetPrivateRequest(url);
+                string content = res.Content.ReadAsStringAsync().Result;
+
+                JObject obj;
+
+                if (OkxExchangeStopAnswer(content, out obj, out message) == false)
+                {
+                    message = "HTTP " + res.StatusCode + " " + message;
+                    return null;
+                }
+
+                JArray data = obj["data"] as JArray;
+
+                if (data == null || data.Count == 0)
+                {
+                    break;
+                }
+
+                foreach (JToken o in data)
+                {
+                    string slTrigger = o["slTriggerPx"]?.ToString();
+
+                    if (string.IsNullOrEmpty(slTrigger))
+                    {
+                        continue;
+                    }
+
+                    ExchangeStopOrder stop = new ExchangeStopOrder();
+                    stop.ExchangeId = o["algoId"]?.ToString();
+                    stop.ClientId = o["algoClOrdId"]?.ToString();
+                    stop.SecurityNameCode = o["instId"]?.ToString();
+                    stop.PositionDirection = o["side"]?.ToString() == "sell" ? Side.Buy : Side.Sell;
+                    stop.TriggerPrice = ExchangeStopOrder.ParseDecimal(slTrigger);
+                    stop.Volume = ExchangeStopOrder.ParseDecimal(o["sz"]?.ToString());
+                    result.Add(stop);
+                    after = stop.ExchangeId;
+                }
+
+                if (data.Count < 100)
+                {
+                    break;
+                }
+            }
+
+            message = null;
+            return result;
+        }
+
+        #endregion
+
         private void SendOrderSwap(Order order)
         {
             try
@@ -4341,6 +4822,17 @@ namespace OsEngine.Market.Servers.OKX
                         || message.data.Count == 0
                         || message.data[0].sCode.Equals("0") == false)
                     {
+                        string errorCode = message != null
+                            && message.data != null
+                            && message.data.Count > 0
+                                ? message.data[0].sCode
+                                : message?.code;
+
+                        if (TryRepeatByRateLimit(order, errorCode))
+                        {
+                            return;
+                        }
+
                         CreateOrderFail(order);
 
                         string errorText = message != null
@@ -4352,6 +4844,11 @@ namespace OsEngine.Market.Servers.OKX
 
                         SendLogMessage($"SendOrderSwap - {errorText}", LogMessageType.Error);
                     }
+                }
+                else if (res.StatusCode == HttpStatusCode.TooManyRequests
+                    && TryRepeatByRateLimit(order, "50011"))
+                {
+                    return;
                 }
                 else
                 {
@@ -4367,6 +4864,10 @@ namespace OsEngine.Market.Servers.OKX
 
         // securities already logged for the volume fallback: the log goes out only once per instrument
         private HashSet<string> _volumeFallbackLogged = new HashSet<string>();
+
+        // Dedicated monitor: locking the HashSet itself exposes it as a lock to any code
+        // that reaches the field (bug-0735).
+        private readonly object _volumeFallbackLoggedLocker = new object();
 
         // rounds the value down to a multiple of the instrument step.
         // OKX rejects orders whose price or size is not aligned to tickSz / lotSz.
@@ -4406,7 +4907,7 @@ namespace OsEngine.Market.Servers.OKX
             }
             else
             {
-                lock (_volumeFallbackLogged)
+                lock (_volumeFallbackLoggedLocker)
                 {
                     if (_volumeFallbackLogged.Add(securityName))
                     {
@@ -4428,10 +4929,7 @@ namespace OsEngine.Market.Servers.OKX
         {
             order.State = OrderStateType.Fail;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         public bool CancelOrder(Order order)
@@ -4527,10 +5025,7 @@ namespace OsEngine.Market.Servers.OKX
 
             for (int i = 0; i < orders.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -4559,6 +5054,12 @@ namespace OsEngine.Market.Servers.OKX
 
         public OrderStateType GetOrderStatus(Order order)
         {
+            if (_leadOrders.Contains(order))
+            {
+                // the order is still waiting for the rate limit, the exchange does not know it yet
+                return OrderStateType.None;
+            }
+
             try
             {
                 if (_timeOrdersCashCreate.AddSeconds(2) < DateTime.Now)
@@ -4618,7 +5119,7 @@ namespace OsEngine.Market.Servers.OKX
 
                     for (int i2 = 0; tradesInOrder != null && i2 < tradesInOrder.Count; i2++)
                     {
-                        MyTradeEvent(tradesInOrder[i2]);
+                        MyTradeEvent?.Invoke(tradesInOrder[i2]);
                     }
                 }
 
@@ -5105,10 +5606,28 @@ namespace OsEngine.Market.Servers.OKX
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "OKX";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

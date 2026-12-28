@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Windows.Forms.Integration;
 using OsEngine.Entity;
 using OsEngine.Language;
@@ -79,69 +80,141 @@ namespace OsEngine.OsOptimizer
 
         public int GetMaxBotsCount()
         {
-            if (_parameters == null ||
-                _parametersOn == null)
+            // Пара списков снимается и считается под локом: подсчёт мутирует живые параметры,
+            // а геттеры пересобирают поля между двумя проходами (BUG-0341)
+            lock (ParametersLock)
             {
-                return 0;
+                List<IIStrategyParameter> parameters = _parameters;
+                List<bool> parametersOn = _parametersOn;
+
+                if (parameters == null ||
+                    parametersOn == null)
+                {
+                    return 0;
+                }
+
+                int value = _optimizerExecutor.BotCountOneFaze(parameters, parametersOn) * IterationCount * 2;
+
+                if (LastInSample)
+                {
+                    value = value - _optimizerExecutor.BotCountOneFaze(parameters, parametersOn);
+                }
+
+                return value;
             }
+        }
 
-            int value = _optimizerExecutor.BotCountOneFaze(_parameters, _parametersOn) * IterationCount * 2;
+        // Atomic replace: unique temp file per write; a leftover temp file never blocks the next write.
+        private void WriteFileAtomic(string path, Action<StreamWriter> writeBody)
+        {
+            string tempPath = path + "." + Path.GetRandomFileName() + ".tmp";
 
-            if (LastInSample)
+            try
             {
-                value = value - _optimizerExecutor.BotCountOneFaze(_parameters, _parametersOn);
-            }
+                using (FileStream stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write))
+                using (StreamWriter writer = new StreamWriter(stream))
+                {
+                    writeBody(writer);
 
-            return value;
+                    writer.Flush();
+
+                    // сброс буферов ОС: на .tmp уже лежат полные данные до замены (BUG-0404)
+                    stream.Flush(true);
+                }
+
+                if (File.Exists(path))
+                {
+                    File.Replace(tempPath, path, null);
+                }
+                else
+                {
+                    File.Move(tempPath, path);
+                }
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        try
+                        {
+                            File.Delete(tempPath);
+                        }
+                        catch (IOException)
+                        {
+                            // one retry: a transient lock on own temp may release within milliseconds
+                            Thread.Sleep(100);
+                            File.Delete(tempPath);
+                        }
+                    }
+                }
+                catch (Exception cleanupError)
+                {
+                    SendLogMessage(@"Cannot remove " + tempPath + @". " + cleanupError.ToString(), LogMessageType.Error);
+                }
+
+                throw;
+            }
         }
 
         private void Save()
         {
-            try
+            lock (_settingsWriteLock)
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\OptimizerSettings.txt", false)
-                    )
+                try
                 {
-                    writer.WriteLine(ThreadsCount);
-                    writer.WriteLine(StrategyName);
-                    writer.WriteLine(_startDeposit);
+                    WriteFileAtomic(@"Engine\OptimizerSettings.txt", writer =>
+                    {
+                        writer.WriteLine(ThreadsCount);
+                        writer.WriteLine(StrategyName);
+                        writer.WriteLine(_startDeposit);
 
-                    writer.WriteLine(_filterProfitValue);
-                    writer.WriteLine(_filterProfitIsOn);
-                    writer.WriteLine(_filterMaxDrawDownValue);
-                    writer.WriteLine(_filterMaxDrawDownIsOn);
-                    writer.WriteLine(_filterMiddleProfitValue);
-                    writer.WriteLine(_filterMiddleProfitIsOn);
-                    writer.WriteLine(_filterProfitFactorValue);
-                    writer.WriteLine(_filterProfitFactorIsOn);
+                        writer.WriteLine(_filterProfitValue);
+                        writer.WriteLine(_filterProfitIsOn);
+                        writer.WriteLine(_filterMaxDrawDownValue);
+                        writer.WriteLine(_filterMaxDrawDownIsOn);
+                        writer.WriteLine(_filterMiddleProfitValue);
+                        writer.WriteLine(_filterMiddleProfitIsOn);
+                        writer.WriteLine(_filterProfitFactorValue);
+                        writer.WriteLine(_filterProfitFactorIsOn);
 
-                    writer.WriteLine(_timeStart.ToString(CultureInfo.InvariantCulture));
-                    writer.WriteLine(_timeEnd.ToString(CultureInfo.InvariantCulture));
-                    writer.WriteLine(_percentOnFiltration);
+                        writer.WriteLine(_timeStart.ToString(CultureInfo.InvariantCulture));
+                        writer.WriteLine(_timeEnd.ToString(CultureInfo.InvariantCulture));
+                        writer.WriteLine(_percentOnFiltration);
 
-                    writer.WriteLine(_filterDealsCountValue);
-                    writer.WriteLine(_filterDealsCountIsOn);
-                    writer.WriteLine(_isScript);
-                    writer.WriteLine(_iterationCount);
-                    writer.WriteLine(_commissionType);
-                    writer.WriteLine(_commissionValue);
-                    writer.WriteLine(_lastInSample);
-                    writer.WriteLine(_orderExecutionType);
-                    writer.WriteLine(_slippageToSimpleOrder);
-                    writer.WriteLine(_slippageToStopOrder);
-                    writer.WriteLine(_cacheIndicatorsIsOn);
+                        writer.WriteLine(_filterDealsCountValue);
+                        writer.WriteLine(_filterDealsCountIsOn);
+                        writer.WriteLine(_isScript);
+                        writer.WriteLine(_iterationCount);
+                        writer.WriteLine(_commissionType);
+                        writer.WriteLine(_commissionValue);
+                        writer.WriteLine(_lastInSample);
+                        writer.WriteLine(_orderExecutionType);
+                        writer.WriteLine(_slippageToSimpleOrder);
+                        writer.WriteLine(_slippageToStopOrder);
+                        writer.WriteLine(_cacheIndicatorsIsOn);
 
-                    writer.Close();
+                        // FEATURE-0089: строка 26 — таймаут зависшего прогона; аддитивно в конец
+                        writer.WriteLine(_hangingTestTimeoutSeconds);
+                    });
+
+                    // FEATURE-0139 (AC7): файл перезаписан целиком — строка 1 точно валидна
+                    ThreadsCountFileNeedsRepair = false;
                 }
-            }
-            catch (Exception error)
-            {
-                SendLogMessage(error.ToString(), LogMessageType.Error);
+                catch (Exception error)
+                {
+                    SendLogMessage(error.ToString(), LogMessageType.Error);
+                }
             }
         }
 
         private void Load()
         {
+            // FEATURE-0089: таймаут зависшего прогона — позиция 26; в поле, а не через
+            // сеттер, чтобы загрузка не триггерила Save(). Нет строки/файла/битое — 60.
+            _hangingTestTimeoutSeconds = ReadHangingTestTimeout(@"Engine\OptimizerSettings.txt");
+
             if (!File.Exists(@"Engine\OptimizerSettings.txt"))
             {
                 return;
@@ -150,7 +223,19 @@ namespace OsEngine.OsOptimizer
             {
                 using (StreamReader reader = new StreamReader(@"Engine\OptimizerSettings.txt"))
                 {
-                    _threadsCount = Convert.ToInt32(reader.ReadLine());
+                    // FEATURE-0139 (AC7): строка 1 валидируется; побита/нет строки/вне 1..256 —
+                    // дефолт 1, флаг починки (первый Save() перепишет строку), сообщение в журнал.
+                    // Раньше Convert.ToInt32 давал 0/исключение и ловушку ThreadsCount=0
+                    string threadsLine = reader.ReadLine();
+                    if (!TryParseThreadsCount(threadsLine, out _threadsCount))
+                    {
+                        _threadsCount = 1;
+                        ThreadsCountFileNeedsRepair = true;
+                        SendLogMessage(OsLocalization.ConvertToLocString(
+                            @"Eng:OptimizerSettings.txt contains an invalid threads count. Default 1 is used" +
+                            @"_Ru:В файле настроек испорчено число потоков (threads). Применён дефолт 1_"),
+                            LogMessageType.Error);
+                    }
                     _strategyName = reader.ReadLine();
                     _startDeposit = reader.ReadLine().ToDecimal();
                     _filterProfitValue = reader.ReadLine().ToDecimal();
@@ -286,19 +371,72 @@ namespace OsEngine.OsOptimizer
 
         private void _storage_TimeChangeEvent(DateTime timeStart, DateTime timeEnd)
         {
-            TimeStart = timeStart;
-            TimeEnd = timeEnd;
+            if (Storage.IsDeleted)
+            {
+                return;
+            }
+
+            ApplyStorageTimeRange(timeStart, timeEnd);
         }
 
         private void _storage_SecuritiesChangeEvent(List<Security> securities)
         {
+            if (Storage.IsDeleted)
+            {
+                return;
+            }
+
             if (NewSecurityEvent != null)
             {
                 NewSecurityEvent(securities);
             }
 
-            TimeStart = Storage.TimeStart;
-            TimeEnd = Storage.TimeEnd;
+            ApplyStorageTimeRange(Storage.TimeStart, Storage.TimeEnd);
+        }
+
+        // Storage range reports data availability; a user-picked window must survive dataset reloads.
+        private void ApplyStorageTimeRange(DateTime rangeStart, DateTime rangeEnd)
+        {
+            DateTime oldStart = TimeStart;
+            DateTime oldEnd = TimeEnd;
+
+            if (oldStart == DateTime.MinValue || oldEnd == DateTime.MinValue)
+            {
+                TimeStart = rangeStart;
+                TimeEnd = rangeEnd;
+                return;
+            }
+
+            DateTime newStart = oldStart < rangeStart ? rangeStart : oldStart;
+            DateTime newEnd = oldEnd > rangeEnd ? rangeEnd : oldEnd;
+
+            if (newStart > newEnd)
+            {
+                // A per-side clamp would invert the window, so only the full data range is valid
+                SendLogMessage($"Optimizer dates: window {oldStart:yyyy-MM-dd}..{oldEnd:yyyy-MM-dd} is outside data range {rangeStart:yyyy-MM-dd}..{rangeEnd:yyyy-MM-dd}, data range adopted", LogMessageType.System);
+                TimeStart = rangeStart;
+                TimeEnd = rangeEnd;
+                return;
+            }
+
+            if (newStart == oldStart && newEnd == oldEnd)
+            {
+                return;
+            }
+
+            SendLogMessage($"Optimizer dates: window {oldStart:yyyy-MM-dd}..{oldEnd:yyyy-MM-dd} clamped to data range {rangeStart:yyyy-MM-dd}..{rangeEnd:yyyy-MM-dd}", LogMessageType.System);
+            TimeStart = newStart;
+            TimeEnd = newEnd;
+        }
+
+        // MinValue pair is the engine "not set" marker; the next storage reload adopts the real range.
+        public void ResetDataPeriods()
+        {
+            if (TimeStart != DateTime.MinValue || TimeEnd != DateTime.MinValue)
+            {
+                TimeStart = DateTime.MinValue;
+                TimeEnd = DateTime.MinValue;
+            }
         }
 
         public event Action<List<Security>> NewSecurityEvent;
@@ -307,11 +445,105 @@ namespace OsEngine.OsOptimizer
 
         #region Management
 
+        /// <summary>
+        /// Таймаут зависшего прогона по умолчанию, секунд (FEATURE-0089, AC6).
+        /// </summary>
+        public const int HangingTestTimeoutDefault = 60;
+
+        /// <summary>
+        /// Через сколько секунд бездействия Play-пота принудительно снимать прогон (30/60/120 в UI).
+        /// </summary>
+        public int HangingTestTimeoutSeconds
+        {
+            get { return _hangingTestTimeoutSeconds; }
+            set
+            {
+                _hangingTestTimeoutSeconds = value;
+                Save();
+            }
+        }
+        private int _hangingTestTimeoutSeconds = HangingTestTimeoutDefault;
+
+        /// <summary>
+        /// Прочитать таймаут зависшего прогона из OptimizerSettings.txt (позиция 26).
+        /// Старый файл без строки, отсутствие файла, пустое или битое значение —
+        /// 60 без исключения (AC7). Лишние строки после значения игнорируются.
+        /// </summary>
+        public static int ReadHangingTestTimeout(string settingsFilePath)
+        {
+            try
+            {
+                if (File.Exists(settingsFilePath) == false)
+                {
+                    return HangingTestTimeoutDefault;
+                }
+
+                using (StreamReader reader = new StreamReader(settingsFilePath))
+                {
+                    for (int i = 0; i < 25; i++)
+                    {
+                        if (reader.ReadLine() == null)
+                        {
+                            return HangingTestTimeoutDefault;
+                        }
+                    }
+
+                    string line = reader.ReadLine();
+
+                    int value;
+
+                    if (line == null
+                        || int.TryParse(line.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value) == false)
+                    {
+                        return HangingTestTimeoutDefault;
+                    }
+
+                    return value;
+                }
+            }
+            catch (Exception)
+            {
+                return HangingTestTimeoutDefault;
+            }
+        }
+
+        /// <summary>FEATURE-0139: единая верхняя граница числа потоков для UI, сеттера и MCP</summary>
+        public const int MaxThreadsCount = 256;
+
+        public static bool IsValidThreadsCount(int value)
+        {
+            return value >= 1 && value <= MaxThreadsCount;
+        }
+
+        /// <summary>FEATURE-0139 (AC2): разбор ручного ввода — trim, int по InvariantCulture, диапазон 1..256</summary>
+        public static bool TryParseThreadsCount(string text, out int value)
+        {
+            value = 0;
+            return int.TryParse((text ?? string.Empty).Trim(), NumberStyles.None,
+                CultureInfo.InvariantCulture, out value)
+                && IsValidThreadsCount(value);
+        }
+
+        /// <summary>FEATURE-0139 (AC7): в существующем OptimizerSettings.txt строка 1 побита или вне
+        /// диапазона — применён дефолт 1; первый Save() чинит файл и снимает флаг</summary>
+        public bool ThreadsCountFileNeedsRepair { get; private set; }
+
         public int ThreadsCount
         {
             get { return _threadsCount; }
             set
             {
+                // FEATURE-0139 (AC6): вне 1..MaxThreadsCount — отказ без присваивания, Save() и
+                // события, чтобы отклонённая запись не испортила файл и не сбросила ввод в UI
+                if (!IsValidThreadsCount(value))
+                {
+                    SendLogMessage(OsLocalization.ConvertToLocString(
+                        @"Eng:Invalid threads count. Valid range is 1.." + MaxThreadsCount +
+                        @"_Ru:Недопустимое число потоков. Допустимый диапазон 1.." + MaxThreadsCount + @"_"),
+                        LogMessageType.Error);
+                    return;
+                }
+
                 _threadsCount = value;
                 Save();
 
@@ -687,21 +919,26 @@ namespace OsEngine.OsOptimizer
 
         public void SaveClearingInfo()
         {
-            try
+            lock (_settingsWriteLock)
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + @"OptimizerMasterClearings.txt", false))
+                try
                 {
-                    for (int i = 0; i < ClearingTimes.Count; i++)
+                    // A local reference keeps the loop atomic against a field reassignment mid-save.
+                    List<OrderClearing> clearings = ClearingTimes;
+                    using (StreamWriter writer = new StreamWriter(@"Engine\" + @"OptimizerMasterClearings.txt", false))
                     {
-                        writer.WriteLine(ClearingTimes[i].GetSaveString());
-                    }
+                        for (int i = 0; i < clearings.Count; i++)
+                        {
+                            writer.WriteLine(clearings[i].GetSaveString());
+                        }
 
-                    writer.Close();
+                        writer.Close();
+                    }
                 }
-            }
-            catch (Exception)
-            {
-                // ignored
+                catch (Exception)
+                {
+                    // ignored
+                }
             }
         }
 
@@ -739,22 +976,28 @@ namespace OsEngine.OsOptimizer
 
         public void CreateNewClearing()
         {
-            OrderClearing newClearing = new OrderClearing();
+            lock (_settingsWriteLock)
+            {
+                OrderClearing newClearing = new OrderClearing();
 
-            newClearing.Time = new DateTime(2000, 1, 1, 19, 0, 0);
-            ClearingTimes.Add(newClearing);
-            SaveClearingInfo();
+                newClearing.Time = new DateTime(2000, 1, 1, 19, 0, 0);
+                ClearingTimes.Add(newClearing);
+                SaveClearingInfo();
+            }
         }
 
         public void RemoveClearing(int num)
         {
-            if (num > ClearingTimes.Count)
+            lock (_settingsWriteLock)
             {
-                return;
-            }
+                if (num < 0 || num >= ClearingTimes.Count)
+                {
+                    return;
+                }
 
-            ClearingTimes.RemoveAt(num);
-            SaveClearingInfo();
+                ClearingTimes.RemoveAt(num);
+                SaveClearingInfo();
+            }
         }
 
         #endregion
@@ -765,21 +1008,26 @@ namespace OsEngine.OsOptimizer
 
         public void SaveNonTradePeriods()
         {
-            try
+            lock (_settingsWriteLock)
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + @"OptimizerMasterNonTradePeriods.txt", false))
+                try
                 {
-                    for (int i = 0; i < NonTradePeriods.Count; i++)
+                    // A local reference keeps the loop atomic against a field reassignment mid-save.
+                    List<NonTradePeriod> periods = NonTradePeriods;
+                    using (StreamWriter writer = new StreamWriter(@"Engine\" + @"OptimizerMasterNonTradePeriods.txt", false))
                     {
-                        writer.WriteLine(NonTradePeriods[i].GetSaveString());
-                    }
+                        for (int i = 0; i < periods.Count; i++)
+                        {
+                            writer.WriteLine(periods[i].GetSaveString());
+                        }
 
-                    writer.Close();
+                        writer.Close();
+                    }
                 }
-            }
-            catch (Exception)
-            {
-                // ignored
+                catch (Exception)
+                {
+                    // ignored
+                }
             }
         }
 
@@ -817,21 +1065,27 @@ namespace OsEngine.OsOptimizer
 
         public void CreateNewNonTradePeriod()
         {
-            NonTradePeriod newClearing = new NonTradePeriod();
+            lock (_settingsWriteLock)
+            {
+                NonTradePeriod newClearing = new NonTradePeriod();
 
-            NonTradePeriods.Add(newClearing);
-            SaveNonTradePeriods();
+                NonTradePeriods.Add(newClearing);
+                SaveNonTradePeriods();
+            }
         }
 
         public void RemoveNonTradePeriod(int num)
         {
-            if (num > NonTradePeriods.Count)
+            lock (_settingsWriteLock)
             {
-                return;
-            }
+                if (num < 0 || num >= NonTradePeriods.Count)
+                {
+                    return;
+                }
 
-            NonTradePeriods.RemoveAt(num);
-            SaveNonTradePeriods();
+                NonTradePeriods.RemoveAt(num);
+                SaveNonTradePeriods();
+            }
         }
 
         #endregion
@@ -1241,18 +1495,22 @@ namespace OsEngine.OsOptimizer
                     return null;
                 }
 
-                // старый список не очищаем: его может держать окно оптимизатора,
-                // очистка молча обнуляла ручные правки в таблице параметров
-                _parameters = new List<IIStrategyParameter>();
-
-                for (int i = 0; i < bot.Parameters.Count; i++)
+                // Пересборка общего списка под локом: конкурентный пересчёт не должен увидеть
+                // частично очищенное или null-состояние (BUG-0341). Старый список не очищаем: его может держать
+                // окно оптимизатора, очистка молча обнуляла ручные правки в таблице параметров (наш патч 2026-09-21)
+                lock (ParametersLock)
                 {
-                    _parameters.Add(bot.Parameters[i]);
-                }
+                    _parameters = new List<IIStrategyParameter>();
 
-                for (int i = 0; i < _parameters.Count; i++)
-                {
-                    GetValueParameterSaveByUser(_parameters[i]);
+                    for (int i = 0; i < bot.Parameters.Count; i++)
+                    {
+                        _parameters.Add(bot.Parameters[i]);
+                    }
+
+                    for (int i = 0; i < _parameters.Count; i++)
+                    {
+                        GetValueParameterSaveByUser(_parameters[i]);
+                    }
                 }
 
                 bot.Delete();
@@ -1283,12 +1541,15 @@ namespace OsEngine.OsOptimizer
                     return null;
                 }
 
-                // старый список не очищаем: его может держать окно оптимизатора
-                _parameters = new List<IIStrategyParameter>();
-
-                for (int i = 0; i < bot.Parameters.Count; i++)
+                // То же, что в Parameters: пересборка общего списка под локом (BUG-0341), старый список не очищаем
+                lock (ParametersLock)
                 {
-                    _parameters.Add(bot.Parameters[i]);
+                    _parameters = new List<IIStrategyParameter>();
+
+                    for (int i = 0; i < bot.Parameters.Count; i++)
+                    {
+                        _parameters.Add(bot.Parameters[i]);
+                    }
                 }
 
                 return _parameters;
@@ -1331,6 +1592,17 @@ namespace OsEngine.OsOptimizer
             }
         }
 
+        // Сериализация сетки параметров оптимизатора: пересчёт BotCountOneFaze мутирует живые
+        // объекты, а геттеры пересобирают поля; без лока счёт и файлы стандартов рвались на
+        // склейке (BUG-0341). UI-вызовов и _locker под ним нет. Вложенность односторонняя: Error-ветка
+        // гейта cap(>5 000 000) в BotCountOneFaze идёт через SendLogMessage в Log.ProcessMessage
+        // под lock(_lastErrorMessagesLock) (кольцо ошибок, BUG-0321); обратно в ParametersLock кольцо
+        // не входит — цикла нет.
+        public readonly object ParametersLock = new object();
+
+        // Writers of all settings files take this lock. Lock order: ParametersLock -> _settingsWriteLock.
+        private readonly object _settingsWriteLock = new object();
+
         private List<IIStrategyParameter> _parameters;
 
         private void GetValueParameterSaveByUser(IIStrategyParameter parameter)
@@ -1363,53 +1635,68 @@ namespace OsEngine.OsOptimizer
 
         public void SaveStandardParameters()
         {
-            if (_parameters == null ||
-                _parameters.Count == 0)
+            // Снимок живых параметров для файла стандартов под локом: конкурентный пересчёт,
+            // сбрасывающий значения в Start, не должен вклиниться в середину записи (BUG-0341)
+            lock (ParametersLock)
             {
-                return;
-            }
-
-            try
-            {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + _strategyName + @"_StandartOptimizerParameters.txt", false)
-                    )
+                lock (_settingsWriteLock)
                 {
-                    for (int i = 0; i < _parameters.Count; i++)
+                    if (_parameters == null ||
+                        _parameters.Count == 0)
                     {
-                        writer.WriteLine(_parameters[i].GetStringToSave());
+                        return;
                     }
 
-                    writer.Close();
+                    try
+                    {
+                        // Сериализация в .tmp под тем же локом: обрыв посреди записи
+                        // оставляет предыдущий файл целым (BUG-0404)
+                        WriteFileAtomic(@"Engine\" + _strategyName + @"_StandartOptimizerParameters.txt",
+                            writer =>
+                            {
+                                for (int i = 0; i < _parameters.Count; i++)
+                                {
+                                    writer.WriteLine(_parameters[i].GetStringToSave());
+                                }
+                            });
+                    }
+                    catch (Exception error)
+                    {
+                        SendLogMessage(error.ToString(), LogMessageType.Error);
+                    }
+
+                    SaveParametersOnOffByStrategy();
                 }
             }
-            catch (Exception)
-            {
-                // ignore
-            }
-
-            SaveParametersOnOffByStrategy();
         }
 
         public List<bool> ParametersOn
         {
             get
             {
-
-                _parametersOn = new List<bool>();
-                for (int i = 0; _parameters != null && i < _parameters.Count; i++)
+                // Публикация нового списка флагов под локом: переходное пустое/all-false
+                // состояние не должно попадаться конкурентному пересчёту (BUG-0341)
+                List<bool> result;
+                lock (ParametersLock)
                 {
-                    _parametersOn.Add(false);
+                    _parametersOn = new List<bool>();
+                    for (int i = 0; _parameters != null && i < _parameters.Count; i++)
+                    {
+                        _parametersOn.Add(false);
+                    }
+
+                    List<bool> parametersOnSaveBefore = GetParametersOnOffByStrategy();
+
+                    if (parametersOnSaveBefore != null &&
+                        parametersOnSaveBefore.Count == _parametersOn.Count)
+                    {
+                        _parametersOn = parametersOnSaveBefore;
+                    }
+
+                    result = _parametersOn;
                 }
 
-                List<bool> parametersOnSaveBefore = GetParametersOnOffByStrategy();
-
-                if (parametersOnSaveBefore != null &&
-                    parametersOnSaveBefore.Count == _parametersOn.Count)
-                {
-                    _parametersOn = parametersOnSaveBefore;
-                }
-
-                return _parametersOn;
+                return result;
             }
         }
         private List<bool> _parametersOn;
@@ -1443,30 +1730,30 @@ namespace OsEngine.OsOptimizer
 
         private void SaveParametersOnOffByStrategy()
         {
-            if (_parametersOn == null ||
-               _parametersOn.Count == 0)
+            lock (_settingsWriteLock)
             {
-                return;
-            }
-
-            try
-            {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + _strategyName + @"_StandartOptimizerParametersOnOff.txt", false)
-                    )
+                if (_parametersOn == null ||
+                   _parametersOn.Count == 0)
                 {
-                    for (int i = 0; i < _parametersOn.Count; i++)
-                    {
-                        writer.WriteLine(_parametersOn[i].ToString());
-                    }
+                    return;
+                }
 
-                    writer.Close();
+                try
+                {
+                    WriteFileAtomic(@"Engine\" + _strategyName + @"_StandartOptimizerParametersOnOff.txt",
+                        writer =>
+                        {
+                            for (int i = 0; i < _parametersOn.Count; i++)
+                            {
+                                writer.WriteLine(_parametersOn[i].ToString());
+                            }
+                        });
+                }
+                catch (Exception error)
+                {
+                    SendLogMessage(error.ToString(), LogMessageType.Error);
                 }
             }
-            catch (Exception)
-            {
-                // ignore
-            }
-
         }
 
         #endregion
@@ -1474,6 +1761,8 @@ namespace OsEngine.OsOptimizer
         #region Start optimization algorithm
 
         public OptimizerExecutor _optimizerExecutor;
+
+        public event Action RunStartedEvent;
 
         public bool Start()
         {
@@ -1486,8 +1775,10 @@ namespace OsEngine.OsOptimizer
             {
                 ProgressBarStatuses = new List<ProgressBarStatus>();
                 PrimeProgressBarStatus = new ProgressBarStatus();
+                return true;
             }
-            return true;
+
+            return false;
         }
 
         public void Stop()
@@ -1540,6 +1831,11 @@ namespace OsEngine.OsOptimizer
                             {
                                 errors.Add($"No data in storage for {simple.Connector.SecurityName} {simple.Connector.TimeFrame}");
                             }
+                            else if (HaveCandlesInPhasesHeadless(
+                                simple.Connector.SecurityName, simple.Connector.TimeFrame) == false)
+                            {
+                                errors.Add($"No data in storage for {simple.Connector.SecurityName} {simple.Connector.TimeFrame} within optimization phases");
+                            }
                         }
                     }
                     else if (sources[i].TabType == BotTabType.Index)
@@ -1556,6 +1852,11 @@ namespace OsEngine.OsOptimizer
                                     index.Tabs[i2].SecurityName, index.Tabs[i2].TimeFrame) == false)
                                 {
                                     errors.Add($"No data in storage for {index.Tabs[i2].SecurityName} {index.Tabs[i2].TimeFrame}");
+                                }
+                                else if (HaveCandlesInPhasesHeadless(
+                                    index.Tabs[i2].SecurityName, index.Tabs[i2].TimeFrame) == false)
+                                {
+                                    errors.Add($"No data in storage for {index.Tabs[i2].SecurityName} {index.Tabs[i2].TimeFrame} within optimization phases");
                                 }
                             }
                         }
@@ -1574,6 +1875,11 @@ namespace OsEngine.OsOptimizer
                                     screener.Tabs[i2].Connector.SecurityName, screener.Tabs[i2].Connector.TimeFrame) == false)
                                 {
                                     errors.Add($"No data in storage for {screener.Tabs[i2].Connector.SecurityName} {screener.Tabs[i2].Connector.TimeFrame}");
+                                }
+                                else if (HaveCandlesInPhasesHeadless(
+                                    screener.Tabs[i2].Connector.SecurityName, screener.Tabs[i2].Connector.TimeFrame) == false)
+                                {
+                                    errors.Add($"No data in storage for {screener.Tabs[i2].Connector.SecurityName} {screener.Tabs[i2].Connector.TimeFrame} within optimization phases");
                                 }
                             }
                         }
@@ -1659,6 +1965,22 @@ namespace OsEngine.OsOptimizer
             return false;
         }
 
+        private bool HaveCandlesInPhasesHeadless(string secName, TimeFrame timeFrame)
+        {
+            if (Storage == null || Storage.SecuritiesTester == null || Fazes == null)
+            {
+                return false;
+            }
+
+            // The record interval marks registered data coverage, not density. Border touch counts as covered.
+            return Storage.SecuritiesTester.Any(record => record.Security != null
+                && record.Security.Name == secName
+                && (record.TimeFrame == timeFrame
+                    || record.TimeFrame == TimeFrame.Sec1
+                    || record.TimeFrame == TimeFrame.Tick)
+                && Fazes.Any(faze => record.TimeStart <= faze.TimeEnd && record.TimeEnd >= faze.TimeStart));
+        }
+
         /// <summary>
         /// запуск оптимизации без модальных окон (для MCP API)
         /// </summary>
@@ -1668,6 +1990,10 @@ namespace OsEngine.OsOptimizer
             {
                 ProgressBarStatuses = new List<ProgressBarStatus>();
                 PrimeProgressBarStatus = new ProgressBarStatus();
+                if (RunStartedEvent != null)
+                {
+                    RunStartedEvent();
+                }
                 return true;
             }
 

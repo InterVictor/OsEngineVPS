@@ -166,6 +166,15 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                     }
 
                     response = client.Execute(requestRest);
+
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                    {
+                        SendLogMessage("Connect error. Url: " + requestStr + ". ResponseStatus: "
+                            + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                            + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                            LogMessageType.Error);
+                    }
                     break;
                 }
                 catch (Exception e)
@@ -176,7 +185,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                     {
                         SendLogMessage(e.Message, LogMessageType.Connect);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                         return;
                     }
                 }
@@ -265,7 +274,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -687,6 +696,15 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
 
                 IRestResponse responseMessage = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetTickDataFrom error. Url: " + "/futures/trades" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     List<DataTrade> tradeResponse = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new List<DataTrade>());
@@ -918,6 +936,15 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
 
                 IRestResponse responseCandleHistory = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseCandleHistory.ResponseStatus != ResponseStatus.Completed || responseCandleHistory.ErrorException != null)
+                {
+                    SendLogMessage("RequestCandleHistory error. Url: " + "/futures/candlesticks" + ". ResponseStatus: "
+                        + responseCandleHistory.ResponseStatus + ". StatusCode: " + responseCandleHistory.StatusCode + ". Error: "
+                        + (responseCandleHistory.ErrorException != null ? responseCandleHistory.ErrorException.ToString() : responseCandleHistory.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseCandleHistory.StatusCode == HttpStatusCode.OK)
                 {
                     List<DataCandle> responseData = JsonConvert.DeserializeAnonymousType(responseCandleHistory.Content, new List<DataCandle>());
@@ -1089,7 +1116,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
             }
         }
 
-        private string _socketActivateLocker = "socketAcvateLocker";
+        private readonly object _socketActivateLocker = new object();
 
         private void CheckSocketsActivate()
         {
@@ -1147,7 +1174,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1325,7 +1352,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1468,6 +1495,8 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                         _webSocketPublic.Add(newSocket);
                         webSocketPublic = newSocket;
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
 
                 if (webSocketPublic != null)
@@ -1502,6 +1531,33 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
             }
         }
 
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= WebSocketPublicNew_OnOpen;
+                socket.OnClose -= WebSocketPublicNew_OnClose;
+                socket.OnMessage -= WebSocketPublicNew_OnMessage;
+                socket.OnError -= WebSocketPublicNew_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+        }
+
         private void GetFundingHistory(string security)
         {
             try
@@ -1522,6 +1578,15 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                 }
 
                 IRestResponse responseMessage = client.Execute(requestRest);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetFundingHistory error. Url: " + "/futures/funding-rate" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -1565,6 +1630,15 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                 }
 
                 IRestResponse responseMessage = client.Execute(requestRest);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetContract error. Url: " + "/futures/contracts" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -2433,7 +2507,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                 {
                     SendLogMessage($"SendOrder. Error: {responseMessage.Content}", LogMessageType.Error);
                     order.State = OrderStateType.Fail;
-                    MyOrderEvent.Invoke(order);
+                    MyOrderEvent?.Invoke(order);
                 }
             }
             catch (Exception exception)
@@ -2489,7 +2563,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                     {
                         SendLogMessage($"Order num {order.NumberUser} canceled.", LogMessageType.Trade);
                         order.State = OrderStateType.Cancel;
-                        MyOrderEvent(order);
+                        MyOrderEvent?.Invoke(order);
                         return true;
                     }
                     else
@@ -2547,10 +2621,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                     continue;
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -2600,7 +2671,7 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
             if (orderOnMarket != null &&
                 MyOrderEvent != null)
             {
-                MyOrderEvent(orderOnMarket);
+                MyOrderEvent?.Invoke(orderOnMarket);
             }
 
             if (orderOnMarket.State == OrderStateType.Done
@@ -2825,6 +2896,15 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
 
                 IRestResponse response = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("SendGetQuery error. Url: " + fullUrl + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 return response;
             }
             catch (Exception ex)
@@ -2864,6 +2944,15 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
                 }
 
                 IRestResponse response = client.Execute(requestRest);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("SendPostQuery error. Url: " + fullUrl + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 return response;
             }
@@ -2926,8 +3015,28 @@ namespace OsEngine.Market.Servers.GateIo.GateIoFutures
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            if (LogMessageEvent != null)
-                LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "GateIoFutures";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

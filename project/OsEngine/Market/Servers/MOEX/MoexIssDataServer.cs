@@ -7,10 +7,13 @@ using Newtonsoft.Json.Linq;
 using OsEngine.Entity;
 using OsEngine.Logging;
 using OsEngine.Market.Servers.Entity;
-using RestSharp;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography.X509Certificates;
 using System.Windows;
 
 namespace OsEngine.Market.Servers.MOEX
@@ -64,6 +67,31 @@ namespace OsEngine.Market.Servers.MOEX
             return 0;
         }
 
+        /// <summary>
+        /// Точка инъекции «сейчас» для юнит-тестов (bug-0619). Возвращает текущий момент в UTC,
+        /// по умолчанию — системный UTC.
+        /// </summary>
+        internal static Func<DateTime> NowProviderUtc { get; set; } = delegate { return DateTime.UtcNow; };
+
+        /// <summary>
+        /// «Сейчас» по бирже. Анкетные даты ISS датированы Москвой (UTC+3, без летнего времени),
+        /// локальные сутки хоста вне MSK наступают раньше или позже биржевых (bug-0619).
+        /// </summary>
+        private static DateTime ExchangeNow()
+        {
+            Func<DateTime> provider = NowProviderUtc;
+            DateTime utcNow = provider == null ? DateTime.UtcNow : provider();
+
+            // Kind=Utc здесь физически сдвинут на +3 часа и врал бы; сравниваем как Unspecified с Unspecified
+            return DateTime.SpecifyKind(utcNow.AddMilliseconds(TimeManager.MoscowUtcOffsetMs),
+                DateTimeKind.Unspecified);
+        }
+
+        private static DateTime ExchangeToday()
+        {
+            return ExchangeNow().Date;
+        }
+
         #region 1 Constructor, Status, Connection
 
         public MoexDataServerRealization()
@@ -87,9 +115,9 @@ namespace OsEngine.Market.Servers.MOEX
 
         public void Connect(WebProxy proxy)
         {
-            string result = GetRequest("http://iss.moex.com/iss/engines/");
+            string result = GetRequest("https://iss.moex.com/iss/engines/");
 
-            if (result == null)
+            if (string.IsNullOrEmpty(result))
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
             }
@@ -105,7 +133,7 @@ namespace OsEngine.Market.Servers.MOEX
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -123,35 +151,42 @@ namespace OsEngine.Market.Servers.MOEX
 
         public void GetSecurities()
         {
-            List<Security> securities = new List<Security>();
-
-            SendLogMessage("Securities downloading...", LogMessageType.System);
-
-            List<string> engines = GetEngines();
-
-            List<string> markets = GetMarkets(engines);
-
-            List<string> classes = GetClasses(markets);
-
-            securities = GetSecurities(classes);
-
-            securities = CreateFuturesSection(securities);
-
-            HashSet<string> seenSecurities = new HashSet<string>();
-
-            for (int i = securities.Count - 1; i >= 0; i--)
+            try
             {
-                string key = securities[i].Name + "|" + securities[i].NameClass;
+                List<Security> securities = new List<Security>();
 
-                if (seenSecurities.Add(key) == false)
+                SendLogMessage("Securities downloading...", LogMessageType.System);
+
+                List<string> engines = GetEngines();
+
+                List<string> markets = GetMarkets(engines);
+
+                List<string> classes = GetClasses(markets);
+
+                securities = GetSecurities(classes);
+
+                securities = CreateFuturesSection(securities);
+
+                HashSet<string> seenSecurities = new HashSet<string>();
+
+                for (int i = securities.Count - 1; i >= 0; i--)
                 {
-                    securities.RemoveAt(i);
+                    string key = securities[i].Name + "|" + securities[i].NameClass;
+
+                    if (seenSecurities.Add(key) == false)
+                    {
+                        securities.RemoveAt(i);
+                    }
                 }
+
+                SecurityEvent?.Invoke(securities);
+
+                SendLogMessage("Securities downloaded. Count: " + securities.Count, LogMessageType.System);
             }
-
-            SecurityEvent?.Invoke(securities);
-
-            SendLogMessage("Securities downloaded. Count: " + securities.Count, LogMessageType.System);
+            catch (Exception ex)
+            {
+                SendLogMessage("Securities downloading error: " + ex.ToString(), LogMessageType.Error);
+            }
         }
 
         private List<Security> CreateFuturesSection(List<Security> securities)
@@ -168,8 +203,17 @@ namespace OsEngine.Market.Servers.MOEX
 
             List<string> names = new List<string>();
 
+            // F3: анкету синтетики истёкших берём у фьючерса той же базы, шаблон — первое вхождение базы
+            Dictionary<string, Security> templates = new Dictionary<string, Security>();
+
             for (int i = 0; i < allFutures.Count; i++)
             {
+                if (allFutures[i].Name.Length == 0
+                    || char.IsDigit(allFutures[i].Name[allFutures[i].Name.Length - 1]) == false)
+                {
+                    continue; // бессрочный фьючерс (тикер заканчивается маркером F, а не годом) — историю не генерируем
+                }
+
                 string name = allFutures[i].Name.Substring(0, allFutures[i].Name.Length - 2);
 
                 bool isInArray = false;
@@ -188,11 +232,32 @@ namespace OsEngine.Market.Servers.MOEX
                 }
 
                 names.Add(name);
+                templates[name] = allFutures[i];
             }
 
             for (int i = 0; i < names.Count; i++)
             {
-                securities.AddRange(GetFutNamesForTenYears(names[i], allFutures[0].NameId));
+                Security template;
+                if (templates.TryGetValue(names[i], out template) == false)
+                {
+                    template = allFutures[0]; // шаблона базы нет — явный фолбэк на первый фьючерс
+                }
+
+                List<Security> synthSecurities = GetFutNamesForTenYears(names[i], template.NameId);
+
+                foreach (Security synth in synthSecurities)
+                {
+                    synth.PriceStep = template.PriceStep;
+                    synth.PriceStepCost = template.PriceStepCost;
+                    synth.Decimals = template.Decimals;
+                    synth.Lot = template.Lot;
+                    synth.VolumeStep = 1m;
+                    synth.SecurityType = template.SecurityType;
+                    synth.Exchange = template.Exchange;
+                    synth.State = SecurityStateType.Close; // истёкший контракт — Close безусловно
+                }
+
+                securities.AddRange(synthSecurities);
             }
 
             return securities;
@@ -205,6 +270,9 @@ namespace OsEngine.Market.Servers.MOEX
 
             List<Security> newSecurities = new List<Security>();
 
+            // bug-0619: база года — от биржевого «сейчас», не от даты хоста
+            int currentYear = ExchangeNow().Year;
+
             for (int i = 0; i < 8; i++)
             {
                 if(futName == "BR"
@@ -214,11 +282,11 @@ namespace OsEngine.Market.Servers.MOEX
                     || futName == "KC"
                     || futName == "W4")
                 {
-                    newSecurities.AddRange(GetFuturesForOneYearOncePerMonth(futName, idEnding, DateTime.Now.Year - i - 2000));
+                    newSecurities.AddRange(GetFuturesForOneYearOncePerMonth(futName, idEnding, currentYear - i - 2000));
                 }
                 else
                 {
-                    newSecurities.AddRange(GetFuturesForOneYearOncePerQuarter(futName, idEnding, DateTime.Now.Year - i - 2000));
+                    newSecurities.AddRange(GetFuturesForOneYearOncePerQuarter(futName, idEnding, currentYear - i - 2000));
                 }
              }
 
@@ -230,6 +298,14 @@ namespace OsEngine.Market.Servers.MOEX
             int futEnd = Convert.ToInt32(year.ToString().Substring(1, 1));
 
             List<Security> sec = new List<Security>();
+
+            // bug-0619: стражи читают биржевое «сейчас» (дата хоста вне MSK даёт не те сутки).
+            // shortcut: снимок по одному на метод — один в GetFutNamesForTenYears и по снимку в каждом
+            // PerMonth/PerQuarter, то есть 9 вызовов ExchangeNow() на одно имя базы, ×N баз на выгрузку;
+            // биржевая полночь между ними даёт перечень от разных суток (±1 строка до следующей
+            // выгрузки). Единый снимок на выгрузку = вариант B (параметр DateTime из
+            // CreateFuturesSection).
+            DateTime exchangeNow = ExchangeNow();
 
             // 1 BRF6
             // 2 BRG6
@@ -252,8 +328,8 @@ namespace OsEngine.Market.Servers.MOEX
             month1.NameFull = futName + "-1." + year;
             sec.Add(month1);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 2)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 2)
             {
                 return sec;
             }
@@ -266,8 +342,8 @@ namespace OsEngine.Market.Servers.MOEX
             month2.NameFull = futName + "-2." + year;
             sec.Add(month2);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 3)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 3)
             {
                 return sec;
             }
@@ -280,8 +356,8 @@ namespace OsEngine.Market.Servers.MOEX
             month3.NameFull = futName + "-3." + year;
             sec.Add(month3);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 4)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 4)
             {
                 return sec;
             }
@@ -294,8 +370,8 @@ namespace OsEngine.Market.Servers.MOEX
             month4.NameFull = futName + "-4." + year;
             sec.Add(month4);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 5)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 5)
             {
                 return sec;
             }
@@ -308,8 +384,8 @@ namespace OsEngine.Market.Servers.MOEX
             month5.NameFull = futName + "-5." + year;
             sec.Add(month5);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 6)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 6)
             {
                 return sec;
             }
@@ -322,8 +398,8 @@ namespace OsEngine.Market.Servers.MOEX
             month6.NameFull = futName + "-6." + year;
             sec.Add(month6);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 7)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 7)
             {
                 return sec;
             }
@@ -336,8 +412,8 @@ namespace OsEngine.Market.Servers.MOEX
             month7.NameFull = futName + "-7." + year;
             sec.Add(month7);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 8)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 8)
             {
                 return sec;
             }
@@ -350,8 +426,8 @@ namespace OsEngine.Market.Servers.MOEX
             month8.NameFull = futName + "-8." + year;
             sec.Add(month8);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 9)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 9)
             {
                 return sec;
             }
@@ -364,8 +440,8 @@ namespace OsEngine.Market.Servers.MOEX
             month9.NameFull = futName + "-9." + year;
             sec.Add(month9);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 10)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 10)
             {
                 return sec;
             }
@@ -378,8 +454,8 @@ namespace OsEngine.Market.Servers.MOEX
             month10.NameFull = futName + "-10." + year;
             sec.Add(month10);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 11)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 11)
             {
                 return sec;
             }
@@ -392,8 +468,8 @@ namespace OsEngine.Market.Servers.MOEX
             month11.NameFull = futName + "-11." + year;
             sec.Add(month11);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 11)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 12)
             {
                 return sec;
             }
@@ -417,8 +493,12 @@ namespace OsEngine.Market.Servers.MOEX
 
             List<Security> sec = new List<Security>();
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 3)
+            // bug-0619: стражи читают биржевое «сейчас» (дата хоста вне MSK даёт не те сутки);
+            // снимок по одному на метод, см. shortcut в GetFuturesForOneYearOncePerMonth
+            DateTime exchangeNow = ExchangeNow();
+
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 3)
             {
                 return sec;
             }
@@ -430,8 +510,8 @@ namespace OsEngine.Market.Servers.MOEX
             one.NameFull = futName + "-3." + year;
             sec.Add(one);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 6)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 6)
             {
                 return sec;
             }
@@ -443,8 +523,8 @@ namespace OsEngine.Market.Servers.MOEX
             two.NameFull = futName + "-6." + year;
             sec.Add(two);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 9)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 9)
             {
                 return sec;
             }
@@ -456,8 +536,8 @@ namespace OsEngine.Market.Servers.MOEX
             three.NameFull = futName + "-9." + year;
             sec.Add(three);
 
-            if (DateTime.Now.Year == 2000 + year &&
-                DateTime.Now.Month < 12)
+            if (exchangeNow.Year == 2000 + year &&
+                exchangeNow.Month < 12)
             {
                 return sec;
             }
@@ -474,25 +554,49 @@ namespace OsEngine.Market.Servers.MOEX
 
         private List<string> GetEngines()
         {
-            // запрос типов площадок http://iss.moex.com/iss/engines.json
+            // запрос типов площадок https://iss.moex.com/iss/engines.json
 
-            string request = GetRequest("http://iss.moex.com/iss/engines.json");
+            string request = GetRequest("https://iss.moex.com/iss/engines.json");
 
             List<string> result = new List<string>();
 
+            if (string.IsNullOrEmpty(request))
+            {
+                SendLogMessage("GetEngines: empty response", LogMessageType.Error);
+                return result;
+            }
+
             JObject json = JObject.Parse(request);
 
-            JArray dataArray = (JArray)json["engines"]["data"];
+            JArray dataArray = (json["engines"] as JObject)?["data"] as JArray;
+
+            if (dataArray == null)
+            {
+                SendLogMessage("GetEngines: no data in response", LogMessageType.Error);
+                return result;
+            }
 
             for (int i = 0; i < dataArray.Count; i++)
             {
-                JArray innerArray = (JArray)dataArray[i];
+                JArray innerArray = dataArray[i] as JArray;
+
+                if (innerArray == null || innerArray.Count < 2)
+                {
+                    SendLogMessage("GetEngines: skip malformed row, row index " + i + ", cells: "
+                        + (innerArray == null ? 0 : innerArray.Count), LogMessageType.Error);
+                    continue;
+                }
+
                 string str = innerArray[1].ToString();
 
                 if (str == "state" ||
                     str == "interventions" ||
                     str == "offboard" ||
-                    str == "commodity")
+                    str == "commodity" ||
+                    str == "agro" ||
+                    str == "otc" ||
+                    str == "quotes" ||
+                    str == "money")
                 {
                     continue;
                 }
@@ -509,7 +613,7 @@ namespace OsEngine.Market.Servers.MOEX
 
             for (int i = 0; i < engines.Count; i++)
             {
-                string str = "http://iss.moex.com/iss/engines/";
+                string str = "https://iss.moex.com/iss/engines/";
                 str += engines[i];
                 str += "/markets.json";
                 requests.Add(str);
@@ -527,13 +631,33 @@ namespace OsEngine.Market.Servers.MOEX
 
             for (int i = 0; i < responses.Count; i++)
             {
+                if (string.IsNullOrEmpty(responses[i]))
+                {
+                    SendLogMessage("GetMarkets: empty response #" + i + " (" + engines[i] + ")", LogMessageType.Error);
+                    continue;
+                }
+
                 JObject json = JObject.Parse(responses[i]);
 
-                JArray dataArray = (JArray)json["markets"]["data"];
+                JArray dataArray = (json["markets"] as JObject)?["data"] as JArray;
+
+                if (dataArray == null)
+                {
+                    SendLogMessage("GetMarkets: no data in response #" + i + " (" + engines[i] + ")", LogMessageType.Error);
+                    continue;
+                }
 
                 for (int j = 0; j < dataArray.Count; j++)
                 {
-                    JArray innerArray = (JArray)dataArray[j];
+                    JArray innerArray = dataArray[j] as JArray;
+
+                    if (innerArray == null || innerArray.Count < 2)
+                    {
+                        SendLogMessage("GetMarkets: skip malformed row in " + engines[i] + ", row index " + j + ", cells: "
+                            + (innerArray == null ? 0 : innerArray.Count), LogMessageType.Error);
+                        continue;
+                    }
+
                     string str = engines[i] + "#" + innerArray[1].ToString();
                     result.Add(str);
                 }
@@ -541,7 +665,7 @@ namespace OsEngine.Market.Servers.MOEX
 
             return result;
 
-            // запрос типов торгов по площадке http://iss.moex.com/iss/engines/stock/markets.json
+            // запрос типов торгов по площадке https://iss.moex.com/iss/engines/stock/markets.json
         }
 
         private List<string> GetClasses(List<string> markets)
@@ -550,9 +674,9 @@ namespace OsEngine.Market.Servers.MOEX
 
             for (int i = 0; i < markets.Count; i++)
             {
-                // запрос классов бумаг по площадке и типу торгов http://iss.moex.com/iss/engines/stock/markets/shares/boards.json
+                // запрос классов бумаг по площадке и типу торгов https://iss.moex.com/iss/engines/stock/markets/shares/boards.json
 
-                string str = "http://iss.moex.com/iss/engines/";
+                string str = "https://iss.moex.com/iss/engines/";
                 str += markets[i].Split('#')[0];
                 str += "/markets/";
                 str += markets[i].Split('#')[1];
@@ -573,13 +697,35 @@ namespace OsEngine.Market.Servers.MOEX
 
             for (int i = 0; i < responses.Count; i++)
             {
+                if (string.IsNullOrEmpty(responses[i]))
+                {
+                    SendLogMessage("GetClasses: empty response #" + i + " (" + markets[i] + ")", LogMessageType.Error);
+                    continue;
+                }
+
                 JObject json = JObject.Parse(responses[i]);
 
-                JArray dataArray = (JArray)json["boards"]["data"];
+                JArray dataArray = (json["boards"] as JObject)?["data"] as JArray;
+
+                if (dataArray == null)
+                {
+                    SendLogMessage("GetClasses: no data in response #" + i + " (" + markets[i] + ")", LogMessageType.Error);
+                    continue;
+                }
 
                 for (int j = 0; j < dataArray.Count; j++)
                 {
-                    JArray innerArray = (JArray)dataArray[j];
+                    // bug-0596: дефектная строка boards.data — пропуск с логом:
+                    // падение здесь гасит весь поток анкет (catch в GetSecurities :125)
+                    JArray innerArray = dataArray[j] as JArray;
+
+                    if (innerArray == null || innerArray.Count < 3)
+                    {
+                        SendLogMessage("GetClasses: skip malformed row in " + markets[i]
+                            + ", row index " + j + ", cells: " + (innerArray == null ? 0 : innerArray.Count),
+                            LogMessageType.Error);
+                        continue;
+                    }
 
                     string code = innerArray[2].ToString();
 
@@ -631,8 +777,8 @@ namespace OsEngine.Market.Servers.MOEX
 
             for (int i = 0; i < classes.Count; i++)
             {
-                // запрос всех бумаг по классу http://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities.json
-                string str = "http://iss.moex.com/iss/engines/";
+                // запрос всех бумаг по классу https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities.json
+                string str = "https://iss.moex.com/iss/engines/";
                 str += classes[i].Split('#')[0];
                 str += "/markets/";
                 str += classes[i].Split('#')[1];
@@ -643,6 +789,8 @@ namespace OsEngine.Market.Servers.MOEX
             }
 
             List<string> responses = new List<string>();
+            // bug-0620: фолбэки PriceStep на класс; Warning — одна строка на ответ, обнуляется после каждого
+            int stepFallbackCount = 0;
 
             for (int i = 0; i < requests.Count; i++)
             {
@@ -654,25 +802,249 @@ namespace OsEngine.Market.Servers.MOEX
 
             for (int i = 0; i < responses.Count; i++)
             {
+                // bug-0597: пустой/битый ответ — пропускаем ответ, анкеты остальных сохраняем (фатал терял весь набор)
+                if (string.IsNullOrEmpty(responses[i]))
+                {
+                    SendLogMessage("GetSecurities: empty response #" + i + " (" + classes[i] + ")", LogMessageType.Error);
+                    continue;
+                }
+
                 JObject json = JObject.Parse(responses[i]);
 
-                JArray dataArray = (JArray)json["securities"]["data"];
+                JArray dataArray = (json["securities"] as JObject)?["data"] as JArray;
+
+                if (dataArray == null)
+                {
+                    SendLogMessage("GetSecurities: no data in response #" + i + " (" + classes[i] + ")", LogMessageType.Error);
+                    continue;
+                }
+
+                JArray columnsArray = (json["securities"] as JObject)?["columns"] as JArray;
 
                 for (int j = 0; j < dataArray.Count; j++)
                 {
-                    JArray innerArray = (JArray)dataArray[j];
+                    // bug-0596: короткая/скалярная строка securities.data — пропуск с логом,
+                    // позиционные [0]/[2] ниже иначе роняют весь поток анкет
+                    JArray innerArray = dataArray[j] as JArray;
 
-                    Security newSec = new Security();
+                    if (innerArray == null || innerArray.Count < 3)
+                    {
+                        SendLogMessage("GetSecurities: skip malformed row in " + classes[i]
+                            + ", row index " + j + ", cells: " + (innerArray == null ? 0 : innerArray.Count),
+                            LogMessageType.Error);
+                        continue;
+                    }
+
+                    bool priceStepFallback;
+                    Security newSec = MapIssSecurity(columnsArray, innerArray, classes[i], out priceStepFallback);
+
+                    if (priceStepFallback)
+                    {
+                        stepFallbackCount++;
+                    }
                     newSec.Name = innerArray[0].ToString();
                     newSec.NameId = newSec.Name + "#" + classes[i];
-                    newSec.NameClass = classes[i].Split('#')[3] + "#" + classes[i].Split('#')[2];
+
+                    string boardCode = classes[i].Split('#')[2];
+
+                    if (boardCode == "RFUD"
+                        && newSec.Name.Length > 0
+                        && char.IsDigit(newSec.Name[newSec.Name.Length - 1]) == false)
+                    {
+                        newSec.NameClass = "Фьючерсы бессрочные#RFUD";
+                    }
+                    else
+                    {
+                        newSec.NameClass = classes[i].Split('#')[3] + "#" + boardCode;
+                    }
+
                     newSec.NameFull = innerArray[2].ToString();
 
                     result.Add(newSec);
                 }
+
+                // bug-0620: фолбэк не молчит — одна Warning-строка на класс (per-row зашумит на бордах ~42k строк)
+                if (stepFallbackCount > 0)
+                {
+                    SendLogMessage("GetSecurities: PriceStep fallback 1 used for " + stepFallbackCount
+                        + " of " + dataArray.Count + " in " + classes[i] + " (MINSTEP missing or unparsed)",
+                        LogMessageType.Warning);
+                }
+
+                stepFallbackCount = 0;
             }
 
             return result;
+        }
+
+        // bug-0530 (BUG-0529): анкетные поля строки store `securities`. Маппинг по ИМЕНАМ колонок
+        // из `securities.columns` — состав колонок различен по рынкам, позиции использовать нельзя.
+        // Дефолты по ТЗ-ред.2 (F1/F2/F4); бросать запрещено: нет колонки (ColIndex -1) -> дефолт.
+        private static Security MapIssSecurity(JArray columns, JArray row, string classParam, out bool priceStepFallback)
+        {
+            Security sec = new Security();
+            sec.Exchange = "MOEX";
+
+            string board = "";
+            string[] classParts = classParam == null ? new string[0] : classParam.Split('#');
+            if (classParts.Length > 2)
+            {
+                board = classParts[2];
+            }
+
+            int minStepIndex = ColIndex(columns, "MINSTEP");
+            string minStepValue = IssCell(row, minStepIndex);
+            decimal priceStep = 0m;
+            // out-параметр обязан быть присвоен до всех выходов метода (CS0177)
+            priceStepFallback = false;
+            // NumberStyles.Float, не Number: JValue-токен может отдать шаг с экспонентой
+            // ("1E-05") или ведущей точкой (".5") — Number молча сливал в фолбэк (U-13/U-15)
+            bool stepFromColumn = minStepValue != null
+                && decimal.TryParse(minStepValue, NumberStyles.Float, CultureInfo.InvariantCulture, out priceStep)
+                && priceStep > 0;
+
+            if (stepFromColumn == false)
+            {
+                priceStep = 1m; // индексы/депозиты — колонки MINSTEP нет (норма); фолбэк — страховка schema drift
+                priceStepFallback = true;
+            }
+
+            sec.PriceStep = priceStep;
+
+            // F1 (ТЗ-ред.3b, R-08): V1 Error 16 — точное равенство Decimals и числа
+            // дробных знаков PriceStep (Var_1_Securities.IsCompairDecimalsAndStep),
+            // S-01/U-03 пинят оракул. Decimals при шаге из колонки — всегда знаки шага:
+            // сеттер Security (Security.cs:68-93) не совпадает с оракулом на шаге >=1
+            // ("1.5" -> 0) и на длинных дробях. Колонка DECIMALS ISS не используется:
+            // на фактических данных она согласована со знаком (tr293), а при рассогласовании
+            // (39 бумаг CETS, tr270) оракул требует именно знаки шага. Фолбэк шаг >=1 -> 0.
+            if (stepFromColumn)
+            {
+                sec.Decimals = StepFractionDigits(priceStep);
+            }
+
+            if (board == "TQBR")
+            {
+                sec.State = IssCell(row, ColIndex(columns, "STATUS")) == "A"
+                    ? SecurityStateType.Activ : SecurityStateType.Close;
+            }
+            else if (board == "RFUD")
+            {
+                DateTime lastTradeDate;
+                string lastTradeDateValue = IssCell(row, ColIndex(columns, "LASTTRADEDATE"));
+                sec.State = lastTradeDateValue != null
+                    && DateTime.TryParse(lastTradeDateValue, CultureInfo.InvariantCulture, DateTimeStyles.None, out lastTradeDate)
+                    && lastTradeDate.Date >= ExchangeToday()
+                    ? SecurityStateType.Activ : SecurityStateType.Close;
+            }
+            else
+            {
+                sec.State = SecurityStateType.Activ; // индексы и валюта — доска не протухает
+            }
+
+            sec.PriceStepCost = priceStep;
+
+            if (board == "RFUD")
+            {
+                // F2: у фьючерсов стоимость шага — колонка STEPPRICE, нет/ноль — сам шаг
+                decimal stepCost;
+                string stepCostValue = IssCell(row, ColIndex(columns, "STEPPRICE"));
+                if (stepCostValue != null
+                    && decimal.TryParse(stepCostValue, NumberStyles.Float, CultureInfo.InvariantCulture, out stepCost)
+                    && stepCost > 0)
+                {
+                    sec.PriceStepCost = stepCost;
+                }
+            }
+
+            // LOTSIZE читаем, где колонка есть в columns ответа (TQBR, CETS — факт дампа runs#350);
+            // нет/ноль/null -> 1
+            sec.Lot = 1m;
+
+            decimal lotSize;
+            string lotSizeValue = IssCell(row, ColIndex(columns, "LOTSIZE"));
+            if (lotSizeValue != null
+                && decimal.TryParse(lotSizeValue, NumberStyles.Float, CultureInfo.InvariantCulture, out lotSize)
+                && lotSize > 0)
+            {
+                sec.Lot = lotSize;
+            }
+
+            sec.VolumeStep = 1m;
+
+            if (board == "RFUD")
+            {
+                // SECTYPE в RFUD — код базового актива ("BR"), тип из него брать нельзя
+                sec.SecurityType = SecurityType.Futures;
+            }
+            else if (board == "CETS")
+            {
+                sec.SecurityType = SecurityType.CurrencyPair;
+            }
+            else if (board == "TQBR")
+            {
+                sec.SecurityType = SecurityType.Stock;
+                string secType = IssCell(row, ColIndex(columns, "SECTYPE"));
+                // F4: ветка Fund работает, только пока в columns ответа есть SECTYPE; без колонки мертва
+                if (secType == "ETF" || secType == "J")
+                {
+                    sec.SecurityType = SecurityType.Fund;
+                }
+            }
+            else
+            {
+                sec.SecurityType = SecurityType.Index; // RTSI/SNDX и прочие индексные доски
+            }
+
+            return sec;
+        }
+
+        // Число дробных знаков шага без хвостовых нулей — та же мерка, что у V1
+        // Error 16 (Var_1_Securities.IsCompairDecimalsAndStep, tr270).
+        private static int StepFractionDigits(decimal step)
+        {
+            string stepText = step.ToString(CultureInfo.InvariantCulture).TrimEnd('0');
+            int dotIndex = stepText.IndexOf('.');
+            return dotIndex < 0 ? 0 : stepText.Length - dotIndex - 1;
+        }
+
+        // Индекс колонки по имени в securities.columns; колонки нет — -1 (вызывающий даёт дефолт).
+        private static int ColIndex(JArray columns, string columnName)
+        {
+            if (columns == null)
+            {
+                return -1;
+            }
+
+            for (int i = 0; i < columns.Count; i++)
+            {
+                if (string.Equals(IssCell(columns, i), columnName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        // Ячейка строки/колонок в инвариантном формате; за границами или JSON null — null.
+        private static string IssCell(JArray array, int index)
+        {
+            if (array == null || index < 0 || index >= array.Count)
+            {
+                return null;
+            }
+
+            JToken token = array[index];
+
+            if (token == null || token.Type == JTokenType.Null)
+            {
+                return null;
+            }
+
+            return token is IFormattable formattable
+                ? formattable.ToString(null, CultureInfo.InvariantCulture)
+                : token.ToString();
         }
 
         public event Action<List<Security>> SecurityEvent;
@@ -885,7 +1257,7 @@ namespace OsEngine.Market.Servers.MOEX
         {
             string[] classes = security.NameId.Split('#');
 
-            string str = "http://iss.moex.com/iss/engines/";
+            string str = "https://iss.moex.com/iss/engines/";
             str += classes[1];
             str += "/markets/";
             str += classes[2];
@@ -929,13 +1301,31 @@ namespace OsEngine.Market.Servers.MOEX
 
             JObject json = JObject.Parse(response);
 
-            JArray dataArray = (JArray)json["candles"]["data"];
+            JArray dataArray = (json["candles"] as JObject)?["data"] as JArray;
+
+            if (dataArray == null)
+            {
+                // bug-0597: error-конверт без data — штатный null-контракт пустого ответа (:1146), без исключения наружу
+                SendLogMessage("Get500LastCandles: no candles data. Url: " + str, LogMessageType.Error);
+                return null;
+            }
 
             int timeShift = GetTimeShiftHours();
 
             for (int j = 0; j < dataArray.Count; j++)
             {
-                JArray innerArray = (JArray)dataArray[j];
+                JArray innerArray = dataArray[j] as JArray;
+
+                if (innerArray == null || innerArray.Count < 7
+                    || IssCell(innerArray, 0) == null || IssCell(innerArray, 1) == null
+                    || IssCell(innerArray, 2) == null || IssCell(innerArray, 3) == null
+                    || IssCell(innerArray, 5) == null || IssCell(innerArray, 6) == null)
+                {
+                    // JSON-null в обязательных OHLC/V/Time до гейта давал тихую свечу OHLC=0 или FormatException наружу
+                    SendLogMessage("Get500LastCandles: skip malformed row, row index " + j + ", cells: "
+                        + (innerArray == null ? 0 : innerArray.Count), LogMessageType.Error);
+                    continue;
+                }
 
                 Candle candle = new Candle();
                 candle.Open = innerArray[0].ToString().ToDecimal();
@@ -953,28 +1343,88 @@ namespace OsEngine.Market.Servers.MOEX
             // ТФ которые есть: 1 минута, 10 минут, 60 минут
             // за раз 500 свечек
 
-            // "http://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/SBER/candles.json?from=2014-01-01&interval=60&start=0";
-            //  http://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/LKOH/candles.json?from=2014-04-01-&interval=1&start=500
+            // "https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/SBER/candles.json?from=2014-01-01&interval=60&start=0";
+            //  https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities/LKOH/candles.json?from=2014-04-01-&interval=1&start=500
         }
 
         #endregion
 
         #region 4 Queries
 
-        private string GetRequest(string url)
+        private static readonly Lazy<HttpClient> _moexHttpClient = new Lazy<HttpClient>(CreateMoexHttpClient);
+
+        private static X509Certificate2[] LoadMoexCertificates()
+        {
+            System.Reflection.Assembly assembly = typeof(MoexDataServerRealization).Assembly;
+
+            string[] resourceNames = new[]
+            {
+                "OsEngine.Market.Servers.TInvest.Certificates.russian_trusted_root_ca.cer",
+                "OsEngine.Market.Servers.TInvest.Certificates.russian_trusted_sub_ca.cer"
+            };
+
+            List<X509Certificate2> certificates = new List<X509Certificate2>(resourceNames.Length);
+
+            foreach (string resourceName in resourceNames)
+            {
+                using (Stream stream = assembly.GetManifestResourceStream(resourceName))
+                {
+                    if (stream == null)
+                    {
+                        throw new InvalidOperationException($"MOEX certificate resource not found: {resourceName}");
+                    }
+
+                    byte[] data = new byte[stream.Length];
+                    stream.ReadExactly(data, 0, data.Length);
+                    certificates.Add(X509CertificateLoader.LoadCertificate(data));
+                }
+            }
+
+            return certificates.ToArray();
+        }
+
+        private static HttpClient CreateMoexHttpClient()
+        {
+            // ISS MOEX предъявляет цепочку НУЦ Минцифры. Доверяем только встроенным корням,
+            // не обращаясь к системному хранилищу Windows.
+            SocketsHttpHandler handler = new SocketsHttpHandler
+            {
+                SslOptions = new System.Net.Security.SslClientAuthenticationOptions
+                {
+                    EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12
+                                        | System.Security.Authentication.SslProtocols.Tls13,
+                    CertificateChainPolicy = new X509ChainPolicy
+                    {
+                        RevocationMode = X509RevocationMode.NoCheck,
+                        TrustMode = X509ChainTrustMode.CustomRootTrust
+                    }
+                }
+            };
+
+            X509Certificate2[] certificates = LoadMoexCertificates();
+
+            foreach (X509Certificate2 certificate in certificates)
+            {
+                handler.SslOptions.CertificateChainPolicy.CustomTrustStore.Add(certificate);
+            }
+
+            return new HttpClient(handler);
+        }
+
+        // bug-0596: шов для юнит-стенда (Artifacts/Tests/bug-0596) — моки ISS-ответов без сети
+        protected virtual string GetRequest(string url)
         {
             try
             {
-                RestRequest requestRest = new RestRequest(Method.GET);
-                RestClient client = new RestClient(url);
-
-                string responseMessage = client.Execute(requestRest).Content;
-                return responseMessage;
+                using (HttpResponseMessage response = _moexHttpClient.Value.GetAsync(url).GetAwaiter().GetResult())
+                {
+                    return response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                }
             }
             catch (Exception error)
             {
-                SendLogMessage(error.ToString(), LogMessageType.Error);
-                return null;
+                SendLogMessage("GetRequest error. Url: " + url + ". " + error.ToString(), LogMessageType.Error);
+                return string.Empty;
             }
         }
 
@@ -984,14 +1434,30 @@ namespace OsEngine.Market.Servers.MOEX
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler != null)
             {
-                LogMessageEvent(message, type);
+                try
+                {
+                    handler(message, type);
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+                }
             }
             else
             {
-                MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, type);
             }
+        }
+
+        private const string LogParkConnectorName = "MoexIss";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

@@ -47,6 +47,7 @@
     <string name="terminal_restart_failed">Не удалось перезапустить: %1$s</string>
     <string name="robots_heading">Роботы.VPS · %1$s</string>
     <string name="vps_resources">Ресурсы VPS</string>
+    <string name="vps_summary">Общая информация</string>
     <string name="restart">Перезагрузка</string>
     <string name="restart_confirm_title">Перезагрузить терминал?</string>
     <string name="restart_confirm_message">Сервис %1$s будет перезапущен на VPS.</string>

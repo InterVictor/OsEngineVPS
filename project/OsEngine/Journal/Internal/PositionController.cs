@@ -55,6 +55,7 @@ namespace OsEngine.Journal.Internal
                             continue;
                         }
 
+                        controller.TryCleanStaleNoneOrders();
                         controller.SavePositions();
                         controller.TryPaintPositions();
                         controller.TrySaveStopLimits();
@@ -201,13 +202,33 @@ namespace OsEngine.Journal.Internal
         {
             try
             {
+                // First two steps run before the early exit below: the 3s watcher must not
+                // write the journal of a deleted controller on its next cycle, in Tester too
+                _needToSave = false;
+
+                // mirror of registration (:88-90): unregister from the static watcher
+                if (_startProgram != StartProgram.IsOsOptimizer)
+                {
+                    for (int i = 0; i < ControllersToCheck.Count; i++)
+                    {
+                        if (ControllersToCheck[i] == null)
+                        {
+                            continue;
+                        }
+                        if (ControllersToCheck[i]._name == _name)
+                        {
+                            ControllersToCheck.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+
                 if (_startProgram == StartProgram.IsOsOptimizer
                     || _startProgram == StartProgram.IsTester)
                 {
                     return;
                 }
 
-                _needToSave = false;
                 string dealControllerPath = @"Engine\" + _name + @"DealController.txt";
 
                 if (File.Exists(dealControllerPath))
@@ -249,24 +270,6 @@ namespace OsEngine.Journal.Internal
                     _gridCloseDeal.CellClick += _gridCloseDeal_CellClick;
                     _gridCloseDeal.DataError -= _gridOpenDeal_DataError;
                     _gridCloseDeal = null;
-                }
-
-                if (_startProgram != StartProgram.IsOsOptimizer)
-                {
-                    for (int i = 0; i < ControllersToCheck.Count; i++)
-                    {
-                        if (ControllersToCheck[i] == null)
-                        {
-                            ControllersToCheck.RemoveAt(i);
-                            i--;
-                            continue;
-                        }
-                        if (ControllersToCheck[i]._name == _name)
-                        {
-                            ControllersToCheck.RemoveAt(i);
-                            return;
-                        }
-                    }
                 }
             }
             catch (Exception error)
@@ -442,7 +445,30 @@ namespace OsEngine.Journal.Internal
 
         private List<Position> _deals;
 
-        private string _dealsLocker = "_dealsLocker";
+        private readonly object _dealsLocker = new object();
+
+        /// <summary>
+        /// Commission for limit (maker) orders, below zero - not set (OsEngineCS patch 2026-12-06, FS200). Not saved:
+        /// the robot assigns it at start; applied to all positions of the journal.
+        /// </summary>
+        public decimal CommissionValueLimit
+        {
+            get { return _commissionValueLimit; }
+            set
+            {
+                if (value == _commissionValueLimit)
+                {
+                    return;
+                }
+                _commissionValueLimit = value;
+
+                for (int i = 0; AllPositions != null && i < AllPositions.Count; i++)
+                {
+                    AllPositions[i].CommissionValueLimit = _commissionValueLimit;
+                }
+            }
+        }
+        private decimal _commissionValueLimit = -1;
 
         public void SetNewPosition(Position newPosition)
         {
@@ -456,6 +482,7 @@ namespace OsEngine.Journal.Internal
 
             newPosition.CommissionType = CommissionType;
             newPosition.CommissionValue = CommissionValue;
+            newPosition.CommissionValueLimit = CommissionValueLimit;
 
             lock (_dealsLocker)
             {
@@ -618,8 +645,11 @@ namespace OsEngine.Journal.Internal
                     {
                         curPosition = _deals[i];
                     }
-                    catch
+                    catch (Exception error)
                     {
+                        // NeedToUpdateStatePositions and UI paths mutate _deals without the lock,
+                        // the list can shrink between the Count check and the indexer
+                        SendNewLogMessage("Update order scan skipped at index " + i + ", journal " + _name + ". " + error.ToString(), LogMessageType.Error);
                         continue;
                     }
 
@@ -1033,6 +1063,9 @@ namespace OsEngine.Journal.Internal
 
         private bool _needToSaveStopLimit;
 
+        // Load failure of an existing journal: empty in-memory list then must not truncate the file
+        private bool _stopLimitsLoadFailed;
+
         private void TrySaveStopLimits()
         {
             if (_startProgram == StartProgram.IsOsOptimizer
@@ -1047,6 +1080,12 @@ namespace OsEngine.Journal.Internal
             }
 
             _needToSaveStopLimit = false;
+
+            // Journal failed to load - overwriting it would destroy the only copy of the data (bug-0455)
+            if (_stopLimitsLoadFailed)
+            {
+                return;
+            }
 
             try
             {
@@ -1084,6 +1123,8 @@ namespace OsEngine.Journal.Internal
 
         public List<PositionOpenerToStopLimit> LoadStopLimits()
         {
+            _stopLimitsLoadFailed = false;
+
             try
             {
                 if (_startProgram != StartProgram.IsOsTrader)
@@ -1122,16 +1163,37 @@ namespace OsEngine.Journal.Internal
                         continue;
                     }
 
-                    PositionOpenerToStopLimit stop = new PositionOpenerToStopLimit();
-                    stop.LoadFromString(str);
-                    stopLimits.Add(stop);
+                    try
+                    {
+                        PositionOpenerToStopLimit stop = new PositionOpenerToStopLimit();
+                        stop.LoadFromString(str);
+                        stopLimits.Add(stop);
+                    }
+                    catch (Exception error)
+                    { // One damaged record must not cost the whole journal: BotTabSimple keeps the
+                      // empty result and the next TrySaveStopLimits overwrites the file with an empty list
+                        string damagedText = str.Length > 300 ? str.Substring(0, 300) + "..." : str;
+                        SendNewLogMessage("StopLimits journal " + _name + ": record on line " + (i + 1)
+                            + " skipped. Damaged record: " + damagedText + ". " + error.GetType().Name,
+                            LogMessageType.Error);
+                    }
+                }
+
+                if (stopLimits.Count == 0 && orders.Count > 0)
+                { // All records are damaged (blank lines never parse and count as damaged): null
+                  // means "load failed" and is not mistaken for an empty journal. The damaged
+                  // content is preserved in the Error log above
+                    _stopLimitsLoadFailed = true;
+                    SendNewLogMessage("StopLimits journal " + _name + ": file exists but is not readable (" + orders.Count + " line(s), 0 records loaded). Saving is suppressed until the file is repaired or deleted and the bot is restarted.", LogMessageType.Error);
+                    return null;
                 }
 
                 return stopLimits;
             }
             catch (Exception error)
             {
-                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                _stopLimitsLoadFailed = true;
+                SendNewLogMessage(error.ToString() + " StopLimits journal " + _name + ": file exists but is not readable. Saving is suppressed until the file is repaired or deleted and the bot is restarted.", LogMessageType.Error);
             }
 
             return null;
@@ -1165,6 +1227,123 @@ namespace OsEngine.Journal.Internal
             }
         }
         private Position _lastPosition;
+
+        #endregion
+
+        #region Reader snapshots and Iceberg add
+
+        /// <summary>
+        /// Copy of the open positions list under lock(_dealsLocker).
+        /// For lock-free readers (Journal.IsMyOrder), BUG-0291.
+        /// </summary>
+        public List<Position> CreateOpenPositionsSnapshot()
+        {
+            lock (_dealsLocker)
+            {
+                try
+                {
+                    if (_openPositions == null)
+                    {
+                        return new List<Position>();
+                    }
+                    return new List<Position>(_openPositions);
+                }
+                catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
+                {
+                    // Unlocked mutators of already published data (residual: CopyTrader, UI paths,
+                    // see CheckOrdersForStale) can tear the copy apart. Degrade to empty list,
+                    // the reader then matches nothing instead of throwing.
+                    SendNewLogMessage("Open positions snapshot skipped, journal " + _name + ". " + error.ToString(), LogMessageType.Error);
+                    return new List<Position>();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Copy of all positions (history) list under lock(_dealsLocker).
+        /// For lock-free readers (Journal.IsMyOrder), BUG-0291.
+        /// </summary>
+        public List<Position> CreateAllPositionsSnapshot()
+        {
+            lock (_dealsLocker)
+            {
+                try
+                {
+                    if (_deals == null)
+                    {
+                        return new List<Position>();
+                    }
+                    return new List<Position>(_deals);
+                }
+                catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
+                {
+                    // Same degradation as in CreateOpenPositionsSnapshot
+                    SendNewLogMessage("All positions snapshot skipped, journal " + _name + ". " + error.ToString(), LogMessageType.Error);
+                    return new List<Position>();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Copy of one position order list under lock(_dealsLocker). null order list in, null out.
+        /// For lock-free readers (Journal.IsMyOrder), BUG-0291.
+        /// </summary>
+        public List<Order> CreateOrderListSnapshot(List<Order> orders)
+        {
+            if (orders == null)
+            {
+                return null;
+            }
+
+            lock (_dealsLocker)
+            {
+                try
+                {
+                    return new List<Order>(orders);
+                }
+                catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
+                {
+                    // Same degradation as in CheckOrdersForStale (transient), the reader
+                    // treats null as an empty list and matches nothing in this position.
+                    SendNewLogMessage("Order list snapshot skipped, journal " + _name + ". " + error.ToString(), LogMessageType.Error);
+                    return null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Adds an order of an iceberg worker to the position under lock(_dealsLocker).
+        /// Before this method IcebergMaker.Check() called Position.AddNewOpenOrder /
+        /// AddNewCloseOrder directly without a lock and raced with journal readers (BUG-0291).
+        /// Returns false when arguments are null (Error log, no exception).
+        /// </summary>
+        public bool AddIcebergOrderToPosition(Position position, Order order, bool isCloseOrder)
+        {
+            if (position == null || order == null)
+            {
+                SendNewLogMessage("Iceberg order add refused. Position "
+                    + (position == null ? "null" : position.Number.ToString())
+                    + ", order " + (order == null ? "null" : order.NumberUser.ToString()),
+                    LogMessageType.Error);
+                return false;
+            }
+
+            lock (_dealsLocker)
+            {
+                if (isCloseOrder)
+                {
+                    position.AddNewCloseOrder(order);
+                }
+                else
+                {
+                    position.AddNewOpenOrder(order);
+                }
+
+                _needToSave = true;
+            }
+
+            return true;
+        }
 
         #endregion
 
@@ -1396,6 +1575,173 @@ namespace OsEngine.Journal.Internal
 
         #endregion
 
+        #region Stale unconfirmed orders
+
+        // How long an order with State=None (never confirmed by the exchange) may keep the
+        // position active before it is dropped by the periodic sweep.
+        private static readonly TimeSpan _noneOrderStaleTimeout = TimeSpan.FromSeconds(180);
+
+        /// <summary>
+        /// Periodic sweep (called from WatcherHome): drop order records that were added to a
+        /// position but never confirmed by the exchange (State=None, empty NumberMarket) and
+        /// therefore keep the position stuck in Opening/Closing forever.
+        /// </summary>
+        private void TryCleanStaleNoneOrders()
+        {
+            DateTime cutoff = DateTime.Now - _noneOrderStaleTimeout;
+
+            List<Position> changed = new List<Position>();
+            List<Position> stateChanged = new List<Position>();
+
+            try
+            {
+                lock (_dealsLocker)
+                {
+                    if (_deals == null || _deals.Count == 0)
+                    {
+                        return;
+                    }
+
+                    for (int i = 0; i < _deals.Count; i++)
+                    {
+                        Position position = _deals[i];
+
+                        if (position == null)
+                        {
+                            continue;
+                        }
+
+                        PositionStateType stateBefore = position.State;
+
+                        bool removed = CheckOrdersForStale(position.OpenOrders, position, cutoff);
+                        removed |= CheckOrdersForStale(position.CloseOrders, position, cutoff);
+
+                        if (removed == false)
+                        {
+                            continue;
+                        }
+
+                        changed.Add(position);
+
+                        if (position.State != stateBefore)
+                        {
+                            stateChanged.Add(position);
+                        }
+                    }
+
+                    if (changed.Count == 0)
+                    {
+                        return;
+                    }
+
+                    for (int i = 0; i < changed.Count; i++)
+                    {
+                        UpdateOpenPositionArray(changed[i]);
+                    }
+
+                    _openLongChanged = true;
+                    _openShortChanged = true;
+                    _closePositionChanged = true;
+                    _closeLongChanged = true;
+                    _closeShortChanged = true;
+                    _needToSave = true;
+                }
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage("Stale order check error: " + error.ToString(), LogMessageType.Error);
+                return;
+            }
+
+            // Side effects outside the lock: UI queue and state change events.
+            for (int i = 0; i < changed.Count; i++)
+            {
+                ProcessPosition(changed[i]);
+            }
+
+            for (int i = 0; i < stateChanged.Count; i++)
+            {
+                if (PositionStateChangeEvent != null)
+                {
+                    PositionStateChangeEvent(stateChanged[i]);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Remove stale unconfirmed (State=None, no market number) orders from one order list.
+        /// Returns true if at least one order was removed.
+        /// </summary>
+        private bool CheckOrdersForStale(List<Order> orders, Position position, DateTime cutoff)
+        {
+            if (orders == null || orders.Count == 0)
+            {
+                return false;
+            }
+
+            List<Order> snapshot = null;
+
+            try
+            {
+                snapshot = new List<Order>(orders);
+            }
+            catch (InvalidOperationException)
+            {
+                // IcebergMaker.Check() adds orders to the position without lock(_dealsLocker),
+                // so the list can change while it is being copied. Skip this position for now;
+                // it will be processed on the next WatcherHome pass (in 3 seconds).
+                // Not an error: transient, minimized by the lock above.
+                SendNewLogMessage("Stale order check skipped: position " + position.Number
+                    + " order list was modified concurrently", LogMessageType.System);
+                return false;
+            }
+
+            bool changed = false;
+
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                Order order = snapshot[i];
+
+                if (order == null)
+                {
+                    continue;
+                }
+
+                if (order.State != OrderStateType.None
+                    || string.IsNullOrEmpty(order.NumberMarket) == false)
+                {
+                    continue;
+                }
+
+                if (order.PositionAddTime == DateTime.MinValue)
+                {
+                    // Legacy/other adders have no timestamp, the age cannot be proven - do not remove.
+                    continue;
+                }
+
+                if (order.PositionAddTime >= cutoff)
+                {
+                    continue;
+                }
+
+                // RemoveOrder guards VolumeExecute/MyTrades and returns true only on a real removal,
+                // so we never log or mark the position when the order was actually kept.
+                if (position.RemoveOrder(order) == false)
+                {
+                    continue;
+                }
+
+                SendNewLogMessage("Stale unconfirmed order removed (State=None, no NumberMarket). Position "
+                    + position.Number + ", NumberUser " + order.NumberUser, LogMessageType.Error);
+
+                changed = true;
+            }
+
+            return changed;
+        }
+
+        #endregion
+
         #region All positions
 
         public List<Position> AllPositions
@@ -1534,13 +1880,13 @@ namespace OsEngine.Journal.Internal
 
         private void ClearPositionsGrid()
         {
-            if (_gridOpenDeal == null)
+            if (_gridOpenDeal == null || _hostOpenDeal == null)
             {
                 return;
             }
-            if (_gridOpenDeal.InvokeRequired)
+            if (!_hostOpenDeal.Dispatcher.CheckAccess())
             {
-                _gridOpenDeal.Invoke(new Action(ClearPositionsGrid));
+                _hostOpenDeal.Dispatcher.Invoke(new Action(ClearPositionsGrid));
                 return;
             }
 
@@ -1558,14 +1904,14 @@ namespace OsEngine.Journal.Internal
         {
             try
             {
-                if (grid == null)
+                if (grid == null || _hostOpenDeal == null)
                 {
                     return;
                 }
 
-                if (grid.InvokeRequired)
+                if (!_hostOpenDeal.Dispatcher.CheckAccess())
                 {
-                    grid.Invoke(new Action<DataGridView, SortedMode>(Sort), grid, sortedMode);
+                    _hostOpenDeal.Dispatcher.Invoke(new Action<DataGridView, SortedMode>(Sort), grid, sortedMode);
                     return;
                 }
 
@@ -1876,14 +2222,14 @@ namespace OsEngine.Journal.Internal
         {
             try
             {
-                if (_gridOpenDeal == null)
+                if (_gridOpenDeal == null || _hostOpenDeal == null || _hostCloseDeal == null)
                 {
                     return;
                 }
 
-                if (_gridOpenDeal.InvokeRequired)
+                if (!_hostOpenDeal.Dispatcher.CheckAccess())
                 {
-                    _gridOpenDeal.Invoke(new Action<Position>(PaintPosition), position);
+                    _hostOpenDeal.Dispatcher.Invoke(new Action<Position>(PaintPosition), position);
                     return;
                 }
 
@@ -1975,7 +2321,7 @@ namespace OsEngine.Journal.Internal
             {
                 nRow.Cells[1].Value = position.TimeCreate.ToString(_currentCulture);
             }
-            if (position.TimeClose != position.TimeOpen)
+            if (position.TimeClose != position.TimeCreate)
             {
                 if (nRow.Cells[2].Value == null
                 || nRow.Cells[2].Value.ToString() != position.TimeClose.ToString(_currentCulture))// == false) //AVP убрал потому что во вкладке все позиции, дату позиции не обновляло
@@ -2177,7 +2523,7 @@ namespace OsEngine.Journal.Internal
 
                 nRow.Cells.Add(new DataGridViewTextBoxCell());
 
-                if (position.TimeClose != position.TimeOpen)
+                if (position.TimeClose != position.TimeCreate)
                 {
                     nRow.Cells[2].Value = position.TimeClose.ToString(_currentCulture);
                 }

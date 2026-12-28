@@ -55,6 +55,9 @@ bld/
 test-secrets.json
 Tests/McpTestStand/**/test-secrets.json
 
+# Connectors test stand secrets (connector tokens must never be committed)
+project/Tests/ConnectorsTestStand/**/*-token.txt
+
 # WikiConnectionTest build outputs and runtime settings
 Tests/WikiConnectionTest/**/bin/
 Tests/WikiConnectionTest/**/obj/
@@ -348,3 +351,11 @@ VpsServer/
 
 # Robots.VPS data backups (bots, journals, MCP keys) — private, never commit
 VpsBackups/
+
+# Артефакты сборки и копии роботов (роботы живут в robots/, деплой — deploy.ps1)
+/project/OsEngine/bin/Debug/Custom/Robots/FF*.cs
+/project/OsEngine/bin/Debug/BouncyCastle.Cryptography.dll
+/project/OsEngine/bin/Debug/NBitcoin.Secp256k1.dll
+/project/OsEngine/bin/Debug/Nethereum.*.dll
+/promo-renderer.tar
+/tools/*/bin/

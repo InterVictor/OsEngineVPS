@@ -86,7 +86,7 @@ namespace OsEngine.Market.Servers.TraderNet
                 HttpResponseMessage responseMessage = CreateAuthQuery($"/api/getMarketStatus", "POST", null, data);
                 string JsonResponse = responseMessage.Content.ReadAsStringAsync().Result;
 
-                if (responseMessage.StatusCode == HttpStatusCode.OK)
+                if (responseMessage != null && responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     CreateWebSocketConnection();
                 }
@@ -97,7 +97,7 @@ namespace OsEngine.Market.Servers.TraderNet
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
             }
@@ -109,7 +109,7 @@ namespace OsEngine.Market.Servers.TraderNet
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -136,7 +136,7 @@ namespace OsEngine.Market.Servers.TraderNet
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -225,7 +225,7 @@ namespace OsEngine.Market.Servers.TraderNet
 
                 if (_securities != null)
                 {
-                    SecurityEvent(_securities);
+                    SecurityEvent?.Invoke(_securities);
                 }
             }
             catch (Exception ex)
@@ -948,7 +948,7 @@ namespace OsEngine.Market.Servers.TraderNet
             }
             catch (Exception ex)
             {
-                SendLogMessage($"ConvertCandles: {ex.Message}", LogMessageType.Error);
+                SendLogMessage($"ConvertCandles: {ex.ToString()}", LogMessageType.Error);
                 return null;
             }
         }
@@ -1102,7 +1102,7 @@ namespace OsEngine.Market.Servers.TraderNet
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1188,19 +1188,33 @@ namespace OsEngine.Market.Servers.TraderNet
 
             try
             {
-                if (ServerStatus == ServerConnectStatus.Disconnect)
+                if (ServerStatus == ServerConnectStatus.Disconnect ||
+                    _webSocket == null)
                 {
                     return;
                 }
 
                 Thread.Sleep(5000);
 
+                if (ServerStatus == ServerConnectStatus.Disconnect ||
+                    _webSocket == null)
+                {
+                    return;
+                }
+
                 _webSocket.SendAsync("[\"portfolio\"]");
+
+                if (ServerStatus == ServerConnectStatus.Disconnect ||
+                    _webSocket == null)
+                {
+                    return;
+                }
+
                 _webSocket.SendAsync("[\"orders\"]");
             }
             catch (Exception ex)
             {
-                SendLogMessage(ex.Message, LogMessageType.Error);
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1248,7 +1262,7 @@ namespace OsEngine.Market.Servers.TraderNet
             }
             catch (Exception ex)
             {
-                SendLogMessage(ex.Message, LogMessageType.Error);
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1749,10 +1763,7 @@ namespace OsEngine.Market.Servers.TraderNet
         {
             order.State = OrderStateType.Fail;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         private decimal GetLotSecurity(string securityNameCode)
@@ -1819,10 +1830,7 @@ namespace OsEngine.Market.Servers.TraderNet
 
             for (int i = 0; i < orders.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -1881,7 +1889,7 @@ namespace OsEngine.Market.Servers.TraderNet
                     if (newOrder != null
                     && MyOrderEvent != null)
                     {
-                        MyOrderEvent(newOrder);
+                        MyOrderEvent?.Invoke(newOrder);
                     }
 
                     if (newOrder.State == OrderStateType.Done ||
@@ -2137,7 +2145,7 @@ namespace OsEngine.Market.Servers.TraderNet
             }
             catch (Exception ex)
             {
-                Console.WriteLine(ex.Message);
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
                 return null;
             }
         }
@@ -2168,7 +2176,28 @@ namespace OsEngine.Market.Servers.TraderNet
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "TraderNet";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

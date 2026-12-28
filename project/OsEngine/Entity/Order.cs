@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using OsEngine.Market;
 using OsEngine.Market.Servers.Tester;
 
@@ -27,7 +28,14 @@ namespace OsEngine.Entity
             NumberMarket = "";
             Side = Side.None;
             NumberPosition = 0;
+            PositionAddTime = DateTime.MinValue;
         }
+
+        /// <summary>
+        /// Local time when the order was added to a position (not saved to disk).
+        /// Used to age out unconfirmed orders (State=None) that never reached the exchange.
+        /// </summary>
+        public DateTime PositionAddTime;
 
         /// <summary>
         /// Order number in the robot
@@ -116,36 +124,41 @@ namespace OsEngine.Entity
         {
             get
             {
-                if (_trades != null && (_volumeExecute == 0 || _volumeExecuteChange))
+                lock (_tradesLocker)
                 {
-                    _volumeExecute = 0;
-
-                    for (int i = 0; i < _trades.Count; i++)
+                    if (_trades != null && (_volumeExecute == 0 || _volumeExecuteChange))
                     {
-                        if (_trades[i] == null)
+                        _volumeExecute = 0;
+
+                        for (int i = 0; i < _trades.Count; i++)
                         {
-                            continue;
+                            if (_trades[i] == null)
+                            {
+                                continue;
+                            }
+
+                            _volumeExecute += _trades[i].Volume;
                         }
 
-                        _volumeExecute += _trades[i].Volume;
+                        _volumeExecuteChange = false;
+                        return _volumeExecute;
                     }
-
-                    _volumeExecuteChange = false;
-                    return _volumeExecute;
-                }
-                else
-                {
-                    if (_volumeExecute == 0 && State == OrderStateType.Done)
+                    else
                     {
-                        return Volume;
+                        if (_volumeExecute == 0 && State == OrderStateType.Done)
+                        {
+                            return Volume;
+                        }
+                        return _volumeExecute;
                     }
-                    return _volumeExecute;
                 }
-
             }
             set
             {
-                _volumeExecute = value;
+                lock (_tradesLocker)
+                {
+                    _volumeExecute = value;
+                }
             }
         }
         private decimal _volumeExecute;
@@ -153,13 +166,17 @@ namespace OsEngine.Entity
 
         // кэш средней цены исполнения. В файл не сохраняется:
         // после перезапуска терминала пересчитывается по загруженным трейдам
+        // Both fields are read and written only under _tradesLocker.
         private decimal _middlePriceCache;
         private bool _middlePriceChange = true;
 
         public void ReCalculateVolume()
         {
-            _volumeExecuteChange = true;
-            _middlePriceChange = true;
+            lock (_tradesLocker)
+            {
+                _volumeExecuteChange = true;
+                _middlePriceChange = true;
+            }
         }
 
         /// <summary>
@@ -343,50 +360,93 @@ namespace OsEngine.Entity
         /// </summary>
         private List<MyTrade> _trades;
 
+        // Leaf lock: never acquired before _dealsLocker or the Journal adapter lock; no external calls.
+        private readonly object _tradesLocker = new object();
+
         /// <summary>
         /// Heck the ownership of the transaction to this order
         /// </summary>
         public void SetTrade(MyTrade trade)
         {
-            if (trade.NumberOrderParent != NumberMarket)
+            lock (_tradesLocker)
             {
-                return;
+                if (trade.NumberOrderParent != NumberMarket)
+                {
+                    return;
+                }
+
+                if (_trades != null)
+                {
+                    for (int i = 0; i < _trades.Count; i++)
+                    {
+                        if (_trades[i] == null)
+                        {
+                            continue;
+                        }
+                        if (_trades[i].NumberTrade == trade.NumberTrade)
+                        {
+                            return;
+                        }
+                    }
+                }
+
+                if (_trades == null)
+                {
+                    _trades = new List<MyTrade>();
+                }
+
+                _trades.Add(trade);
+
+                _volumeExecuteChange = true;
+                _middlePriceChange = true;
+
+                if (Volume == VolumeExecute)
+                {
+                    State = OrderStateType.Done;
+                }
+
+                if (State == OrderStateType.Fail)
+                {
+                    State = OrderStateType.Partial;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Remove the trade with the given trade number from this order. Returns true if a trade was removed
+        /// </summary>
+        public bool RemoveMyTrade(string numberTrade)
+        {
+            if (string.IsNullOrEmpty(numberTrade))
+            {
+                return false;
             }
 
-            if (_trades != null)
+            lock (_tradesLocker)
             {
+                if (_trades == null)
+                {
+                    return false;
+                }
+
                 for (int i = 0; i < _trades.Count; i++)
                 {
                     if (_trades[i] == null)
                     {
                         continue;
                     }
-                    if (_trades[i].NumberTrade == trade.NumberTrade)
+
+                    if (_trades[i].NumberTrade == numberTrade)
                     {
-                        return;
+                        _trades.RemoveAt(i);
+                        _volumeExecuteChange = true;
+                        _middlePriceChange = true;
+                        return true;
                     }
                 }
             }
 
-            if (_trades == null)
-            {
-                _trades = new List<MyTrade>();
-            }
-
-            _trades.Add(trade);
-
-            _volumeExecuteChange = true;
-            _middlePriceChange = true;
-
-            if (Volume == VolumeExecute)
-            {
-                State = OrderStateType.Done;
-            }
-
-            if (State == OrderStateType.Fail)
-            {
-                State = OrderStateType.Partial;
-            }
+            return false;
         }
 
         /// <summary>
@@ -394,42 +454,45 @@ namespace OsEngine.Entity
         /// </summary>
         public decimal GetMiddlePrice()
         {
-            if (_trades == null)
+            lock (_tradesLocker)
             {
-                return Price;
-            }
-
-            if (_middlePriceChange == false)
-            {
-                return _middlePriceCache;
-            }
-
-            decimal price = 0;
-
-            decimal volumeExecute = 0;
-
-            for (int i = 0; i < _trades.Count; i++)
-            {
-                if (_trades[i] == null)
+                if (_trades == null)
                 {
-                    continue;
+                    return Price;
                 }
 
-                price += _trades[i].Volume * _trades[i].Price;
-                volumeExecute += _trades[i].Volume;
+                if (_middlePriceChange == false)
+                {
+                    return _middlePriceCache;
+                }
+
+                decimal price = 0;
+
+                decimal volumeExecute = 0;
+
+                for (int i = 0; i < _trades.Count; i++)
+                {
+                    if (_trades[i] == null)
+                    {
+                        continue;
+                    }
+
+                    price += _trades[i].Volume * _trades[i].Price;
+                    volumeExecute += _trades[i].Volume;
+                }
+
+                if (volumeExecute == 0)
+                {
+                    return Price;
+                }
+
+                price = price / volumeExecute;
+
+                _middlePriceCache = price;
+                _middlePriceChange = false;
+
+                return price;
             }
-
-            if (volumeExecute == 0)
-            {
-                return Price;
-            }
-
-            price = price / volumeExecute;
-
-            _middlePriceCache = price;
-            _middlePriceChange = false;
-
-            return price;
         }
 
         /// <summary>
@@ -483,80 +546,77 @@ namespace OsEngine.Entity
                 return _saveString;
             }
 
-            StringBuilder result = new StringBuilder();
-
-            result.Append(NumberUser + "@");
-
-            result.Append(ServerType + "@");
-
-            result.Append(NumberMarket.ToString(CultureInfo) + "@");
-            result.Append(Side + "@");
-            result.Append(Price.ToString(CultureInfo) + "@");
-            result.Append(PriceReal.ToString(CultureInfo) + "@");
-            result.Append(Volume.ToString(CultureInfo) + "@");
-            result.Append(VolumeExecute.ToString(CultureInfo) + "@");
-            result.Append(State + "@");
-            result.Append(TypeOrder + "@");
-            result.Append(TimeCallBack.ToString(CultureInfo) + "@");
-            result.Append(SecurityNameCode.Replace('@', '%') + "@");
-
-            if (PortfolioNumber != null)
+            lock (_tradesLocker)
             {
-                result.Append(PortfolioNumber.Replace('@', '%') + "@");
-            }
-            else
-            {
-                result.Append("" + "@");
-            }
+                StringBuilder result = new StringBuilder();
 
-            result.Append(TimeCreate.ToString(CultureInfo) + "@");
-            result.Append(TimeCancel.ToString(CultureInfo) + "@");
-            result.Append(TimeCallBack.ToString(CultureInfo) + "@");
+                result.Append(NumberUser + "@");
 
-            result.Append(LifeTime + "@");
+                result.Append(ServerType + "@");
 
-            // deals with which the order was opened and the order execution price was calculated
+                result.Append(NumberMarket.ToString(CultureInfo) + "@");
+                result.Append(Side + "@");
+                result.Append(Price.ToString(CultureInfo) + "@");
+                result.Append(PriceReal.ToString(CultureInfo) + "@");
+                result.Append(Volume.ToString(CultureInfo) + "@");
+                result.Append(VolumeExecute.ToString(CultureInfo) + "@");
+                result.Append(State + "@");
+                result.Append(TypeOrder + "@");
+                result.Append(TimeCallBack.ToString(CultureInfo) + "@");
+                result.Append(EscapeField(SecurityNameCode) + "@");
 
-            if (_trades == null)
-            {
-                result.Append("null");
-            }
-            else
-            {
-                for (int i = 0; i < _trades.Count; i++)
+                // null-safe through EscapeField — the old explicit null branch is not needed anymore
+                result.Append(EscapeField(PortfolioNumber) + "@");
+
+                result.Append(TimeCreate.ToString(CultureInfo) + "@");
+                result.Append(TimeCancel.ToString(CultureInfo) + "@");
+                result.Append(TimeCallBack.ToString(CultureInfo) + "@");
+
+                result.Append(LifeTime + "@");
+
+                // deals with which the order was opened and the order execution price was calculated
+
+                if (_trades == null)
                 {
-                    if (_trades[i] == null)
-                    {
-                        continue;
-                    }
-
-                    result.Append(_trades[i].GetStringFofSave() + "*");
+                    result.Append("null");
                 }
+                else
+                {
+                    for (int i = 0; i < _trades.Count; i++)
+                    {
+                        if (_trades[i] == null)
+                        {
+                            continue;
+                        }
+
+                        result.Append(_trades[i].GetStringFofSave() + "*");
+                    }
+                }
+                result.Append("@");
+
+                result.Append(EscapeField(Comment) + "@");
+
+                result.Append(TimeDone.ToString(CultureInfo) + "@");
+
+                result.Append(OrderTypeTime + "@");
+
+                result.Append(ServerName + "@");
+
+                result.Append(IsSendToCancel + "&" + CancellingTryCount + "&" + LastCancelTryLocalTime.ToString(CultureInfo.InvariantCulture));
+
+                result.Append("@" + StopPrice.ToString(CultureInfo));
+
+                result.Append("@" + (ParentOrderNumberMarket ?? ""));
+                result.Append("@" + (ChildOrderNumberMarket ?? ""));
+
+                if (State == OrderStateType.Done && Volume == VolumeExecute &&
+                    _trades != null && _trades.Count > 0)
+                {
+                    _saveString = result;
+                }
+
+                return result;
             }
-            result.Append("@");
-
-            result.Append(Comment + "@");
-
-            result.Append(TimeDone.ToString(CultureInfo) + "@");
-
-            result.Append(OrderTypeTime + "@");
-
-            result.Append(ServerName + "@");
-
-            result.Append(IsSendToCancel + "&" + CancellingTryCount + "&" + LastCancelTryLocalTime.ToString(CultureInfo.InvariantCulture));
-
-            result.Append("@" + StopPrice.ToString(CultureInfo));
-
-            result.Append("@" + (ParentOrderNumberMarket ?? ""));
-            result.Append("@" + (ChildOrderNumberMarket ?? ""));
-
-            if (State == OrderStateType.Done && Volume == VolumeExecute &&
-                _trades != null && _trades.Count > 0)
-            {
-                _saveString = result;
-            }
-
-            return result;
         }
 
         private StringBuilder _saveString;
@@ -582,8 +642,8 @@ namespace OsEngine.Entity
             Enum.TryParse(saveArray[9], true, out TypeOrder);
             TimeCallBack = Convert.ToDateTime(saveArray[10], CultureInfo);
 
-            SecurityNameCode = saveArray[11].Replace('%', '@');
-            PortfolioNumber = saveArray[12].Replace('%', '@');
+            SecurityNameCode = UnescapeFieldLegacy(saveArray[11]);
+            PortfolioNumber = UnescapeFieldLegacy(saveArray[12]);
 
             TimeCreate = Convert.ToDateTime(saveArray[13], CultureInfo);
             TimeCancel = Convert.ToDateTime(saveArray[14], CultureInfo);
@@ -593,28 +653,31 @@ namespace OsEngine.Entity
 
             // deals with which the order was opened and the order execution price was calculated
 
-            if (saveArray[17] == "null")
+            lock (_tradesLocker)
             {
-                _trades = null;
-            }
-            else
-            {
-                string[] tradesArray = saveArray[17].Split('*');
-
-                _trades = new List<MyTrade>();
-
-                for (int i = 0; i < tradesArray.Length - 1; i++)
+                if (saveArray[17] == "null")
                 {
-                    _trades.Add(new MyTrade());
-                    _trades[i].SetTradeFromString(tradesArray[i]);
+                    _trades = null;
                 }
+                else
+                {
+                    string[] tradesArray = saveArray[17].Split('*');
+
+                    _trades = new List<MyTrade>();
+
+                    for (int i = 0; i < tradesArray.Length - 1; i++)
+                    {
+                        _trades.Add(new MyTrade());
+                        _trades[i].SetTradeFromString(tradesArray[i]);
+                    }
+                }
+
+                // трейды пересобраны из строки - кэши объёма и средней цены не валидны
+                _volumeExecuteChange = true;
+                _middlePriceChange = true;
             }
 
-            // трейды пересобраны из строки - кэши объёма и средней цены не валидны
-            _volumeExecuteChange = true;
-            _middlePriceChange = true;
-
-            Comment = saveArray[18];
+            Comment = UnescapeField(saveArray[18]);
             TimeDone = Convert.ToDateTime(saveArray[19], CultureInfo);
 
             if (saveArray.Length > 21)
@@ -655,6 +718,64 @@ namespace OsEngine.Entity
             {
                 ChildOrderNumberMarket = saveArray[25];
             }
+        }
+
+        /// <summary>
+        /// Broker text fields (Comment, SecurityNameCode, PortfolioNumber) are escaped reversibly.
+        /// The saved line is nested in delimiters of three levels ('@' fields, '#' and '^' in the
+        /// position line) and stored line-based, so these characters and CR/LF are escaped.
+        /// '%' escapes itself first.
+        /// </summary>
+        private static string EscapeField(string value)
+        {
+            if (value == null)
+            {
+                return "";
+            }
+
+            return value
+                .Replace("%", "%25")
+                .Replace("@", "%40")
+                .Replace("#", "%23")
+                .Replace("^", "%5E")
+                .Replace("\r", "%0D")
+                .Replace("\n", "%0A");
+        }
+
+        private static string UnescapeField(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+
+            return value
+                .Replace("%0D", "\r")
+                .Replace("%0A", "\n")
+                .Replace("%40", "@")
+                .Replace("%23", "#")
+                .Replace("%5E", "^")
+                .Replace("%25", "%");
+        }
+
+        // '%' not starting a canon escape sequence — the record of '@' in old journals
+        // written by the legacy @↔% hack (BUG-0457)
+        private static readonly Regex LegacyBarePercent =
+            new Regex("%(?!(?:25|40|23|5E|0D|0A))");
+
+        /// <summary>
+        /// Unescaping of SecurityNameCode/PortfolioNumber with back-compat for old journals: a bare
+        /// '%' that does not start an EscapeField sequence is read as '@' (legacy-hack records,
+        /// BUG-0457). A literal '%' inside an old record stays indistinguishable and reads as '@' —
+        /// same as the old loader, state is not worsened. New saves carry no bare '%'.
+        /// </summary>
+        private static string UnescapeFieldLegacy(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+            return UnescapeField(LegacyBarePercent.Replace(value, "@"));
         }
     }
 

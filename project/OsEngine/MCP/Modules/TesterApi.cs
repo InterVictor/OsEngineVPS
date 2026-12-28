@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Text.Json;
 using OsEngine.Candles;
 using OsEngine.Entity;
@@ -144,6 +145,14 @@ namespace OsEngine.MCP.Modules
                         break;
                 }
             }
+            catch (ArgumentException error)
+            {
+                response.Error = new McpJsonRpcError
+                {
+                    Code = -32602,
+                    Message = error.Message
+                };
+            }
             catch (Exception error)
             {
                 response.Error = new McpJsonRpcError
@@ -215,7 +224,7 @@ namespace OsEngine.MCP.Modules
                         {
                             slippage_to_simple_order = new { type = "integer" },
                             slippage_to_stop_order = new { type = "integer" },
-                            order_execution_type = new { type = "string", description = "Touch, Intersection, FiftyFifty" },
+                            order_execution_type = new { type = "string", description = "Limit order execution mode: Touch, Intersection, FiftyFifty" },
                             non_trade_periods = new { type = "array" }
                         },
                         required = new string[0]
@@ -305,7 +314,7 @@ namespace OsEngine.MCP.Modules
                 new McpTool
                 {
                     Name = "tester_get_status",
-                    Description = "Get tester status: regime, current time, start/end time, fast forward",
+                    Description = "Get tester status: regime, current time, start/end time, fast forward, data_exhausted (true on any pause at data EOF)",
                     InputSchema = new { type = "object", properties = new { }, required = new string[0] }
                 },
                 new McpTool
@@ -350,6 +359,31 @@ namespace OsEngine.MCP.Modules
                 throw new InvalidOperationException("Tester server is not available. Open tester mode first.");
             }
             return server;
+        }
+
+        /// <summary>
+        /// bug-0679 (BUG-0677): одиночное имя enum на MCP-границе. Enum.TryParse сворачивает списки
+        /// через запятую побитово и принимает числовые строки независимо от [Flags] — отвергаем;
+        /// остаётся только определённое имя. Обрамляющие пробелы допустимы. Копии хелпера по MCP-
+        /// модулям текстово идентичны (R2).
+        /// </summary>
+        private static bool TryParseSingleEnumName<T>(string s, bool ignoreCase, out T value) where T : struct, Enum
+        {
+            value = default(T);
+
+            if (string.IsNullOrWhiteSpace(s))
+            {
+                return false;
+            }
+
+            string name = s.Trim();
+
+            if (!char.IsLetter(name[0]) || name.Contains(','))
+            {
+                return false;
+            }
+
+            return Enum.TryParse(name, ignoreCase, out value) && Enum.IsDefined(typeof(T), value);
         }
 
         #region Data configuration
@@ -428,38 +462,52 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
-            if (parameters.TryGetProperty("source_type", out JsonElement sourceTypeElement)
-                && sourceTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TesterSourceDataType>(sourceTypeElement.GetString(), true, out TesterSourceDataType sourceType))
-            {
-                server.SourceDataType = sourceType;
-            }
+            McpConfigPayloadValidator.Validate(parameters, "tester_data_set_config", SendLog);
 
-            if (parameters.TryGetProperty("set_name", out JsonElement setNameElement)
-                && setNameElement.ValueKind == JsonValueKind.String)
+            lock (server.SourceConfigurationLocker)
             {
-                string setName = setNameElement.GetString();
-                if (!string.IsNullOrWhiteSpace(setName))
+                server.BeginSourceConfiguration();
+
+                try
                 {
-                    server.SetNewSet(setName);
-                }
-            }
+                    if (parameters.TryGetProperty("source_type", out JsonElement sourceTypeElement)
+                        && sourceTypeElement.ValueKind == JsonValueKind.String
+                        && TryParseSingleEnumName<TesterSourceDataType>(sourceTypeElement.GetString(), true, out TesterSourceDataType sourceType))
+                    {
+                        server.SourceDataType = sourceType;
+                    }
 
-            if (parameters.TryGetProperty("folder_path", out JsonElement folderPathElement)
-                && folderPathElement.ValueKind == JsonValueKind.String)
-            {
-                string folderPath = folderPathElement.GetString();
-                if (!string.IsNullOrWhiteSpace(folderPath))
+                    if (parameters.TryGetProperty("set_name", out JsonElement setNameElement)
+                        && setNameElement.ValueKind == JsonValueKind.String)
+                    {
+                        string setName = setNameElement.GetString();
+                        if (!string.IsNullOrWhiteSpace(setName))
+                        {
+                            server.SetNewSet(setName);
+                        }
+                    }
+
+                    if (parameters.TryGetProperty("folder_path", out JsonElement folderPathElement)
+                        && folderPathElement.ValueKind == JsonValueKind.String)
+                    {
+                        string folderPath = folderPathElement.GetString();
+                        if (!string.IsNullOrWhiteSpace(folderPath))
+                        {
+                            server.SetFolderPath(folderPath);
+                        }
+                    }
+
+                    if (parameters.TryGetProperty("type_tester_data", out JsonElement typeTesterDataElement)
+                        && typeTesterDataElement.ValueKind == JsonValueKind.String
+                        && TryParseSingleEnumName<TesterDataType>(typeTesterDataElement.GetString(), true, out TesterDataType typeTesterData))
+                    {
+                        server.TypeTesterData = typeTesterData;
+                    }
+                }
+                finally
                 {
-                    server.SetFolderPath(folderPath);
+                    server.EndSourceConfiguration();
                 }
-            }
-
-            if (parameters.TryGetProperty("type_tester_data", out JsonElement typeTesterDataElement)
-                && typeTesterDataElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TesterDataType>(typeTesterDataElement.GetString(), true, out TesterDataType typeTesterData))
-            {
-                server.TypeTesterData = typeTesterData;
             }
 
             bool datesChanged = false;
@@ -482,6 +530,8 @@ namespace OsEngine.MCP.Modules
 
             if (datesChanged)
             {
+                // the period from the API is checked against the data, so that file, memory and UI show the same period
+                server.NormalizeTestPeriod();
                 server.SaveSecurityTestSettings();
                 server.NotifyTestPeriodChanged();
             }
@@ -553,6 +603,27 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
+            McpConfigPayloadValidator.Validate(parameters, "tester_execution_set_config", SendLog);
+
+            bool hasOrderExecutionType = false;
+            OrderExecutionType parsedOrderExecutionType = default(OrderExecutionType);
+
+            if (parameters.TryGetProperty("order_execution_type", out JsonElement orderExecutionTypeElement)
+                && orderExecutionTypeElement.ValueKind != JsonValueKind.Null)
+            {
+                string rawOrderExecutionType = orderExecutionTypeElement.ValueKind == JsonValueKind.String
+                    ? orderExecutionTypeElement.GetString()
+                    : null;
+
+                if (!TryParseSingleEnumName<OrderExecutionType>(rawOrderExecutionType, true, out parsedOrderExecutionType))
+                {
+                    string allowedValues = string.Join(", ", Enum.GetNames(typeof(OrderExecutionType)));
+                    throw new ArgumentException($"Invalid order_execution_type '{orderExecutionTypeElement}'. Expected one of: {allowedValues}");
+                }
+
+                hasOrderExecutionType = true;
+            }
+
             if (parameters.TryGetProperty("slippage_to_simple_order", out JsonElement slippageSimpleElement)
                 && slippageSimpleElement.ValueKind == JsonValueKind.Number
                 && slippageSimpleElement.TryGetInt32(out int slippageSimple))
@@ -567,11 +638,9 @@ namespace OsEngine.MCP.Modules
                 server.SlippageToStopOrder = slippageStop;
             }
 
-            if (parameters.TryGetProperty("order_execution_type", out JsonElement orderExecutionTypeElement)
-                && orderExecutionTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<OrderExecutionType>(orderExecutionTypeElement.GetString(), true, out OrderExecutionType orderExecutionType))
+            if (hasOrderExecutionType)
             {
-                server.OrderExecutionType = orderExecutionType;
+                server.OrderExecutionType = parsedOrderExecutionType;
             }
 
             if (parameters.TryGetProperty("non_trade_periods", out JsonElement nonTradePeriodsElement)
@@ -622,7 +691,30 @@ namespace OsEngine.MCP.Modules
 
         #region Run control and status
 
+        // Ceiling for the tester readiness wait in StartTesting; the worker load has a fixed head start.
+        private const int ReadyWaitTimeoutSeconds = 60;
+
+        // MCP dispatches every request on its own task; two overlapping starts would call TestingStart twice and reset the running test again.
+        private static int _startTestingInFlight;
+
         private object StartTesting(JsonElement parameters)
+        {
+            if (System.Threading.Interlocked.CompareExchange(ref _startTestingInFlight, 1, 0) != 0)
+            {
+                throw new InvalidOperationException("tester_start is already in progress.");
+            }
+
+            try
+            {
+                return StartTestingOnce(parameters);
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _startTestingInFlight, 0);
+            }
+        }
+
+        private object StartTestingOnce(JsonElement parameters)
         {
             TesterServer server = GetTesterServerRequired();
             EnsureSubscribed(server);
@@ -633,6 +725,24 @@ namespace OsEngine.MCP.Modules
                 && (fastForwardElement.ValueKind == JsonValueKind.True || fastForwardElement.ValueKind == JsonValueKind.False))
             {
                 enableFastForward = fastForwardElement.GetBoolean();
+            }
+
+            // Subscriptions only start once the tester worker has promoted the server and loaded securities.
+            // TestingStart answers Message97 while a subscription is younger than five seconds, so the wait covers that settling too.
+            DateTime readyDeadline = DateTime.Now.AddSeconds(ReadyWaitTimeoutSeconds);
+
+            while (server.ServerStatus != ServerConnectStatus.Connect
+                || server.Securities == null
+                || server.Securities.Count == 0
+                || server.LastStartSecurityTime.AddSeconds(5) > DateTime.Now)
+            {
+                if (DateTime.Now >= readyDeadline)
+                {
+                    throw new InvalidOperationException(
+                        $"Tester server is not ready for testing within {ReadyWaitTimeoutSeconds} seconds. Status: {server.ServerStatus}, securities: {server.Securities?.Count ?? 0}, last security start: {server.LastStartSecurityTime:O}.");
+                }
+
+                System.Threading.Thread.Sleep(50);
             }
 
             server.TestingStart();
@@ -706,13 +816,7 @@ namespace OsEngine.MCP.Modules
             TesterServer server = GetTesterServerRequired();
             EnsureSubscribed(server);
 
-            double progressPercent = 0;
-            if (server.TimeEnd > server.TimeStart)
-            {
-                long totalTicks = server.TimeEnd.Ticks - server.TimeStart.Ticks;
-                long currentTicks = server.TimeNow.Ticks - server.TimeStart.Ticks;
-                progressPercent = Math.Round((currentTicks * 100.0) / totalTicks, 2);
-            }
+            double progressPercent = CalcProgressPercent(server);
 
             return new
             {
@@ -722,8 +826,35 @@ namespace OsEngine.MCP.Modules
                 time_end = server.TimeEnd.ToString("O"),
                 fast_forward = server.TestingFastIsActivate,
                 is_already_started = server.IsAlreadyStarted,
-                progress_percent = progressPercent
+                progress_percent = progressPercent,
+                data_exhausted = server.IsDataExhaustedPause
             };
+        }
+
+        // One progress formula for the status and the tester.test.progress event,
+        // clamped to [0;100]: outside the test period the raw ratio leaves that range
+        private static double CalcProgressPercent(TesterServer server)
+        {
+            if (server.TimeEnd <= server.TimeStart)
+            {
+                return 0;
+            }
+
+            long totalTicks = server.TimeEnd.Ticks - server.TimeStart.Ticks;
+            long currentTicks = server.TimeNow.Ticks - server.TimeStart.Ticks;
+            double progressPercent = Math.Round((currentTicks * 100.0) / totalTicks, 2);
+
+            if (progressPercent < 0)
+            {
+                return 0;
+            }
+
+            if (progressPercent > 100)
+            {
+                return 100;
+            }
+
+            return progressPercent;
         }
 
         private void EnsureSubscribed(TesterServer server)
@@ -780,6 +911,11 @@ namespace OsEngine.MCP.Modules
             {
                 PublishEvent("tester.test.resumed", new { regime = regime.ToString(), time = _subscribedServer?.TimeNow });
             }
+            else if ((_lastPublishedRegime == TesterRegime.Play || _lastPublishedRegime == TesterRegime.Pause)
+                && regime == TesterRegime.NotActive)
+            {
+                PublishEvent("tester.test.stopped", new { regime = regime.ToString(), time = _subscribedServer?.TimeNow });
+            }
 
             _lastPublishedRegime = regime;
         }
@@ -805,13 +941,7 @@ namespace OsEngine.MCP.Modules
 
             _lastProgressEventTime = now;
 
-            double progressPercent = 0;
-            if (server.TimeEnd > server.TimeStart)
-            {
-                long totalTicks = server.TimeEnd.Ticks - server.TimeStart.Ticks;
-                long currentTicks = server.TimeNow.Ticks - server.TimeStart.Ticks;
-                progressPercent = Math.Round((currentTicks * 100.0) / totalTicks, 2);
-            }
+            double progressPercent = CalcProgressPercent(server);
 
             PublishEvent("tester.test.progress", new
             {
@@ -855,6 +985,8 @@ namespace OsEngine.MCP.Modules
             {
                 throw new ArgumentException("Parameters must be an object");
             }
+
+            McpConfigPayloadValidator.Validate(parameters, "tester_portfolio_set_config", SendLog);
 
             bool portfolioChanged = false;
 
@@ -904,6 +1036,8 @@ namespace OsEngine.MCP.Modules
             {
                 throw new ArgumentException("Parameters must be an object");
             }
+
+            McpConfigPayloadValidator.Validate(parameters, "tester_charges_set_config", SendLog);
 
             if (parameters.TryGetProperty("dividends_is_on", out JsonElement dividendsElement)
                 && (dividendsElement.ValueKind == JsonValueKind.True || dividendsElement.ValueKind == JsonValueKind.False))
@@ -1153,27 +1287,36 @@ namespace OsEngine.MCP.Modules
                 ["winning_trades_percent"] = 0m,
                 ["average_profit"] = 0m,
                 ["average_profit_percent"] = 0m,
-                ["average_holding_time"] = null
+                ["average_holding_time"] = null,
+                ["capital_utilization_percent"] = 0m
             };
 
             if (positions != null && positions.Count > 0)
             {
-                Position[] deals = positions.ToArray();
+                List<Position> deals = positions.FindAll(p => p.State != PositionStateType.OpeningFail);
 
-                stats["profit_abs"] = PositionStatisticGenerator.GetAllProfitInAbsolute(deals, true);
-                stats["profit_percent"] = Math.Round(PositionStatisticGenerator.GetAllProfitPercent(deals, true), 4);
-                stats["trades"] = PositionStatisticGenerator.GetAllDealsCount(deals);
-                stats["profit_factor"] = Math.Round(PositionStatisticGenerator.GetProfitFactor(deals), 4);
-                stats["recovery"] = Math.Round(PositionStatisticGenerator.GetRecovery(deals), 4);
-                stats["payoff_ratio"] = Math.Round(PositionStatisticGenerator.GetPayOffRatio(deals), 4);
-                stats["sharpe_ratio"] = Math.Round(PositionStatisticGenerator.GetSharpRatio(deals, 0m), 4);
-                stats["max_drawdown"] = Math.Round(PositionStatisticGenerator.GetMaxDownPercent(deals), 4);
-                stats["commission"] = Math.Round(PositionStatisticGenerator.GetCommissionAmount(deals), 4);
-                stats["winning_trades"] = PositionStatisticGenerator.GetProfitDeal(deals);
-                stats["winning_trades_percent"] = Math.Round(PositionStatisticGenerator.GetProfitDialPercent(deals), 4);
-                stats["average_profit"] = Math.Round(PositionStatisticGenerator.GetMiddleProfitInAbsolute(deals), 4);
-                stats["average_profit_percent"] = Math.Round(PositionStatisticGenerator.GetMiddleProfitInPercentOneContract(deals), 4);
-                stats["average_holding_time"] = PositionStatisticGenerator.GetAverageTimeOnPoses(deals);
+                if (deals.Count > 1)
+                {
+                    deals = deals.OrderBy(p => p.TimeOpen).ToList();
+                }
+
+                Position[] dealsArray = deals.ToArray();
+
+                stats["profit_abs"] = PositionStatisticGenerator.GetAllProfitInAbsolute(dealsArray, false);
+                stats["profit_percent"] = Math.Round(PositionStatisticGenerator.GetAllProfitPercent(dealsArray, false), 4);
+                stats["trades"] = PositionStatisticGenerator.GetAllDealsCount(dealsArray);
+                stats["profit_factor"] = Math.Round(PositionStatisticGenerator.GetProfitFactor(dealsArray), 4);
+                stats["recovery"] = Math.Round(PositionStatisticGenerator.GetRecovery(dealsArray), 4);
+                stats["payoff_ratio"] = Math.Round(PositionStatisticGenerator.GetPayOffRatio(dealsArray), 4);
+                stats["sharpe_ratio"] = Math.Round(PositionStatisticGenerator.GetSharpRatio(dealsArray, 7), 4);
+                stats["max_drawdown"] = Math.Round(PositionStatisticGenerator.GetMaxDownPercent(dealsArray), 4);
+                stats["commission"] = Math.Round(PositionStatisticGenerator.GetCommissionAmount(dealsArray), 4);
+                stats["winning_trades"] = PositionStatisticGenerator.GetProfitDeal(dealsArray);
+                stats["winning_trades_percent"] = Math.Round(PositionStatisticGenerator.GetProfitDialPercent(dealsArray), 4);
+                stats["average_profit"] = Math.Round(PositionStatisticGenerator.GetMiddleProfitInAbsolute(dealsArray), 4);
+                stats["average_profit_percent"] = Math.Round(PositionStatisticGenerator.GetMiddleProfitInPercentOneContract(dealsArray), 4);
+                stats["average_holding_time"] = PositionStatisticGenerator.GetAverageTimeOnPoses(dealsArray);
+                stats["capital_utilization_percent"] = Math.Round(PositionStatisticGenerator.GetCapitalUtilizationPercent(dealsArray), 4);
             }
 
             return stats;

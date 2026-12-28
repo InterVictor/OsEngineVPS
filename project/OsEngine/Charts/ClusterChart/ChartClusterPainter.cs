@@ -136,8 +136,7 @@ namespace OsEngine.Charts.ClusterChart
                     _host.Dispatcher.Invoke(new Action<WindowsFormsHost, Rectangle>(StartPaintPrimeChart), host, rectangle);
                     return;
                 }
-                _host.Child = _chart;
-                _host.Child.Show();
+                ChartHostSafety.Attach(_host, _chart);
                 _rectangle.Fill =
                     new SolidColorBrush(System.Windows.Media.Color.FromArgb(_colorKeeper.ColorBackChart.A,
                         _colorKeeper.ColorBackChart.R, _colorKeeper.ColorBackChart.G, _colorKeeper.ColorBackChart.B));
@@ -235,7 +234,7 @@ namespace OsEngine.Charts.ClusterChart
 
                 if (needToBackChild)
                 {
-                    _host.Child = _chart;
+                    ChartHostSafety.Attach(_host, _chart);
                 }
                 _lastTimeClear = DateTime.Now;
             }
@@ -461,7 +460,7 @@ namespace OsEngine.Charts.ClusterChart
             }
             else if (type == LogMessageType.Error)
             { // если никто на нас не подписан и происходит ошибка
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 
@@ -1494,7 +1493,7 @@ namespace OsEngine.Charts.ClusterChart
                 lastPos = _volume.VolumeClusters.Count - 1;
             }
 
-            if (firstPos > lastPos)
+            if (firstPos >= lastPos)
             {
                 return;
             }
@@ -1514,8 +1513,29 @@ namespace OsEngine.Charts.ClusterChart
                 }
             }
 
-            _chart.ChartAreas[0].AxisX2.Maximum = Convert.ToDouble(max);
-            _chart.ChartAreas[0].AxisX2.Minimum = Convert.ToDouble(min);
+            double axisMin = Convert.ToDouble(min);
+            double axisMax = Convert.ToDouble(max);
+            double safeMin;
+            double safeMax;
+
+            if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+            {
+                // A flat window with one real cluster price is valid: assign the degenerate [p,p] pair silently.
+                if (axisMin == axisMax && axisMin > 0 && axisMin <= AxisBoundsGuard.DecimalSafeBound)
+                {
+                    _chart.ChartAreas[0].AxisX2.Maximum = axisMax;
+                    _chart.ChartAreas[0].AxisX2.Minimum = axisMin;
+                }
+                else
+                {
+                    SendLogMessage("Cluster chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                }
+            }
+            else
+            {
+                _chart.ChartAreas[0].AxisX2.Maximum = safeMax;
+                _chart.ChartAreas[0].AxisX2.Minimum = safeMin;
+            }
 
         }
 

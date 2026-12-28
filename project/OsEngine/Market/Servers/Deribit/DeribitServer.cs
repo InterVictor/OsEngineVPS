@@ -113,14 +113,14 @@ namespace OsEngine.Market.Servers.Deribit
                     SendLogMessage(exception.ToString(), LogMessageType.Error);
                     SendLogMessage("Connection can be open. Deribit. Error request", LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             else
             {
                 SendLogMessage("Connection can be open. Deribit. Error request", LogMessageType.Error);
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -129,7 +129,7 @@ namespace OsEngine.Market.Servers.Deribit
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
 
             try
@@ -270,7 +270,7 @@ namespace OsEngine.Market.Servers.Deribit
                 }
             }
 
-            SecurityEvent(securities);
+            SecurityEvent?.Invoke(securities);
         }
 
         private SecurityType GetSecurityType(string kind)
@@ -631,7 +631,7 @@ namespace OsEngine.Market.Servers.Deribit
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -644,7 +644,7 @@ namespace OsEngine.Market.Servers.Deribit
         {
             SendLogMessage("Connection Open", LogMessageType.System);
             ServerStatus = ServerConnectStatus.Connect;
-            ConnectEvent();
+            ConnectEvent?.Invoke();
             CreateAuthMessageWebSocket();
         }
 
@@ -882,7 +882,7 @@ namespace OsEngine.Market.Servers.Deribit
                 trade.Volume = item[i].amount.ToDecimal();
                 trade.Side = item[i].direction.Equals("buy") ? Side.Buy : Side.Sell;
 
-                NewTradesEvent(trade);
+                NewTradesEvent?.Invoke(trade);
             }
         }
 
@@ -937,7 +937,7 @@ namespace OsEngine.Market.Servers.Deribit
             marketDepth.Bids = bids;
             marketDepth.Time = DateTime.UtcNow;
 
-            MarketDepthEvent(marketDepth);
+            MarketDepthEvent?.Invoke(marketDepth);
         }
 
         private void UpdateMytrade(string message)
@@ -958,7 +958,7 @@ namespace OsEngine.Market.Servers.Deribit
                 myTrade.Side = item[i].direction.Equals("buy") ? Side.Buy : Side.Sell;
                 myTrade.Volume = item[i].amount.ToDecimal();
 
-                MyTradeEvent(myTrade);
+                MyTradeEvent?.Invoke(myTrade);
             }
         }
 
@@ -979,7 +979,7 @@ namespace OsEngine.Market.Servers.Deribit
             pos.ValueCurrent = response.@params.data.equity.ToDecimal();
 
             portfolio.SetNewPosition(pos);
-            PortfolioEvent(new List<Portfolio> { portfolio });
+            PortfolioEvent?.Invoke(new List<Portfolio> { portfolio });
         }
 
         private void UpdatePositionFromSubscribe(string message)
@@ -1003,7 +1003,7 @@ namespace OsEngine.Market.Servers.Deribit
                 pos.ValueCurrent = item[i].size.ToDecimal();
 
                 portfolio.SetNewPosition(pos);
-                PortfolioEvent(new List<Portfolio> { portfolio });
+                PortfolioEvent?.Invoke(new List<Portfolio> { portfolio });
             }
         }
 
@@ -1046,7 +1046,7 @@ namespace OsEngine.Market.Servers.Deribit
                 newOrder.ServerType = ServerType.Deribit;
                 newOrder.PortfolioNumber = "DeribitPortfolio";
 
-                MyOrderEvent(newOrder);
+                MyOrderEvent?.Invoke(newOrder);
             }
         }
 
@@ -1116,7 +1116,7 @@ namespace OsEngine.Market.Servers.Deribit
                 data.UnderlyingAsset = response.@params.data.underlying_index;
                 data.MarkPrice = response.@params.data.mark_price;
 
-                AdditionalMarketDataEvent(data);
+                AdditionalMarketDataEvent?.Invoke(data);
             }
             catch (Exception exception)
             {
@@ -1182,7 +1182,7 @@ namespace OsEngine.Market.Servers.Deribit
             else
             {
                 order.State = OrderStateType.Fail;
-                MyOrderEvent(order);
+                MyOrderEvent?.Invoke(order);
                 SendLogMessage($"SendOrder. Http State Code: Http State Code: {responseMessage.StatusCode}, {JsonResponse}", LogMessageType.Error);
             }
         }
@@ -1279,7 +1279,7 @@ namespace OsEngine.Market.Servers.Deribit
             else
             {
                 order.State = OrderStateType.Cancel;
-                MyOrderEvent(order);
+                MyOrderEvent?.Invoke(order);
                 return true;
             }
 
@@ -1306,10 +1306,7 @@ namespace OsEngine.Market.Servers.Deribit
 
                 orders[i].TimeCreate = orders[i].TimeCallBack;
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -1406,7 +1403,7 @@ namespace OsEngine.Market.Servers.Deribit
             if (orderOnMarket != null &&
                 MyOrderEvent != null)
             {
-                MyOrderEvent(orderOnMarket);
+                MyOrderEvent?.Invoke(orderOnMarket);
             }
 
             if (orderOnMarket.State == OrderStateType.Done
@@ -1432,10 +1429,7 @@ namespace OsEngine.Market.Servers.Deribit
 
                 for (int i = 0; i < tradesByMyOrder.Count; i++)
                 {
-                    if (MyTradeEvent != null)
-                    {
-                        MyTradeEvent(tradesByMyOrder[i]);
-                    }
+                    MyTradeEvent?.Invoke(tradesByMyOrder[i]);
                 }
             }
 
@@ -1701,7 +1695,7 @@ namespace OsEngine.Market.Servers.Deribit
 
             portfolio.SetNewPosition(pos);
 
-            PortfolioEvent(new List<Portfolio> { portfolio });
+            PortfolioEvent?.Invoke(new List<Portfolio> { portfolio });
         }
 
         private void CreateQueryPosition(bool IsUpdateValueBegin, string currency)
@@ -1757,7 +1751,7 @@ namespace OsEngine.Market.Servers.Deribit
 
                 portfolio.SetNewPosition(pos);
             }
-            PortfolioEvent(new List<Portfolio> { portfolio });
+            PortfolioEvent?.Invoke(new List<Portfolio> { portfolio });
         }
 
         private HttpResponseMessage CreatePrivateQuery(string requestPath, string method, string requestBody)
@@ -1806,7 +1800,28 @@ namespace OsEngine.Market.Servers.Deribit
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Deribit";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         #endregion

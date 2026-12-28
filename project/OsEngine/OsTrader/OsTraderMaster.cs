@@ -74,10 +74,18 @@ namespace OsEngine.OsTrader
             if (_startProgram == StartProgram.IsTester)
             {
                 _typeWorkKeeper = ConnectorWorkType.Tester;
-                ((TesterServer)ServerMaster.GetServers()[0]).TestingStartEvent += StrategyKeeper_TestingStartEvent;
-                ((TesterServer)ServerMaster.GetServers()[0]).TestingFastEvent += StrategyKeeper_TestingFastEvent;
-                ((TesterServer)ServerMaster.GetServers()[0]).TestingEndEvent += StrategyKeeper_TestingEndEvent;
-
+                // servers are kept in creation order, a live server can be created before the Tester server. So TesterServer is found by type, not by index 0
+                TesterServer testerServer = (TesterServer)ServerMaster.GetServers()?.Find(server => server.ServerType == ServerType.Tester);
+                if (testerServer != null)
+                {
+                    testerServer.TestingStartEvent += StrategyKeeper_TestingStartEvent;
+                    testerServer.TestingFastEvent += StrategyKeeper_TestingFastEvent;
+                    testerServer.TestingEndEvent += StrategyKeeper_TestingEndEvent;
+                }
+                else
+                {
+                    SendNewLogMessage("Tester server not found. Tester events are not subscribed.", LogMessageType.Error);
+                }
             }
 
             if (_startProgram == StartProgram.IsOsTrader)
@@ -185,9 +193,18 @@ namespace OsEngine.OsTrader
             if (_startProgram == StartProgram.IsTester)
             {
                 _typeWorkKeeper = ConnectorWorkType.Tester;
-                ((TesterServer)ServerMaster.GetServers()[0]).TestingStartEvent += StrategyKeeper_TestingStartEvent;
-                ((TesterServer)ServerMaster.GetServers()[0]).TestingFastEvent += StrategyKeeper_TestingFastEvent;
-                ((TesterServer)ServerMaster.GetServers()[0]).TestingEndEvent += StrategyKeeper_TestingEndEvent;
+                // servers are kept in creation order, a live server can be created before the Tester server. So TesterServer is found by type, not by index 0
+                TesterServer testerServer = (TesterServer)ServerMaster.GetServers()?.Find(server => server.ServerType == ServerType.Tester);
+                if (testerServer != null)
+                {
+                    testerServer.TestingStartEvent += StrategyKeeper_TestingStartEvent;
+                    testerServer.TestingFastEvent += StrategyKeeper_TestingFastEvent;
+                    testerServer.TestingEndEvent += StrategyKeeper_TestingEndEvent;
+                }
+                else
+                {
+                    SendNewLogMessage("Tester server not found. Tester events are not subscribed.", LogMessageType.Error);
+                }
             }
 
             if (_startProgram != StartProgram.IsTester)
@@ -242,7 +259,45 @@ namespace OsEngine.OsTrader
         /// <summary>
         /// Bots array
         /// </summary>
-        public List<BotPanel> PanelsArray;
+        public List<BotPanel> PanelsArray = new List<BotPanel>();
+
+        /// <summary>
+        /// Blocker of multi-threaded access to PanelsArray: UI mutates it,
+        /// ReloadRiskJournals and copy sites run on the screener worker
+        /// </summary>
+        private readonly object _panelsArrayLocker = new object();
+
+        /// <summary>
+        /// Atomic snapshot of PanelsArray for readers running off the UI thread
+        /// </summary>
+        private BotPanel[] GetPanelsArraySnapshot()
+        {
+            lock (_panelsArrayLocker)
+            {
+                if (PanelsArray == null)
+                {
+                    return new BotPanel[0];
+                }
+
+                return PanelsArray.ToArray();
+            }
+        }
+
+        /// <summary>Atomically swaps two bots: the pair of index writes must be atomic for snapshot readers (2100)</summary>
+        internal void SwapPanels(int index1, int index2)
+        {
+            lock (_panelsArrayLocker)
+            {
+                if (PanelsArray == null || index1 < 0 || index1 >= PanelsArray.Count
+                    || index2 < 0 || index2 >= PanelsArray.Count)
+                {
+                    return;
+                }
+                BotPanel panel = PanelsArray[index1];
+                PanelsArray[index1] = PanelsArray[index2];
+                PanelsArray[index2] = panel;
+            }
+        }
 
         /// <summary>
         /// The bot to which the interface is currently connected
@@ -254,7 +309,7 @@ namespace OsEngine.OsTrader
         /// </summary>
         private void Load()
         {
-            if (!File.Exists(@"Engine\Settings" + _typeWorkKeeper + "Keeper.txt"))
+            if (!File.Exists(EnginePaths.Get("Settings" + _typeWorkKeeper + "Keeper.txt")))
             { 
                 // if there is no file we need. Just go out
                 return;
@@ -262,7 +317,7 @@ namespace OsEngine.OsTrader
 
 
             int botCount = 0;
-            using (StreamReader reader = new StreamReader(@"Engine\Settings" + _typeWorkKeeper + "Keeper.txt"))
+            using (StreamReader reader = new StreamReader(EnginePaths.Get("Settings" + _typeWorkKeeper + "Keeper.txt")))
             {
                 while (!reader.EndOfStream)
                 {
@@ -278,10 +333,13 @@ namespace OsEngine.OsTrader
                 return;
             }
 
-            PanelsArray = new List<BotPanel>();
+            lock (_panelsArrayLocker)
+            {
+                PanelsArray = new List<BotPanel>();
+            }
 
             int botIterator = 0;
-            using (StreamReader reader = new StreamReader(@"Engine\Settings" + _typeWorkKeeper + "Keeper.txt"))
+            using (StreamReader reader = new StreamReader(EnginePaths.Get("Settings" + _typeWorkKeeper + "Keeper.txt")))
             {
                 while (!reader.EndOfStream)
                 {
@@ -329,7 +387,10 @@ namespace OsEngine.OsTrader
 
                     if (bot != null)
                     {
-                        PanelsArray.Add(bot);
+                        lock (_panelsArrayLocker)
+                        {
+                            PanelsArray.Add(bot);
+                        }
 
                         if (BotCreateEvent != null)
                         {
@@ -364,7 +425,7 @@ namespace OsEngine.OsTrader
         {
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\Settings" + _typeWorkKeeper + "Keeper.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get("Settings" + _typeWorkKeeper + "Keeper.txt"), false))
                 {
                     for (int i = 0; PanelsArray != null && i < PanelsArray.Count; i++)
                     {
@@ -387,9 +448,9 @@ namespace OsEngine.OsTrader
                     writer.Close();
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // ignored
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -534,15 +595,10 @@ namespace OsEngine.OsTrader
         /// </summary>
         private void LoadGroups()
         {
-            string path = @"Engine\Settings" + _typeWorkKeeper + "KeeperGroups.txt";
-
-            if (!File.Exists(path))
-            {
-                return;
-            }
-
             try
             {
+                string path = EnginePaths.Get("Settings" + _typeWorkKeeper + "KeeperGroups.txt");
+
                 using (StreamReader reader = new StreamReader(path))
                 {
                     while (reader.EndOfStream == false)
@@ -615,9 +671,17 @@ namespace OsEngine.OsTrader
                     reader.Close();
                 }
             }
-            catch
+            // A missing groups file is the normal state before the first group save.
+            catch (FileNotFoundException)
             {
-                // ignore
+            }
+            // A missing Engine folder is the normal first-run state of a fresh deployment.
+            catch (DirectoryNotFoundException)
+            {
+            }
+            catch (Exception error)
+            {
+                SafeLogFailure("Failed to load bot groups. " + error);
             }
         }
 
@@ -628,7 +692,7 @@ namespace OsEngine.OsTrader
         {
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\Settings" + _typeWorkKeeper + "KeeperGroups.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get("Settings" + _typeWorkKeeper + "KeeperGroups.txt"), false))
                 {
                     writer.WriteLine("GROUP@" + BotPanel.BaseGroupName + "@" + IsGroupCollapsed(BotPanel.BaseGroupName));
 
@@ -649,9 +713,22 @@ namespace OsEngine.OsTrader
                     writer.Close();
                 }
             }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        // Log delivery can fail on this startup path, so errors go to the plain Debug channel.
+        private static void SafeLogFailure(string message)
+        {
+            try
+            {
+                System.Diagnostics.Debug.WriteLine(message);
+            }
             catch
             {
-                // ignored
+                // A failing trace listener must not escape the load handler.
             }
         }
 
@@ -720,12 +797,10 @@ namespace OsEngine.OsTrader
 
                     writer.WriteLine("---");
 
-                    string enginePath = @"Engine\";
-
                     for (int i = 0; i < PanelsArray.Count; i++)
                     {
                         string botName = PanelsArray[i].NameStrategyUniq;
-                        string paramsPath = System.IO.Path.Combine(enginePath, botName + "Parametrs.txt");
+                        string paramsPath = EnginePaths.Get(botName + "Parametrs.txt");
 
                         if (!File.Exists(paramsPath))
                         {
@@ -860,8 +935,6 @@ namespace OsEngine.OsTrader
                     }
                 }
 
-                string enginePath = @"Engine\";
-
                 HashSet<string> usedTargetNames = new HashSet<string>();
 
                 if (PanelsArray != null)
@@ -874,7 +947,13 @@ namespace OsEngine.OsTrader
 
                 if (PanelsArray == null)
                 {
-                    PanelsArray = new List<BotPanel>();
+                    lock (_panelsArrayLocker)
+                    {
+                        if (PanelsArray == null)
+                        {
+                            PanelsArray = new List<BotPanel>();
+                        }
+                    }
                 }
 
                 int botIterator = PanelsArray.Count;
@@ -913,7 +992,7 @@ namespace OsEngine.OsTrader
 
                     usedTargetNames.Add(targetName);
 
-                    string paramsPath = System.IO.Path.Combine(enginePath, targetName + "Parametrs.txt");
+                    string paramsPath = EnginePaths.Get(targetName + "Parametrs.txt");
 
                     if (botParams.ContainsKey(originalName) && botParams[originalName].Count > 0)
                     {
@@ -973,7 +1052,10 @@ namespace OsEngine.OsTrader
                         bot.PublicName = originalName;
                     }
 
-                    PanelsArray.Add(bot);
+                    lock (_panelsArrayLocker)
+                    {
+                        PanelsArray.Add(bot);
+                    }
 
                     if (BotCreateEvent != null)
                     {
@@ -1196,55 +1278,49 @@ namespace OsEngine.OsTrader
                     _globalPositionViewer.ClearJournalsArray();
                 }
 
-                if (PanelsArray != null)
+                // snapshot: this method runs on the screener worker via NewTabCreateEvent,
+                // while UI mutates PanelsArray
+                BotPanel[] panels = GetPanelsArraySnapshot();
+
+                List<Journal.Journal> journalsAll = new List<Journal.Journal>();
+
+                for (int i = 0; i < panels.Length; i++)
                 {
-                    List<Journal.Journal> journalsAll = new List<Journal.Journal>();
+                    List<Journal.Journal> journalsCurrent = panels[i].GetJournals();
 
-                    for (int i = 0; i < PanelsArray.Count; i++)
+                    for (int i2 = 0; journalsCurrent != null && i2 < journalsCurrent.Count; i2++)
                     {
-                        List<Journal.Journal> journalsCurrent = PanelsArray[i].GetJournals();
+                        _riskManager.SetNewJournal(journalsCurrent[i2]);
 
-                        for (int i2 = 0; journalsCurrent != null && i2 < journalsCurrent.Count; i2++)
+                        if (_globalPositionViewer != null)
                         {
-                            _riskManager.SetNewJournal(journalsCurrent[i2]);
+                            journalsAll.AddRange(journalsCurrent[i2]);
+                        }
+                    }
+                }
 
-                            if (_globalPositionViewer != null)
-                            {
-                                journalsAll.AddRange(journalsCurrent[i2]);
-                            }
+                if (_globalPositionViewer != null)
+                {
+                    _globalPositionViewer.SetJournals(journalsAll);
+                }
+
+                if (_buyAtStopPosViewer != null)
+                {
+                    List<BotTabSimple> allTabs = new List<BotTabSimple>();
+
+                    for (int i = 0; i < panels.Length; i++)
+                    {
+                        List<BotTabSimple> simpleTabs = panels[i].TabsSimple;
+                        allTabs.AddRange(simpleTabs);
+
+                        List<BotTabScreener> screenerTabs = panels[i].TabsScreener;
+                        for (int i2 = 0; i2 < screenerTabs.Count; i2++)
+                        {
+                            screenerTabs[i2].CopyTabsInto(allTabs);
                         }
                     }
 
-                    if (_globalPositionViewer != null)
-                    {
-                        _globalPositionViewer.SetJournals(journalsAll);
-                    }
-
-                    if (_buyAtStopPosViewer != null)
-                    {
-                        List<BotTabSimple> allTabs = new List<BotTabSimple>();
-
-                        for (int i = 0; i < PanelsArray.Count; i++)
-                        {
-                            if (PanelsArray[i].TabsSimple != null)
-                            {
-                                allTabs.AddRange(PanelsArray[i].TabsSimple);
-                            }
-
-                            if (PanelsArray[i].TabsScreener != null)
-                            {
-                                for(int i2 = 0;i2 < PanelsArray[i].TabsScreener.Count; i2++)
-                                {
-                                    if(PanelsArray[i].TabsScreener[i2].Tabs != null)
-                                    {
-                                        allTabs.AddRange(PanelsArray[i].TabsScreener[i2].Tabs);
-                                    }
-                                }
-                            }
-                        }
-
-                        _buyAtStopPosViewer.LoadTabToWatch(allTabs);
-                    }
+                    _buyAtStopPosViewer.LoadTabToWatch(allTabs);
                 }
             }
             catch (Exception error)
@@ -1356,9 +1432,19 @@ namespace OsEngine.OsTrader
 
         private void StopBotsWhoTradeSecurity(string secName, Market.Servers.IServer server)
         {
-            for (int i = 0; i < PanelsArray.Count; i++)
+            // Called from a pool thread: PanelsArray is mutated by the UI thread.
+            // Take the atomic snapshot per the 2100 contract (GetPanelsArraySnapshot)
+            // Currently dead code: the call site in ServerMaster_ClearPositionOnBoardEvent is commented out
+            BotPanel[] panelsSnapshot = GetPanelsArraySnapshot();
+
+            for (int i = 0; i < panelsSnapshot.Length; i++)
             {
-                BotPanel bot = PanelsArray[i];
+                BotPanel bot = panelsSnapshot[i];
+
+                if (bot == null)
+                {
+                    continue;
+                }
 
                 List<BotTabSimple> botTabSimples = GetTabsSimpleWithMySecurity(secName, server, bot);
 
@@ -1375,9 +1461,18 @@ namespace OsEngine.OsTrader
 
             List<BotTabSimple> tabsWithMySecInAllBots = new List<BotTabSimple>();
 
-            for (int i = 0; i < PanelsArray.Count; i++)
+            // Called from a pool thread: PanelsArray is mutated by the UI thread.
+            // Take the atomic snapshot per the 2100 contract (GetPanelsArraySnapshot)
+            BotPanel[] panelsSnapshot = GetPanelsArraySnapshot();
+
+            for (int i = 0; i < panelsSnapshot.Length; i++)
             {
-                BotPanel bot = PanelsArray[i];
+                BotPanel bot = panelsSnapshot[i];
+
+                if (bot == null)
+                {
+                    continue;
+                }
 
                 List<BotTabSimple> botTabSimples = GetTabsSimpleWithMySecurity(secName, server, bot);
 
@@ -1390,11 +1485,35 @@ namespace OsEngine.OsTrader
 
             for(int i = 0;i< tabsWithMySecInAllBots.Count;i++)
             {
+                List<Position> positionsOpen = tabsWithMySecInAllBots[i].PositionsOpenAll;
 
-                List<Position> poses = tabsWithMySecInAllBots[i].PositionsOpenAll;
-
-                for(int j = 0; poses != null && j < poses.Count; j++)
+                if (positionsOpen == null)
                 {
+                    continue;
+                }
+
+                // Called from a pool thread (ClearPositionOnBoardEvent): the live list is mutated
+                // concurrently, so iterate over a local copy like DeleteOpenPositionsWithSecurity below
+                List<Position> poses = new List<Position>();
+
+                try
+                {
+                    poses.AddRange(positionsOpen);
+                }
+                catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
+                {
+                    // Torn copy degrades to empty, same as PositionController.CreateOpenPositionsSnapshot
+                    SendNewLogMessage("CancelOrdersWithSecurity open positions copy skipped. " + error.ToString(), LogMessageType.Error);
+                    poses = new List<Position>();
+                }
+
+                for(int j = 0; j < poses.Count; j++)
+                {
+                    if (poses[j] == null)
+                    {
+                        continue;
+                    }
+
                     if (poses[j].SecurityName == secName)
                     {
                         tabsWithMySecInAllBots[i].CloseAllOrderToPosition(poses[j]);
@@ -1406,7 +1525,7 @@ namespace OsEngine.OsTrader
             {
                 Security sec = null;
 
-                if (tabsWithMySecInAllBots.Count > 0)
+                if (tabsWithMySecInAllBots.Count > 0 && tabsWithMySecInAllBots[0] != null)
                 {
                     sec = tabsWithMySecInAllBots[0].Security;
                 }
@@ -1427,9 +1546,18 @@ namespace OsEngine.OsTrader
         {
             List<BotTabSimple> tabsWithMySecInAllBots = new List<BotTabSimple>();
 
-            for (int i = 0; i < PanelsArray.Count; i++)
+            // Called from a pool thread: PanelsArray is mutated by the UI thread.
+            // Take the atomic snapshot per the 2100 contract (GetPanelsArraySnapshot)
+            BotPanel[] panelsSnapshot = GetPanelsArraySnapshot();
+
+            for (int i = 0; i < panelsSnapshot.Length; i++)
             {
-                BotPanel bot = PanelsArray[i];
+                BotPanel bot = panelsSnapshot[i];
+
+                if (bot == null)
+                {
+                    continue;
+                }
 
                 List<BotTabSimple> botTabSimples = GetTabsSimpleWithMySecurity(secName, server, bot);
 
@@ -1449,10 +1577,24 @@ namespace OsEngine.OsTrader
 
                 List<Position> poses = new List<Position>();
 
-                poses.AddRange(tabsWithMySecInAllBots[i].PositionsOpenAll);
+                try
+                {
+                    poses.AddRange(tabsWithMySecInAllBots[i].PositionsOpenAll);
+                }
+                catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
+                {
+                    // Torn copy degrades to empty, same as PositionController.CreateOpenPositionsSnapshot
+                    SendNewLogMessage("DeleteOpenPositionsWithSecurity open positions copy skipped. " + error.ToString(), LogMessageType.Error);
+                    poses = new List<Position>();
+                }
 
                 for (int j = 0; poses != null && j < poses.Count; j++)
                 {
+                    if (poses[j] == null)
+                    {
+                        continue;
+                    }
+
                     if (poses[j].SecurityName == secName)
                     {
                         tabsWithMySecInAllBots[i]._journal.DeletePosition(poses[j]);
@@ -1465,22 +1607,61 @@ namespace OsEngine.OsTrader
         {
             PositionOnBoard myPosOnBoards = null;
 
-            for(int i = 0;i < server.Portfolios.Count;i++)
+            // Called from a pool thread: Portfolios and PositionOnBoard are mutated by connector
+            // threads without locks (Portfolio.SetNewPosition), so both lists are copied first.
+            // A torn copy degrades to empty, same as 2220 / CreateOpenPositionsSnapshot
+            List<Portfolio> portfolios = new List<Portfolio>();
+
+            try
             {
-                Portfolio portf = server.Portfolios[i];
+                portfolios.AddRange(server.Portfolios);
+            }
+            catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
+            {
+                SendNewLogMessage("ClosePositionOnBoardWithFakePoses portfolios copy skipped. " + error.ToString(), LogMessageType.Error);
+                portfolios = new List<Portfolio>();
+            }
+
+            for(int i = 0;i < portfolios.Count;i++)
+            {
+                Portfolio portf = portfolios[i];
+
+                if (portf == null)
+                {
+                    continue;
+                }
 
                 List<PositionOnBoard> posesInPortfolio = portf.GetPositionOnBoard();
 
+                // Portfolios without positions keep PositionOnBoard == null (the list is created
+                // in SetNewPosition). This is the normal path, the gate must stay before the copy
                 if(posesInPortfolio == null)
                 {
                     continue;
                 }
 
-                for (int j = 0;j < posesInPortfolio.Count;j++)
+                List<PositionOnBoard> posesCopy = new List<PositionOnBoard>();
+
+                try
                 {
-                    if (posesInPortfolio[j].SecurityNameCode == fullName)
+                    posesCopy.AddRange(posesInPortfolio);
+                }
+                catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
+                {
+                    SendNewLogMessage("ClosePositionOnBoardWithFakePoses positions copy skipped. " + error.ToString(), LogMessageType.Error);
+                    posesCopy = new List<PositionOnBoard>();
+                }
+
+                for (int j = 0;j < posesCopy.Count;j++)
+                {
+                    if (posesCopy[j] == null)
                     {
-                        myPosOnBoards = posesInPortfolio[j];
+                        continue;
+                    }
+
+                    if (posesCopy[j].SecurityNameCode == fullName)
+                    {
+                        myPosOnBoards = posesCopy[j];
                         break;
                     }
                 }
@@ -1491,7 +1672,11 @@ namespace OsEngine.OsTrader
                 return;
             }
 
-            if(myPosOnBoards.ValueCurrent == 0)
+            // ValueCurrent is mutated by connector threads: read it once so that (Volume, Side)
+            // of the closing order are always taken from the same position state
+            decimal valueSnapshot = myPosOnBoards.ValueCurrent;
+
+            if(valueSnapshot == 0)
             {
                 return;
             }
@@ -1508,18 +1693,18 @@ namespace OsEngine.OsTrader
                 return;
             }
 
-            Order order = CreateOrderToClosePosition(secName, server, myPosOnBoards, sec);
+            Order order = CreateOrderToClosePosition(secName, server, myPosOnBoards, sec, valueSnapshot);
 
             server.ExecuteOrder(order);
         }
 
-        private Order CreateOrderToClosePosition(string secName, Market.Servers.IServer server, PositionOnBoard pos, Security sec)
+        private Order CreateOrderToClosePosition(string secName, Market.Servers.IServer server, PositionOnBoard pos, Security sec, decimal valueSnapshot)
         {
             Order newOrder = new Order();
 
             newOrder.NumberUser = NumberGen.GetNumberOrder(_startProgram);
             newOrder.State = OrderStateType.Active;
-            newOrder.Volume = Math.Abs(pos.ValueCurrent);
+            newOrder.Volume = Math.Abs(valueSnapshot);
             newOrder.Price = 0;
             newOrder.TimeCreate = server.ServerTime;
             newOrder.TypeOrder = OrderPriceType.Market;
@@ -1529,7 +1714,7 @@ namespace OsEngine.OsTrader
             newOrder.ServerType = server.ServerType;
             newOrder.PositionConditionType = OrderPositionConditionType.Close;
 
-            if(pos.ValueCurrent > 0)
+            if(valueSnapshot > 0)
             {
                 newOrder.Side = Side.Sell;
             }
@@ -1545,33 +1730,74 @@ namespace OsEngine.OsTrader
         {
             List<BotTabSimple> botTabSimples = new List<BotTabSimple>();
 
-            if (bot.TabsSimple != null &&
-                bot.TabsSimple.Count > 0)
+            // TabsSimple/TabsScreener getters already return atomic snapshots under _botTabsLocker,
+            // but each call is a NEW list: fetch each once, re-invoke on Count/[i]/Add is a refetch race
+            List<BotTabSimple> tabs = bot.TabsSimple;
+
+            if (tabs != null)
             {
-                for (int i = 0; i < bot.TabsSimple.Count; i++)
+                for (int i = 0; i < tabs.Count; i++)
                 {
-                    if (bot.TabsSimple[i].Connector.SecurityName == secName 
-                        && bot.TabsSimple[i].Connector.ServerType == server.ServerType)
+                    BotTabSimple tab = tabs[i];
+
+                    if (tab == null)
                     {
-                        botTabSimples.Add(bot.TabsSimple[i]);
+                        continue;
+                    }
+
+                    // hoisted once: Connector is set to null by tab.Delete() from another thread
+                    ConnectorCandles conn = tab.Connector;
+
+                    if (conn == null)
+                    {
+                        continue;
+                    }
+
+                    if (conn.SecurityName == secName
+                        && conn.ServerType == server.ServerType)
+                    {
+                        botTabSimples.Add(tab);
                     }
                 }
-
             }
 
-            if (bot.TabsScreener != null &&
-                bot.TabsScreener.Count > 0)
-            {
-                for (int j = 0; j < bot.TabsScreener.Count; j++)
-                {
-                    List<BotTabSimple> tabsInScreener = bot.TabsScreener[j].Tabs;
+            List<BotTabScreener> screeners = bot.TabsScreener;
 
-                    for (int i = 0; tabsInScreener != null && i < tabsInScreener.Count; i++)
+            if (screeners != null)
+            {
+                for (int j = 0; j < screeners.Count; j++)
+                {
+                    if (screeners[j] == null)
                     {
-                        if (tabsInScreener[i].Connector.SecurityName == secName
-                            && tabsInScreener[i].Connector.ServerType == server.ServerType)
+                        continue;
+                    }
+
+                    // .Tabs is a live field mutated under _tabsLocker; for external readers
+                    // there is CopyTabsInto (2100 contract), take it instead of reading live
+                    List<BotTabSimple> tabsInScreener = new List<BotTabSimple>();
+                    screeners[j].CopyTabsInto(tabsInScreener);
+
+                    for (int i = 0; i < tabsInScreener.Count; i++)
+                    {
+                        BotTabSimple tab = tabsInScreener[i];
+
+                        if (tab == null)
                         {
-                            botTabSimples.Add(tabsInScreener[i]);
+                            continue;
+                        }
+
+                        // hoisted once: Connector is set to null by tab.Delete() from another thread
+                        ConnectorCandles conn = tab.Connector;
+
+                        if (conn == null)
+                        {
+                            continue;
+                        }
+
+                        if (conn.SecurityName == secName
+                            && conn.ServerType == server.ServerType)
+                        {
+                            botTabSimples.Add(tab);
                         }
                     }
                 }
@@ -1584,9 +1810,18 @@ namespace OsEngine.OsTrader
         {
             List<BotTabSimple> tabsWithMySecInAllBots = new List<BotTabSimple>();
 
-            for (int i = 0; i < PanelsArray.Count; i++)
+            // Called from a pool thread: PanelsArray is mutated by the UI thread.
+            // Take the atomic snapshot per the 2100 contract (GetPanelsArraySnapshot)
+            BotPanel[] panelsSnapshot = GetPanelsArraySnapshot();
+
+            for (int i = 0; i < panelsSnapshot.Length; i++)
             {
-                BotPanel bot = PanelsArray[i];
+                BotPanel bot = panelsSnapshot[i];
+
+                if (bot == null)
+                {
+                    continue;
+                }
 
                 List<BotTabSimple> botTabSimples = GetTabsSimpleWithMySecurity(secName, server, bot);
 
@@ -1604,7 +1839,7 @@ namespace OsEngine.OsTrader
 
             Security sec = null;
 
-            if (tabsWithMySecInAllBots.Count > 0)
+            if (tabsWithMySecInAllBots.Count > 0 && tabsWithMySecInAllBots[0] != null)
             {
                 sec = tabsWithMySecInAllBots[0].Security;
             }
@@ -1848,46 +2083,39 @@ namespace OsEngine.OsTrader
         {
             try
             {
-                if (PanelsArray != null)
+                // snapshot: UI click here races screener-worker mutations of the tab lists
+                BotPanel[] panels = GetPanelsArraySnapshot();
+
+                List<BotTabSimple> allTabs = new List<BotTabSimple>();
+
+                for (int i = 0; i < panels.Length; i++)
                 {
-                    List<BotTabSimple> allTabs = new List<BotTabSimple>();
+                    List<BotTabSimple> simpleTabs = panels[i].TabsSimple;
+                    allTabs.AddRange(simpleTabs);
 
-                    for (int i = 0; i < PanelsArray.Count; i++)
+                    List<BotTabScreener> screenerTabs = panels[i].TabsScreener;
+                    for (int i2 = 0; i2 < screenerTabs.Count; i2++)
                     {
-                        if(PanelsArray[i].TabsSimple != null)
-                        {
-                            allTabs.AddRange(PanelsArray[i].TabsSimple);
-                        }
-                      
-                        if (PanelsArray[i].TabsScreener != null)
-                        {
-                            for (int i2 = 0; i2 < PanelsArray[i].TabsScreener.Count; i2++)
-                            {
-                                if (PanelsArray[i].TabsScreener[i2].Tabs != null)
-                                {
-                                    allTabs.AddRange(PanelsArray[i].TabsScreener[i2].Tabs);
-                                }
-                            }
-                        }
+                        screenerTabs[i2].CopyTabsInto(allTabs);
                     }
+                }
 
-                    for(int i = 0;i < allTabs.Count; i++)
+                for(int i = 0;i < allTabs.Count; i++)
+                {
+                    if(signal == SignalType.DeleteAllPoses)
                     {
-                        if(signal == SignalType.DeleteAllPoses)
+                        allTabs[i].BuyAtStopCancel();
+                        allTabs[i].SellAtStopCancel();
+                    }
+                    else
+                    {
+                       for(int i2 = 0;i2 < allTabs[i].PositionOpenerToStop.Count;i2++)
                         {
-                            allTabs[i].BuyAtStopCancel();
-                            allTabs[i].SellAtStopCancel();
-                        }
-                        else
-                        {
-                           for(int i2 = 0;i2 < allTabs[i].PositionOpenerToStop.Count;i2++)
+                           if(allTabs[i].PositionOpenerToStop[i2].Number == ordNum)
                             {
-                               if(allTabs[i].PositionOpenerToStop[i2].Number == ordNum)
-                                {
-                                    allTabs[i].PositionOpenerToStop.RemoveAt(i2);
-                                    allTabs[i].UpdateStopLimits();
-                                    return;
-                                }
+                                allTabs[i].PositionOpenerToStop.RemoveAt(i2);
+                                allTabs[i].UpdateStopLimits();
+                                return;
                             }
                         }
                     }
@@ -1928,7 +2156,7 @@ namespace OsEngine.OsTrader
             }
             else if (type == LogMessageType.Error)
             {
-                MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 
@@ -1951,18 +2179,25 @@ namespace OsEngine.OsTrader
         /// </summary>
         void StrategyKeeper_TestingFastEvent()
         {
-            if (_fastRegimeOn == false)
+            try
             {
-                StopPaint();
-            }
-            else
-            {
-                StartPaint();
-                if(_activePanel != null)
+                if (_fastRegimeOn == false)
                 {
-                    _activePanel.MoveChartToTheRight();
+                    StopPaint();
                 }
-               
+                else
+                {
+                    StartPaint();
+                    if(_activePanel != null)
+                    {
+                        _activePanel.MoveChartToTheRight();
+                    }
+
+                }
+            }
+            catch (Exception error)
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1994,7 +2229,16 @@ namespace OsEngine.OsTrader
                 }
                 if (PanelsArray != null)
                 {
-                    ((TesterServer)ServerMaster.GetServers()[0]).SynchSecurities(PanelsArray.ToList());
+                    // servers are kept in creation order, TesterServer is not necessarily index 0 when a live server was created earlier
+                    TesterServer testerServer = (TesterServer)ServerMaster.GetServers()?.Find(server => server.ServerType == ServerType.Tester);
+                    if (testerServer == null)
+                    {
+                        SendNewLogMessage("Tester server not found. Securities are not synchronized.", LogMessageType.Error);
+                    }
+                    else
+                    {
+                        testerServer.SynchSecurities(PanelsArray.ToList());
+                    }
                 }
             }
             catch (Exception error)
@@ -2116,8 +2360,11 @@ namespace OsEngine.OsTrader
         /// </summary>
         private bool TabsScreenerIsActive()
         {
-            if (_activePanel.TabsScreener == null ||
-                _activePanel.TabsScreener.Count == 0)
+            // Each getter call returns a NEW snapshot: use one for null+Count (BUG-0359)
+            List<BotTabScreener> screenerTabs = _activePanel.TabsScreener;
+
+            if (screenerTabs == null ||
+                screenerTabs.Count == 0)
             {
                 return false;
             }
@@ -2143,9 +2390,12 @@ namespace OsEngine.OsTrader
 
                 if (TabsScreenerIsActive())
                 {
-                    for (int i = 0; i < _activePanel.TabsScreener.Count; i++)
+                    // One snapshot: re-invoking the getter on Count/[i] is a refetch race (BUG-0359)
+                    List<BotTabScreener> screenerTabs = _activePanel.TabsScreener;
+
+                    for (int i = 0; i < screenerTabs.Count; i++)
                     {
-                        if (_activePanel.TabsScreener[i].IsLoadTabs == true)
+                        if (screenerTabs[i].IsLoadTabs == true)
                         {
                             SendNewLogMessage(OsLocalization.Trader.Label183, LogMessageType.Error);
                             return;
@@ -2162,7 +2412,10 @@ namespace OsEngine.OsTrader
 
                 SendNewLogMessage(OsLocalization.Trader.Label5 + _activePanel.NameStrategyUniq, LogMessageType.System);
 
-                PanelsArray.Remove(_activePanel);
+                lock (_panelsArrayLocker)
+                {
+                    PanelsArray.Remove(_activePanel);
+                }
 
                 if (BotDeleteEvent != null)
                 {
@@ -2267,11 +2520,14 @@ namespace OsEngine.OsTrader
                     return;
                 }
 
-                if (PanelsArray == null)
+                lock (_panelsArrayLocker)
                 {
-                    PanelsArray = new List<BotPanel>();
+                    if (PanelsArray == null)
+                    {
+                        PanelsArray = new List<BotPanel>();
+                    }
+                    PanelsArray.Add(newRobot);
                 }
-                PanelsArray.Add(newRobot);
 
                 if(BotCreateEvent != null)
                 {
@@ -2305,11 +2561,14 @@ namespace OsEngine.OsTrader
                     return;
                 }
 
-                if (PanelsArray == null)
+                lock (_panelsArrayLocker)
                 {
-                    PanelsArray = new List<BotPanel>();
+                    if (PanelsArray == null)
+                    {
+                        PanelsArray = new List<BotPanel>();
+                    }
+                    PanelsArray.Add(newRobot);
                 }
-                PanelsArray.Add(newRobot);
 
                 if (BotCreateEvent != null)
                 {
@@ -2337,9 +2596,9 @@ namespace OsEngine.OsTrader
             {
                 List<string> result = new List<string>();
 
-                if (File.Exists(@"Engine\" + @"SettingsRealKeeper.txt"))
+                if (File.Exists(EnginePaths.Get(@"SettingsRealKeeper.txt")))
                 {
-                    using (StreamReader reader = new StreamReader(@"Engine\" + @"SettingsRealKeeper.txt"))
+                    using (StreamReader reader = new StreamReader(EnginePaths.Get(@"SettingsRealKeeper.txt")))
                     {
                         while (!reader.EndOfStream)
                         {
@@ -2352,9 +2611,9 @@ namespace OsEngine.OsTrader
                     }
                 }
 
-                if (File.Exists(@"Engine\" + @"SettingsTesterKeeper.txt"))
+                if (File.Exists(EnginePaths.Get(@"SettingsTesterKeeper.txt")))
                 {
-                    using (StreamReader reader = new StreamReader(@"Engine\" + @"SettingsTesterKeeper.txt"))
+                    using (StreamReader reader = new StreamReader(EnginePaths.Get(@"SettingsTesterKeeper.txt")))
                     {
                         while (!reader.EndOfStream)
                         {

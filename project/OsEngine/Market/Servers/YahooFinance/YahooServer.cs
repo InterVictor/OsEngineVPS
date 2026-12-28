@@ -69,7 +69,7 @@ namespace OsEngine.Market.Servers.YahooFinance
                 SendLogMessage($"Error connect: {exception.Message}", LogMessageType.Error);
 
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
 
                 return;
             }                        
@@ -80,7 +80,7 @@ namespace OsEngine.Market.Servers.YahooFinance
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -174,6 +174,8 @@ namespace OsEngine.Market.Servers.YahooFinance
                                 security.PriceStep = 1;
                                 security.Decimals = 0;
                                 security.PriceStepCost = 1;
+                                // источник (CSV Nasdaq / chart API) шаг объёма не отдаёт — минимальная целостная единица, паттерн OsEngine
+                                security.VolumeStep = 1;
                                 security.State = SecurityStateType.Activ;
                                 security.Exchange = ServerType.YahooFinance.ToString();
 
@@ -185,10 +187,7 @@ namespace OsEngine.Market.Servers.YahooFinance
 
                 securities.Add(AddSnP500());
 
-                if (SecurityEvent != null)
-                {
-                    SecurityEvent(securities);
-                }
+                SecurityEvent?.Invoke(securities);
 
             }
             catch (Exception e)
@@ -210,6 +209,7 @@ namespace OsEngine.Market.Servers.YahooFinance
             security.PriceStep = 1;
             security.Decimals = 0;
             security.PriceStepCost = 1;
+            security.VolumeStep = 1; // как в GetSecurities: источник шаг объёма не отдаёт
             security.State = SecurityStateType.Activ;
             security.Exchange = ServerType.YahooFinance.ToString();
 
@@ -420,7 +420,12 @@ namespace OsEngine.Market.Servers.YahooFinance
                 }
                 else
                 {
-                    SendLogMessage($"RequestCandleHistory: {security} {responseMessage.StatusCode} - {responseMessage.Content}", LogMessageType.Error);
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе нет причины отказа
+                    string err = responseMessage.ErrorException == null
+                        ? responseMessage.ErrorMessage
+                        : responseMessage.ErrorException.GetType().Name + ": " + responseMessage.ErrorException.Message;
+
+                    SendLogMessage($"RequestCandleHistory: {security} {responseMessage.StatusCode}-{responseMessage.Content}. Error: {err}. Url: {_httpClient.BaseUrl}", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -493,10 +498,28 @@ namespace OsEngine.Market.Servers.YahooFinance
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Yahoo";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

@@ -437,10 +437,7 @@ namespace OsEngine.Market.Servers.InteractiveBrokers
 
                     _securities.Add(security);
 
-                    if (SecurityEvent != null)
-                    {
-                        SecurityEvent(_securities);
-                    }
+                    SecurityEvent?.Invoke(_securities);
                 }
             }
             catch (Exception error)
@@ -488,10 +485,7 @@ namespace OsEngine.Market.Servers.InteractiveBrokers
 
                 myPortfolio.ValueCurrent = value;
 
-                if (PortfolioEvent != null)
-                {
-                    PortfolioEvent(_portfolios);
-                }
+                PortfolioEvent?.Invoke(_portfolios);
 
                 StartListeningPortfolios();
             }
@@ -541,10 +535,7 @@ namespace OsEngine.Market.Servers.InteractiveBrokers
 
                 if(_portfolioIsStarted)
                 {
-                    if (PortfolioEvent != null)
-                    {
-                        PortfolioEvent(_portfolios);
-                    }
+                    PortfolioEvent?.Invoke(_portfolios);
                 }
             }
             catch (Exception error)
@@ -903,7 +894,7 @@ contract =>
             return ((ServerParameterBool)ServerParameters[3]).Value ? _sharedRateGate : _rateGate;
         }
 
-        private string _subLocker = "subLocker";
+        private readonly object _subLocker = new object();
 
         public void Subscribe(Security security)
         {
@@ -1175,10 +1166,7 @@ contract =>
                     SendMdFromTrade(trade);
                 }
 
-                if (NewTradesEvent != null)
-                {
-                    NewTradesEvent(trade);
-                }
+                    NewTradesEvent?.Invoke(trade);
             }
             catch (Exception error)
             {
@@ -1286,10 +1274,7 @@ contract =>
 
         private void _ibClient_NewOrderEvent(Order order)
         {
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         private void _ibClient_NewMyTradeEvent(MyTrade trade)
@@ -1299,10 +1284,7 @@ contract =>
                 return;
             }
 
-            if (MyTradeEvent != null)
-            {
-                MyTradeEvent(trade);
-            }
+            MyTradeEvent?.Invoke(trade);
         }
 
         public event Action<Order> MyOrderEvent;
@@ -1329,10 +1311,28 @@ contract =>
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "InteractiveBrokers";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

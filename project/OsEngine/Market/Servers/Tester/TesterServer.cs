@@ -55,6 +55,9 @@ namespace OsEngine.Market.Servers.Tester
                 _needToReloadSecurities = true;
             }
 
+            // BUG-0485: the list must exist before the worker thread can reach CheckOrders
+            OrdersActive = new List<Order>();
+
             if (_worker == null)
             {
                 _worker = new Thread(WorkThreadArea);
@@ -77,8 +80,6 @@ namespace OsEngine.Market.Servers.Tester
             MarginPayments = new List<ChargeInfo>();
             TaxPayments = new List<ChargeInfo>();
             LoadMarginAndTaxTables();
-
-            OrdersActive = new List<Order>();
 
             CheckSet();
         }
@@ -171,7 +172,7 @@ namespace OsEngine.Market.Servers.Tester
                 }
                 _typeTesterData = value;
                 Save();
-                ReloadSecurities();
+                RequestSourceReload();
             }
 
         }
@@ -243,16 +244,22 @@ namespace OsEngine.Market.Servers.Tester
 
         public event Action TaxPaymentsChangedEvent;
 
+        // Common dialogs change the process working directory; Tester config files must stay in the app folder.
+        private static string EngineConfigPath(string fileName)
+        {
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Engine", fileName);
+        }
+
         private void Load()
         {
-            if (!File.Exists(@"Engine\" + @"TestServer.txt"))
+            if (!File.Exists(EngineConfigPath("TestServer.txt")))
             {
                 return;
             }
 
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + @"TestServer.txt"))
+                using (StreamReader reader = new StreamReader(EngineConfigPath("TestServer.txt")))
                 {
                     _activeSet = reader.ReadLine();
                     _slippageToSimpleOrder = Convert.ToInt32(reader.ReadLine());
@@ -284,9 +291,16 @@ namespace OsEngine.Market.Servers.Tester
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignored
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Failed to read Tester settings_Ru:Не удалось прочитать настройки тестера_") + ". Path: " + EngineConfigPath("TestServer.txt") + " " + error.Message, LogMessageType.Error);
+            }
+
+            // A persisted empty set name reads back as ''; null keeps the startup reload trigger honest.
+            // Only Set is identified by the name; the empty name must not disarm the Folder start load.
+            if (_sourceDataType == TesterSourceDataType.Set && _activeSet == string.Empty)
+            {
+                _activeSet = null;
             }
         }
 
@@ -294,7 +308,7 @@ namespace OsEngine.Market.Servers.Tester
         {
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + @"TestServer.txt", false))
+                using (StreamWriter writer = new StreamWriter(EngineConfigPath("TestServer.txt"), false))
                 {
                     writer.WriteLine(_activeSet);
                     writer.WriteLine(_slippageToSimpleOrder);
@@ -314,9 +328,9 @@ namespace OsEngine.Market.Servers.Tester
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignored
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Failed to save Tester settings_Ru:Не удалось сохранить настройки тестера_") + ". Path: " + EngineConfigPath("TestServer.txt") + " " + error.Message, LogMessageType.Error);
             }
         }
 
@@ -363,7 +377,7 @@ namespace OsEngine.Market.Servers.Tester
 
         private void LoadMarginAndTaxTables()
         {
-            _marginTableSumm = LoadTableFromFile<Dictionary<int, List<ListTableSumm>>>(@"Engine\TesterServerMarginSumm.json");
+            _marginTableSumm = LoadTableFromFile<Dictionary<int, List<ListTableSumm>>>(EngineConfigPath("TesterServerMarginSumm.json"));
 
             if (_marginTableSumm == null
                 || _marginTableSumm.Count == 0)
@@ -371,7 +385,7 @@ namespace OsEngine.Market.Servers.Tester
                 _marginTableSumm = GetDefaultMarginSummTable();
             }
 
-            _marginTablePercent = LoadTableFromFile<List<ListTablePeriods>>(@"Engine\TesterServerMarginPercent.json");
+            _marginTablePercent = LoadTableFromFile<List<ListTablePeriods>>(EngineConfigPath("TesterServerMarginPercent.json"));
 
             if (_marginTablePercent == null
                 || _marginTablePercent.Count == 0)
@@ -379,7 +393,7 @@ namespace OsEngine.Market.Servers.Tester
                 _marginTablePercent = GetDefaultRateTable();
             }
 
-            _taxTable = LoadTableFromFile<List<ListTablePeriods>>(@"Engine\TesterServerTaxes.json");
+            _taxTable = LoadTableFromFile<List<ListTablePeriods>>(EngineConfigPath("TesterServerTaxes.json"));
 
             if (_taxTable == null
                 || _taxTable.Count == 0)
@@ -422,17 +436,17 @@ namespace OsEngine.Market.Servers.Tester
 
         private void SaveMarginTableSumm()
         {
-            SaveTableToFile(@"Engine\TesterServerMarginSumm.json", _marginTableSumm);
+            SaveTableToFile(EngineConfigPath("TesterServerMarginSumm.json"), _marginTableSumm);
         }
 
         private void SaveMarginTablePercent()
         {
-            SaveTableToFile(@"Engine\TesterServerMarginPercent.json", _marginTablePercent);
+            SaveTableToFile(EngineConfigPath("TesterServerMarginPercent.json"), _marginTablePercent);
         }
 
         private void SaveTaxTable()
         {
-            SaveTableToFile(@"Engine\TesterServerTaxes.json", _taxTable);
+            SaveTableToFile(EngineConfigPath("TesterServerTaxes.json"), _taxTable);
         }
 
         private List<ListTablePeriods> GetDefaultRateTable()
@@ -496,8 +510,118 @@ namespace OsEngine.Market.Servers.Tester
 
         #endregion
 
+        /// <summary> Period was normalised. Notice and Error are deduplicated separately: the notice must not hide the Error </summary>
+        private bool _testPeriodNormalizedLogged;
+
+        /// <summary> The period is rejected (Save, write, parse). Separate one-shot flag, see _testPeriodNormalizedLogged </summary>
+        private bool _testPeriodErrorLogged;
+
+        /// <summary>
+        /// The problem with the test period is reported once per session. The reason: the period is loaded from the file by each data folder.
+        /// Flags are separate for the normalisation notice and for the error: one message must not mute the other
+        /// </summary>
+        private void LogTestPeriodOnce(ref bool flag, string message, LogMessageType type)
+        {
+            if (flag)
+            {
+                return;
+            }
+
+            flag = true;
+
+            SendLogMessage(message, type);
+        }
+
+        /// <summary>
+        /// Bounds of loaded data are known. Inverted pair from LoadSecurities is not a bounds
+        /// </summary>
+        public bool HasTestPeriodBounds
+        {
+            get
+            {
+                return TimeMin != DateTime.MinValue && TimeMax != DateTime.MinValue && TimeMin <= TimeMax;
+            }
+        }
+
+        // Placeholders of the test period. SaveSecurityTestSettings writes DateTime.MinValue/MaxValue.ToString(),
+        // LoadSecurityTestSettings reads it back without fractional seconds, so after the round-trip the value is not
+        // equal to the sentinel. Trading dates can not have year 0001 or 9999, so we detect the placeholder by the year
+        static bool IsStartPlaceholder(DateTime time) => time.Year <= 1;
+
+        static bool IsEndPlaceholder(DateTime time) => time.Year >= 9999;
+
+        /// <summary>
+        /// To bring the test period to a working state: placeholders of dates - bounds of data, the reversed pair - interchange,
+        /// the period without intersection with the data - the whole data range. If the bounds of data are unknown,
+        /// the period is not touched and is not invented: TestingStart will not let the test run without the start date
+        /// </summary>
+        /// <returns>true if the period is usable: the start is set and the end is not earlier than the start</returns>
+        public bool NormalizeTestPeriod()
+        {
+            bool bounds_are_known = HasTestPeriodBounds;
+            bool changed = false;
+
+            if (IsStartPlaceholder(TimeStart) && bounds_are_known)
+            {
+                TimeStart = TimeMin;
+                changed = true;
+            }
+
+            if ((TimeEnd == DateTime.MinValue || IsEndPlaceholder(TimeEnd)) && bounds_are_known)
+            {
+                TimeEnd = TimeMax;
+                changed = true;
+            }
+
+            // dates from the file are swapped only when both are real dates. Placeholder is not the reverse order
+            if (TimeStart != DateTime.MinValue &&
+                TimeEnd != DateTime.MinValue &&
+                !IsEndPlaceholder(TimeEnd) &&
+                TimeEnd < TimeStart)
+            {
+                DateTime hold = TimeStart;
+                TimeStart = TimeEnd;
+                TimeEnd = hold;
+                changed = true;
+            }
+
+            if (bounds_are_known)
+            {
+                // period without intersection with the data is nothing to test on it. Period sticking out of the data is normal:
+                // the test starts from the first candle and stops when the data is over
+                if (TimeEnd < TimeMin || TimeStart > TimeMax)
+                {
+                    TimeStart = TimeMin;
+                    TimeEnd = TimeMax;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                LogTestPeriodOnce(ref _testPeriodNormalizedLogged,
+                    bounds_are_known
+                    ? string.Format(OsLocalization.Market.Label377,
+                        TimeMin.ToString(CultureInfo), TimeMax.ToString(CultureInfo))
+                    : OsLocalization.Market.Label376,
+                    LogMessageType.System);
+            }
+
+            return TimeStart != DateTime.MinValue && TimeEnd > TimeStart;
+        }
+
         public void SaveSecurityTestSettings()
         {
+            // the period is written as it is. Placeholders and the reversed pair are garbage, the file is not touched
+            if (IsStartPlaceholder(TimeStart) ||
+                TimeEnd == DateTime.MinValue ||
+                IsEndPlaceholder(TimeEnd) ||
+                TimeEnd < TimeStart)
+            {
+                LogTestPeriodOnce(ref _testPeriodErrorLogged, OsLocalization.Market.Label376, LogMessageType.Error);
+                return;
+            }
+
             try
             {
                 using (StreamWriter writer = new StreamWriter(GetSecurityTestSettingsPath(), false))
@@ -506,9 +630,13 @@ namespace OsEngine.Market.Servers.Tester
                     writer.WriteLine(TimeEnd.ToString(CultureInfo));
                 }
             }
-            catch (Exception)
+            catch (DirectoryNotFoundException error)
             {
-                // ignored
+                LogTestPeriodOnce(ref _testPeriodErrorLogged, OsLocalization.ConvertToLocString("Eng:Failed to save test period. Tester data folder not found_Ru:Не удалось сохранить период тестирования. Папка данных тестера не найдена_") + " " + error.Message, LogMessageType.Error);
+            }
+            catch (Exception error)
+            {
+                LogTestPeriodOnce(ref _testPeriodErrorLogged, OsLocalization.ConvertToLocString("Eng:Failed to save test period_Ru:Не удалось сохранить период тестирования_") + " " + error.Message, LogMessageType.Error);
             }
         }
 
@@ -522,23 +650,31 @@ namespace OsEngine.Market.Servers.Tester
                     return;
                 }
 
+                DateTime start = TimeStart;
+                DateTime end = TimeEnd;
+
                 using (StreamReader reader = new StreamReader(pathToSettings))
                 {
                     string timeStart = reader.ReadLine();
                     if (timeStart != null)
                     {
-                        TimeStart = Convert.ToDateTime(timeStart, CultureInfo);
+                        start = Convert.ToDateTime(timeStart, CultureInfo);
                     }
                     string timeEnd = reader.ReadLine();
                     if (timeEnd != null)
                     {
-                        TimeEnd = Convert.ToDateTime(timeEnd, CultureInfo);
+                        end = Convert.ToDateTime(timeEnd, CultureInfo);
                     }
                 }
+
+                TimeStart = start;
+                TimeEnd = end;
+
+                NormalizeTestPeriod();
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignored
+                LogTestPeriodOnce(ref _testPeriodErrorLogged, error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -552,7 +688,7 @@ namespace OsEngine.Market.Servers.Tester
                 {
                     return "";
                 }
-                pathToSettings = _activeSet + "\\SecurityTestSettings.txt";
+                pathToSettings = ResolveSetPath(_activeSet) + "\\SecurityTestSettings.txt";
             }
             else
             {
@@ -566,6 +702,12 @@ namespace OsEngine.Market.Servers.Tester
             return pathToSettings;
         }
 
+        public static bool IsTesterServiceFile(string fileName)
+        {
+            return string.Equals(fileName, "SecurityTestSettings.txt", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(fileName, "SecuritiesSettings.txt", StringComparison.OrdinalIgnoreCase);
+        }
+
         private string GetSecuritiesSettingsPath()
         {
             string pathToSettings;
@@ -576,7 +718,7 @@ namespace OsEngine.Market.Servers.Tester
                 {
                     return "";
                 }
-                pathToSettings = _activeSet + "\\SecuritiesSettings.txt";
+                pathToSettings = ResolveSetPath(_activeSet) + "\\SecuritiesSettings.txt";
             }
             else
             {
@@ -669,6 +811,23 @@ namespace OsEngine.Market.Servers.Tester
                     return;
                 }
 
+                // The period is checked before the pause write: a period refusal must leave a running session untouched
+                // the period from the file can be stale against the data, we bring it in line before the start
+                NormalizeTestPeriod();
+
+                if (TimeStart == DateTime.MinValue)
+                {
+                    SendLogMessage(OsLocalization.Market.Message47, LogMessageType.System);
+                    return;
+                }
+
+                // the end earlier than the start is not a period: it would stop the test on the first tick by the timer message
+                if (TimeEnd <= TimeStart)
+                {
+                    SendLogMessage(OsLocalization.Market.Label376, LogMessageType.System);
+                    return;
+                }
+
                 bool resumeFromPause = TesterRegime != TesterRegime.NotActive;
 
                 TesterRegime = TesterRegime.Pause;
@@ -677,8 +836,6 @@ namespace OsEngine.Market.Servers.Tester
                 TestingFastIsActivate = false;
 
                 ServerMaster.ClearOrders();
-
-                SendLogMessage(OsLocalization.Market.Message35, LogMessageType.System);
 
                 if (_candleSeriesTesterActivate != null)
                 {
@@ -713,18 +870,45 @@ namespace OsEngine.Market.Servers.Tester
 
                 Thread.Sleep(timeToWaitConnect);
 
+                // One-shot zero budget: only a count that never turned positive ends the wait early
+                const int zeroSeriesBudgetMs = 3000;
+
                 int lastActiveCount = -1;
                 int stableMs = 0;
                 int waitSeriesMs = 0;
+                int zeroMs = 0;
+                bool sawSeriesOnce = false;
 
-                while ((stableMs < 3000 || _candleManager.ActiveSeriesCount < countSeriesInLastTest)
+                // ожидание «серий сколько в прошлом прогоне» невыполнимо,
+                // когда набор подписок между прогонами сократился (BUG-0187):
+                // ориентируемся на стабильность счётчика, потолок ожидания прежний
+                while (stableMs < 3000
                        && waitSeriesMs < 120000)
                 {
                     int currentCount = _candleManager.ActiveSeriesCount;
 
-                    if (currentCount == lastActiveCount)
+                    if (currentCount > 0)
                     {
-                        stableMs += 50;
+                        sawSeriesOnce = true;
+
+                        if (currentCount == lastActiveCount)
+                        {
+                            stableMs += 50;
+                        }
+                        else
+                        {
+                            lastActiveCount = currentCount;
+                            stableMs = 0;
+                        }
+                    }
+                    else if (!sawSeriesOnce)
+                    {
+                        zeroMs += 50;
+
+                        if (zeroMs >= zeroSeriesBudgetMs)
+                        {
+                            break;
+                        }
                     }
                     else
                     {
@@ -736,30 +920,25 @@ namespace OsEngine.Market.Servers.Tester
                     waitSeriesMs += 50;
                 }
 
-                _allTrades = null;
-
-                if (TimeStart == DateTime.MinValue)
+                // A fresh read also catches the ceiling exit and the flapping that ended at zero
+                if (_candleManager.ActiveSeriesCount == 0)
                 {
-                    SendLogMessage(OsLocalization.Market.Message47, LogMessageType.System);
+                    SendLogMessage(OsLocalization.Market.Message38, LogMessageType.Error);
                     return;
                 }
 
-                TimeNow = new DateTime(TimeStart.Year, TimeStart.Month, TimeStart.Day, 0, 0, 0);
+                // The start notice is emitted once the run is committed and nothing above refused it
+                SendLogMessage(OsLocalization.Market.Message35, LogMessageType.System);
 
-                while (TimeNow.Minute != 0)
-                {
-                    TimeNow = TimeNow.AddMinutes(-1);
-                }
+                _allTrades = null;
 
-                while (TimeNow.Second != 0)
-                {
-                    TimeNow = TimeNow.AddSeconds(-1);
-                }
-
-                while (TimeNow.Millisecond != 0)
-                {
-                    TimeNow = TimeNow.AddMilliseconds(-1);
-                }
+                // The clock starts at the test start time. The seed is cut to the start of the start
+                // minute: candle delivery matches TimeNow against the candle TimeStart, so a fractional
+                // seed never equals an aligned candle. The dead zone is at most 59s and progress is clamped.
+                DateTime timeStartSeed = new DateTime(TimeStart.Year, TimeStart.Month, TimeStart.Day,
+                    TimeStart.Hour, TimeStart.Minute, 0);
+                TimeNow = timeStartSeed;
+                _firstLoadPending = true;
 
                 if (_portfolios != null && _portfolios.Count != 0)
                 {
@@ -773,12 +952,33 @@ namespace OsEngine.Market.Servers.Tester
 
                 _dataIsActive = false;
 
+                // the tester server is a reusable singleton: a stale gate from the previous run would suppress the event for the whole repeat run
+                _timeLastEventNextMinute = DateTime.MinValue;
+
                 if (resumeFromPause == false)
                 {
                     NumberGen.ResetToZeroInTester();
                 }
 
-                OrdersActive.Clear();
+                // BUG-0485: TestingStart runs on its own start thread (TesterServerUi button spawns
+                // a Thread :891; the MCP path goes through TesterApi), while the worker may still be
+                // iterating the previous run's list
+                _ordersEmitDepth++;
+                try
+                {
+                    lock (_ordersActiveLocker)
+                    {
+                        OrdersActive.Clear();
+                    }
+                }
+                finally
+                {
+                    _ordersEmitDepth--;
+                    if (_ordersEmitDepth == 0)
+                    {
+                        DrainDeferredOrderEvents();
+                    }
+                }
 
                 DividendPayments?.Clear();
                 _processedDividendKeys?.Clear();
@@ -816,29 +1016,42 @@ namespace OsEngine.Market.Servers.Tester
 
         public void TestingFastOnOff()
         {
-            if (TesterRegime == TesterRegime.NotActive)
+            try
             {
-                return;
-            }
-            if (_dataIsActive == false)
-            {
-                return;
-            }
+                if (TesterRegime == TesterRegime.NotActive)
+                {
+                    return;
+                }
+                if (_dataIsActive == false)
+                {
+                    return;
+                }
 
-            TesterRegime = TesterRegime.Play;
+                TesterRegime = TesterRegime.Play;
 
-            if (TestingFastIsActivate == false)
-            {
-                TestingFastIsActivate = true;
-            }
-            else
-            {
-                TestingFastIsActivate = false;
-            }
+                if (TestingFastIsActivate == false)
+                {
+                    TestingFastIsActivate = true;
+                }
+                else
+                {
+                    TestingFastIsActivate = false;
+                }
 
-            if (TestingFastEvent != null)
+                // BUG-0485 rework round 4: called from under _ordersActiveLocker on the FF path
+                // (CheckWaitOrdersRegime); the raise goes through the deferred queue (see TesterRegime)
+                EmitOrderEventDelayed(() =>
+                {
+                    Action handler = TestingFastEvent;
+                    if (handler != null)
+                    {
+                        handler();
+                    }
+                });
+            }
+            catch (Exception error)
             {
-                TestingFastEvent();
+                SendLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1010,8 +1223,22 @@ namespace OsEngine.Market.Servers.Tester
                     if (_needToReloadSecurities)
                     {
                         _needToReloadSecurities = false;
+                        // A run started inside the reload window must wait for an explicit restart until the reload completes.
+                        if (TesterRegime == TesterRegime.Play || TesterRegime == TesterRegime.PlusOne)
+                        {
+                            SendLogMessage(OsLocalization.ConvertToLocString("Eng:Pending data reload takes priority over the run. The run is stopped, restart the test after the reload_Ru:Ожидающая перезагрузка данных приоритетнее прогона. Прогон остановлен, перезапустите тест после перезагрузки_"), LogMessageType.System);
+                        }
                         TesterRegime = TesterRegime.NotActive;
                         LoadSecurities();
+                        // The Folder branch sets _dataIsReady with zero files, the count check gates the success line.
+                        if (_dataIsReady && (Securities?.Count ?? 0) > 0)
+                        {
+                            SendLogMessage(OsLocalization.ConvertToLocString("Eng:Tester data reload is complete. Start the test_Ru:Перезагрузка данных Тестера завершена. Запустите тест_"), LogMessageType.System);
+                        }
+                        else
+                        {
+                            SendLogMessage(OsLocalization.ConvertToLocString("Eng:Tester data reload not completed. Settings are not applied, see log_Ru:Перезагрузка данных Тестера не завершена. Настройки не применились, см. журнал_"), LogMessageType.System);
+                        }
                     }
 
                     if (TesterRegime == TesterRegime.Pause ||
@@ -1048,6 +1275,23 @@ namespace OsEngine.Market.Servers.Tester
                 catch (Exception error)
                 {
                     SendLogMessage(error.ToString(), LogMessageType.Error);
+                    // Crash in test thread: finish the run once, otherwise it hangs in Play forever.
+                    try
+                    {
+                        if (TesterRegime == TesterRegime.Play)
+                        {
+                            TesterRegime = TesterRegime.Pause;
+                            SendLogMessage(OsLocalization.ConvertToLocString("Eng:Test stopped. Critical error in test thread_Ru:Тест остановлен. Критическая ошибка в потоке теста_"), LogMessageType.Error);
+                            if (TestingEndEvent != null)
+                            {
+                                TestingEndEvent();
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        SendLogMessage(ex.ToString(), LogMessageType.Error);
+                    }
                     Thread.Sleep(1000);
                 }
             }
@@ -1056,6 +1300,10 @@ namespace OsEngine.Market.Servers.Tester
         private TimeAddInTestType _timeAddType;
 
         private bool _dataIsActive;
+
+        // The first tick after TestingStart must sample data at TimeStart itself:
+        // advancing first would skip the candle sitting on the period start
+        private bool _firstLoadPending;
 
         private bool _needToReloadSecurities;
 
@@ -1070,10 +1318,19 @@ namespace OsEngine.Market.Servers.Tester
                 }
                 _testerRegime = value;
 
-                if (TestRegimeChangeEvent != null)
+                // BUG-0485 rework round 4: the fast-forward path reaches this setter under
+                // _ordersActiveLocker (ExecuteOnBoardOrder -> CheckWaitOrdersRegime -> Pause, and
+                // TestingFastOnOff -> Play). The field is written synchronously, so no worker logic
+                // sees a change; the raise leaves the locker region via the deferred queue.
+                TesterRegime regime = value;
+                EmitOrderEventDelayed(() =>
                 {
-                    TestRegimeChangeEvent(_testerRegime);
-                }
+                    Action<TesterRegime> handler = TestRegimeChangeEvent;
+                    if (handler != null)
+                    {
+                        handler(regime);
+                    }
+                });
             }
         }
         private TesterRegime _testerRegime;
@@ -1101,12 +1358,13 @@ namespace OsEngine.Market.Servers.Tester
             CheckOrders();
         }
 
-        private TimeSpan GetTimeSpan(StreamReader reader)
+        private TimeSpan GetTimeSpan(StreamReader reader, TimeSpan firstInterval)
         {
 
             Candle lastCandle = null;
 
-            TimeSpan lastTimeSpan = TimeSpan.MaxValue;
+            // A non-positive first interval must not seed the minimum: the file gate needs Zero on EOF
+            TimeSpan lastTimeSpan = firstInterval > TimeSpan.Zero ? firstInterval : TimeSpan.MaxValue;
 
             int counter = 0;
 
@@ -1181,7 +1439,13 @@ namespace OsEngine.Market.Servers.Tester
                 return;
             }
 
-            if (_dataIsActive == false)
+            // The first tick after start does not advance: the clock was seeded at TimeStart
+            // and must deliver the data of the period start itself
+            if (_firstLoadPending)
+            {
+                _firstLoadPending = false;
+            }
+            else if (_dataIsActive == false)
             {
                 TimeNow = TimeNow.AddSeconds(1);
             }
@@ -1208,15 +1472,95 @@ namespace OsEngine.Market.Servers.Tester
                 _candleSeriesTesterActivate[i].Load(TimeNow);
             }
 
+            // Every active candle file has reported EOF (SecurityTester.DataExhausted) while the clock
+            // stays inside the period, so the timer stop is far ahead. Stop through the standard end
+            // path: otherwise the run goes silent and burns the period doing nothing
+            // Ticks and market depth keep their own end-of-data semantics and are not matched here
+            if (_dataIsActive && AllCandleDataExhausted())
+            {
+                TesterRegime = TesterRegime.Pause;
+
+                SendLogMessage(OsLocalization.ConvertToLocString(
+                    "Eng:Test stopped. The tester data is exhausted before the end of the test period_Ru:Тест остановлен. Данные в тестере исчерпаны раньше конца периметра теста_"),
+                    LogMessageType.System);
+
+                if (TestingEndEvent != null)
+                {
+                    TestingEndEvent();
+                }
+
+                return;
+            }
+
             if (EndNextMinuteWithCandlesEvent != null
                 && _timeAddType == TimeAddInTestType.Minute
                 && _timeLastCandle == TimeNow)
             {
                 EndNextMinuteWithCandlesEvent();
             }
+
+            // Sub-minute regimes (ticks, market depth, sub-minute candles): the old candle gate never fires there — no candle pipeline (ticks, depth) or candles built sub-minute so _timeLastCandle never matches the minute boundary. Raise the event once at each minute boundary; readiness criterion is delivered data.
+            if (EndNextMinuteWithCandlesEvent != null
+                && _timeAddType != TimeAddInTestType.Minute
+                && _dataIsActive)
+            {
+                DateTime minuteNow = new DateTime(TimeNow.Year, TimeNow.Month, TimeNow.Day, TimeNow.Hour, TimeNow.Minute, 0);
+                if (minuteNow > _timeLastEventNextMinute)
+                {
+                    _timeLastEventNextMinute = minuteNow;
+                    EndNextMinuteWithCandlesEvent();
+                }
+            }
         }
 
         private DateTime _timeLastCandle;
+
+        // True when every activated entry is a candle file with no data left ahead
+        // of the running clock. Two seals count: the EOF flag from CheckCandles, and a per-security
+        // data end strictly inside the period (the gate in CheckCandles then suppresses reads, so
+        // the flag never appears). A mixed candle+tick run stays false on purpose: ticks report
+        // neither seal and must run to the period stop
+        private bool AllCandleDataExhausted()
+        {
+            List<SecurityTester> entries = _candleSeriesTesterActivate;
+
+            if (entries == null || entries.Count == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                SecurityTester entry = entries[i];
+
+                if (entry.DataType != SecurityTesterDataType.Candle)
+                {
+                    return false;
+                }
+
+                if (entry.DataExhausted)
+                {
+                    continue;
+                }
+
+                if (entry.TimeEnd != DateTime.MinValue &&
+                    entry.TimeEnd < TimeEnd &&
+                    TimeNow >= entry.TimeEnd)
+                {
+                    continue;
+                }
+
+                return false;
+            }
+
+            return true;
+        }
+
+        // True on any pause at data EOF: exhaustion stop and a manual pause after EOF read the same.
+        public bool IsDataExhaustedPause
+            => _dataIsActive && TesterRegime == TesterRegime.Pause && AllCandleDataExhausted();
+
+        private DateTime _timeLastEventNextMinute;
 
         public event Action EndNextMinuteWithCandlesEvent;
 
@@ -1225,6 +1569,30 @@ namespace OsEngine.Market.Servers.Tester
         #region Orders 1. Check order execution
 
         private void CheckOrders()
+        {
+            // BUG-0485: worker-thread side of the OrdersActive contract. Re-entrancy is required:
+            // on day rollover CheckRejectOrdersOnClearing calls CancelOnBoardOrder, which takes
+            // the same locker. A foreign callback never runs under _ordersActiveLocker: events
+            // raised inside the region are deferred to the region exit (EmitOrderEventDelayed).
+            _ordersEmitDepth++;
+            try
+            {
+                lock (_ordersActiveLocker)
+                {
+                    CheckOrdersLocked();
+                }
+            }
+            finally
+            {
+                _ordersEmitDepth--;
+                if (_ordersEmitDepth == 0)
+                {
+                    DrainDeferredOrderEvents();
+                }
+            }
+        }
+
+        private void CheckOrdersLocked()
         {
             if (OrdersActive.Count == 0)
             {
@@ -1260,8 +1628,13 @@ namespace OsEngine.Market.Servers.Tester
 
                     List<Trade> lastTrades = security.LastTradeSeries;
 
+                    // BUG-0492: in day lacunas (weekends, holidays, holes in the archive) the tick file
+                    // yields nothing for the new day and LastTradeSeries keeps yesterday's trades; stops
+                    // are executed on them. Freshness gate by TimeNow: ServerTime is frozen in a lacuna
+                    // (written only on data arrival), so it cannot be the predicate.
                     if (lastTrades != null
                         && lastTrades.Count != 0
+                        && lastTrades[lastTrades.Count - 1].Time.Date == TimeNow.Date
                         && CheckOrdersInTickTest(order, lastTrades[lastTrades.Count - 1], false, security.IsNewDayTrade))
                     {
                         i--;
@@ -1272,7 +1645,8 @@ namespace OsEngine.Market.Servers.Tester
                 { // test with using candles / прогон на свечках
                     Candle lastCandle = security.LastCandle;
 
-                    if (order.Price == 0)
+                    // no candle of this series arrived yet: leave price unfilled, execution takes it from the first candle
+                    if (order.Price == 0 && lastCandle != null)
                     {
                         order.Price = lastCandle.Open;
                     }
@@ -1290,8 +1664,13 @@ namespace OsEngine.Market.Servers.Tester
                     {
                         List<Trade> lastTrades = security.LastTradeSeries;
 
+                        // BUG-0488: in day lacunas (weekends, holidays, holes in the archive) the file for
+                        // the new day is not found and LastTradeSeries keeps yesterday's trades; stops are
+                        // executed on them. Freshness gate by TimeNow: ServerTime is frozen in a lacuna
+                        // (written only on data arrival), so it cannot be the predicate.
                         if (lastTrades != null
                             && lastTrades.Count != 0
+                            && lastTrades[lastTrades.Count - 1].Time.Date == TimeNow.Date
                             && CheckOrdersInTickTest(order, lastTrades[lastTrades.Count - 1], false, security.IsNewDayTrade))
                         {
                             i--;
@@ -1300,10 +1679,23 @@ namespace OsEngine.Market.Servers.Tester
                     }
                     else
                     {
-                        if (order.MySecurityInTester.LastMarketDepth.Time.Day != ServerTime.Day)
+                        // BUG-0488: same as with the trade series above: on the other side of the day
+                        // boundary a stale depth must not execute orders (stops bypass price guards inside
+                        // CheckOrdersInMarketDepthTest). Predicate and re-lookup trigger by date from TimeNow.
+                        if (order.MySecurityInTester.LastMarketDepth.Time.Date != TimeNow.Date)
                         {
                             security = GetMySecurity(order);
                             order.MySecurityInTester = security;
+                            if (security == null)
+                            {
+                                continue; // BUG-0476: re-lookup may return null (data-gate in GetMySecurity). Silent wait as the :1419 gate: cache is already wiped, next frame re-runs the initial lookup
+                            }
+                        }
+
+                        if (security?.LastMarketDepth == null
+                            || security.LastMarketDepth.Time.Date != TimeNow.Date)
+                        {
+                            continue;
                         }
 
                         MarketDepth depth = security.LastMarketDepth;
@@ -1317,6 +1709,8 @@ namespace OsEngine.Market.Servers.Tester
             }
         }
 
+        // BUG-0485: mutates OrdersActive. Every call path (CheckOrders, worker loop and the
+        // submission stop-fire) holds _ordersActiveLocker. New callers must lock around this call.
         private bool CheckOrdersInCandleTest(Order order, Candle lastCandle)
         {
             decimal minPrice = decimal.MaxValue;
@@ -1341,6 +1735,12 @@ namespace OsEngine.Market.Servers.Tester
 
             if (order.IsStopOrProfit)
             {
+                if (lastCandle == null)
+                {
+                    // stop cannot trigger on a series without a single candle: silently wait for the first one
+                    return false;
+                }
+
                 int slippage = 0;
 
                 if (_slippageToStopOrder > 0)
@@ -1381,6 +1781,12 @@ namespace OsEngine.Market.Servers.Tester
 
             if (order.TypeOrder == OrderPriceType.Market)
             {
+                if (lastCandle == null)
+                {
+                    // market fills on its own next candle; with none delivered yet - silent wait, as below for the same candle
+                    return false;
+                }
+
                 if (order.TimeCreate >= lastCandle.TimeStart)
                 {
                     return false;
@@ -1473,7 +1879,11 @@ namespace OsEngine.Market.Servers.Tester
 
             if (order.Side == Side.Sell)
             {
-                if ((OrderExecutionType == OrderExecutionType.Intersection && order.Price < maxPrice)
+                // Price==0 is a placeholder, not a quote: before the first candle maxPrice/minPrice stay
+                // unpopulated (0 / decimal.MaxValue) and the Touch variants would execute at decimal.MaxValue
+                // via the clamp below; the caller fills the price whenever a candle exists, so wait for one
+                if (order.Price > 0
+                    && ((OrderExecutionType == OrderExecutionType.Intersection && order.Price < maxPrice)
                     ||
                     (OrderExecutionType == OrderExecutionType.Touch && order.Price <= maxPrice)
                     ||
@@ -1484,7 +1894,7 @@ namespace OsEngine.Market.Servers.Tester
                     (OrderExecutionType == OrderExecutionType.FiftyFifty &&
                      _lastOrderExecutionTypeInFiftyFiftyType == OrderExecutionType.Touch &&
                      order.Price <= maxPrice)
-                    )
+                    ))
                 {
                     // execute / исполняем
                     decimal realPrice = order.Price;
@@ -1551,6 +1961,8 @@ namespace OsEngine.Market.Servers.Tester
             return false;
         }
 
+        // BUG-0485: mutates OrdersActive. Every call path (CheckOrders, worker loop and the
+        // submission stop-fire) holds _ordersActiveLocker. New callers must lock around this call.
         private bool CheckOrdersInTickTest(Order order, Trade lastTrade, bool firstTime, bool isNewDay)
         {
             SecurityTester security = null;
@@ -1572,6 +1984,11 @@ namespace OsEngine.Market.Servers.Tester
 
             if (order.IsStopOrProfit)
             {
+                if (lastTrade == null)
+                {
+                    // stop cannot trigger on a series without a single tick: silently wait for the first one
+                    return false;
+                }
                 int slippage = 0;
                 if (_slippageToStopOrder > 0)
                 {
@@ -1753,6 +2170,8 @@ namespace OsEngine.Market.Servers.Tester
             return false;
         }
 
+        // BUG-0485: mutates OrdersActive. Every call path (CheckOrders, worker loop and the
+        // submission stop-fire) holds _ordersActiveLocker. New callers must lock around this call.
         private bool CheckOrdersInMarketDepthTest(Order order, MarketDepth lastMarketDepth)
         {
             if (lastMarketDepth == null)
@@ -2004,6 +2423,58 @@ namespace OsEngine.Market.Servers.Tester
 
         private List<Order> OrdersActive;
 
+        // BUG-0485: OrdersActive is shared between the test worker thread (CheckOrders, day-rollover
+        // cancel storm) and foreign caller threads (ExecuteOrder / CancelOrder from non-gated user
+        // strategy threads). Every access must hold this locker; Monitor is re-entrant by design.
+        // Fan-out delegates (UI/painter order and trade handlers) are NEVER invoked while this locker
+        // is held — see EmitOrderEventDelayed.
+        private object _ordersActiveLocker = new object();
+
+        // BUG-0485: the locker must never wrap a foreign callback: worker emit under the locker plus
+        // a synchronous Dispatcher.Invoke subscriber (order painter :936) is an ABBA freeze on the UI
+        // thread (master had no locker, so the class was created by the locking fix). The outermost
+        // locker region on a thread counts in _ordersEmitDepth; delegate raises go through the queue
+        // while depth > 0 and replay in FIFO order on the emitting thread once the region exits.
+        // Per [ThreadStatic], so no cross-thread sharing and no lock on the queue itself.
+        [ThreadStatic] private static int _ordersEmitDepth;
+
+        [ThreadStatic] private static List<Action> _ordersEventsDeferred;
+
+        private static void EmitOrderEventDelayed(Action emit)
+        {
+            if (_ordersEmitDepth == 0)
+            {
+                emit();
+                return;
+            }
+
+            if (_ordersEventsDeferred == null)
+            {
+                _ordersEventsDeferred = new List<Action>();
+            }
+
+            _ordersEventsDeferred.Add(emit);
+        }
+
+        private static void DrainDeferredOrderEvents()
+        {
+            // detach-before-fire: a subscriber that re-enters emission cannot double-fire the batch;
+            // an exception inside the region body still drains the queue (the call site is in finally),
+            // an exception inside a handler aborts the rest of the batch as the inline fan-out does today
+            List<Action> deferred = _ordersEventsDeferred;
+            _ordersEventsDeferred = null;
+
+            if (deferred == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < deferred.Count; i++)
+            {
+                deferred[i]();
+            }
+        }
+
         private int _iteratorNumbersOrders;
 
         private int _iteratorNumbersMyTrades;
@@ -2020,67 +2491,87 @@ namespace OsEngine.Market.Servers.Tester
                 return;
             }
 
-            if (OrdersActive.Count != 0)
+            Order orderOnBoard = null;
+
+            // BUG-0485: single lock region from the duplicate check through OrdersActive.Add, so
+            // that the check -> Add window cannot be entered by a foreign thread with same NumberUser.
+            // Gate rejections (FailedOperationOrder) raise at the region exit via the deferred queue.
+            _ordersEmitDepth++;
+            try
             {
-                for (int i = 0; i < OrdersActive.Count; i++)
+                lock (_ordersActiveLocker)
                 {
-                    if (OrdersActive[i].NumberUser == order.NumberUser)
+                    if (OrdersActive.Count != 0)
                     {
-                        SendLogMessage(OsLocalization.Market.Message39, LogMessageType.Error);
+                        for (int i = 0; i < OrdersActive.Count; i++)
+                        {
+                            if (OrdersActive[i].NumberUser == order.NumberUser)
+                            {
+                                SendLogMessage(OsLocalization.Market.Message39, LogMessageType.Error);
+                                FailedOperationOrder(order);
+                                return;
+                            }
+                        }
+                    }
+
+                    if (ServerStatus == ServerConnectStatus.Disconnect)
+                    {
+                        SendLogMessage(OsLocalization.Market.Message40, LogMessageType.Error);
                         FailedOperationOrder(order);
                         return;
                     }
+
+                    if (order.Volume <= 0)
+                    {
+                        SendLogMessage(OsLocalization.Market.Message42 + order.Volume, LogMessageType.Error);
+                        FailedOperationOrder(order);
+                        return;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(order.PortfolioNumber))
+                    {
+                        SendLogMessage(OsLocalization.Market.Message43, LogMessageType.Error);
+                        FailedOperationOrder(order);
+                        return;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(order.SecurityNameCode))
+                    {
+                        SendLogMessage(OsLocalization.Market.Message44, LogMessageType.Error);
+                        FailedOperationOrder(order);
+                        return;
+                    }
+
+                    orderOnBoard = new Order();
+                    orderOnBoard.NumberMarket = _iteratorNumbersOrders++.ToString();
+                    orderOnBoard.NumberUser = order.NumberUser;
+                    orderOnBoard.PortfolioNumber = order.PortfolioNumber;
+                    orderOnBoard.Price = order.Price;
+                    orderOnBoard.SecurityNameCode = order.SecurityNameCode;
+                    orderOnBoard.Side = order.Side;
+                    orderOnBoard.State = OrderStateType.Active;
+                    orderOnBoard.ServerType = order.ServerType;
+                    orderOnBoard.TimeCallBack = ServerTime;
+                    orderOnBoard.TimeCreate = ServerTime;
+                    orderOnBoard.TypeOrder = order.TypeOrder;
+                    orderOnBoard.Volume = order.Volume;
+                    orderOnBoard.Comment = order.Comment;
+                    orderOnBoard.LifeTime = order.LifeTime;
+                    orderOnBoard.IsStopOrProfit = order.IsStopOrProfit;
+                    orderOnBoard.TimeFrameInTester = order.TimeFrameInTester;
+                    orderOnBoard.OrderTypeTime = order.OrderTypeTime;
+
+                    OrdersActive.Add(orderOnBoard);
                 }
             }
-
-            if (ServerStatus == ServerConnectStatus.Disconnect)
+            finally
             {
-                SendLogMessage(OsLocalization.Market.Message40, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
+                _ordersEmitDepth--;
+                if (_ordersEmitDepth == 0)
+                {
+                    DrainDeferredOrderEvents();
+                }
             }
-
-            if (order.Volume <= 0)
-            {
-                SendLogMessage(OsLocalization.Market.Message42 + order.Volume, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(order.PortfolioNumber))
-            {
-                SendLogMessage(OsLocalization.Market.Message43, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(order.SecurityNameCode))
-            {
-                SendLogMessage(OsLocalization.Market.Message44, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            Order orderOnBoard = new Order();
-            orderOnBoard.NumberMarket = _iteratorNumbersOrders++.ToString();
-            orderOnBoard.NumberUser = order.NumberUser;
-            orderOnBoard.PortfolioNumber = order.PortfolioNumber;
-            orderOnBoard.Price = order.Price;
-            orderOnBoard.SecurityNameCode = order.SecurityNameCode;
-            orderOnBoard.Side = order.Side;
-            orderOnBoard.State = OrderStateType.Active;
-            orderOnBoard.ServerType = order.ServerType;
-            orderOnBoard.TimeCallBack = ServerTime;
-            orderOnBoard.TimeCreate = ServerTime;
-            orderOnBoard.TypeOrder = order.TypeOrder;
-            orderOnBoard.Volume = order.Volume;
-            orderOnBoard.Comment = order.Comment;
-            orderOnBoard.LifeTime = order.LifeTime;
-            orderOnBoard.IsStopOrProfit = order.IsStopOrProfit;
-            orderOnBoard.TimeFrameInTester = order.TimeFrameInTester;
-            orderOnBoard.OrderTypeTime = order.OrderTypeTime;
-
-            OrdersActive.Add(orderOnBoard);
 
             if (NewOrderIncomeEvent != null)
             {
@@ -2101,18 +2592,82 @@ namespace OsEngine.Market.Servers.Tester
                     order.MySecurityInTester = security;
                 }
 
+                // BUG-0467: no data series for this stop — it could never be checked (CheckOrders skips
+                // null-security forever): veto here, or it stays a phantom Active on the board. Fail is
+                // terminal for the bot, same rejection path as the ExecuteOrder preamble (:2198-:2245).
+                if (security == null)
+                {
+                    SendLogMessage("Stop order rejected. No test data series for security " + order.SecurityNameCode, LogMessageType.Error);
+                    _ordersEmitDepth++;
+                    try
+                    {
+                        lock (_ordersActiveLocker)
+                        {
+                            OrdersActive.Remove(orderOnBoard);
+                        }
+                    }
+                    finally
+                    {
+                        _ordersEmitDepth--;
+                        if (_ordersEmitDepth == 0)
+                        {
+                            DrainDeferredOrderEvents();
+                        }
+                    }
+                    FailedOperationOrder(order);
+                    return;
+                }
                 if (security.DataType == SecurityTesterDataType.Candle)
                 { // testing with using candles / прогон на свечках
-                    if (CheckOrdersInCandleTest(orderOnBoard, security.LastCandle))
+                    // BUG-0485: the candle-test scans and mutates OrdersActive. Keep test + removal
+                    // atomic against foreign-thread Execute/Cancel
+                    bool executedOnSubmission = false;
+                    _ordersEmitDepth++;
+                    try
                     {
-                        OrdersActive.Remove(orderOnBoard);
+                        lock (_ordersActiveLocker)
+                        {
+                            executedOnSubmission = CheckOrdersInCandleTest(orderOnBoard, security.LastCandle);
+
+                            if (executedOnSubmission)
+                            {
+                                OrdersActive.Remove(orderOnBoard);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _ordersEmitDepth--;
+                        if (_ordersEmitDepth == 0)
+                        {
+                            DrainDeferredOrderEvents();
+                        }
                     }
                 }
                 else if (security.DataType == SecurityTesterDataType.Tick)
                 {
-                    if (CheckOrdersInTickTest(orderOnBoard, security.LastTrade, true, security.IsNewDayTrade))
+                    // BUG-0485: same as above: the tick-test scans and mutates OrdersActive
+                    bool executedOnSubmission = false;
+                    _ordersEmitDepth++;
+                    try
                     {
-                        OrdersActive.Remove(orderOnBoard);
+                        lock (_ordersActiveLocker)
+                        {
+                            executedOnSubmission = CheckOrdersInTickTest(orderOnBoard, security.LastTrade, true, security.IsNewDayTrade);
+
+                            if (executedOnSubmission)
+                            {
+                                OrdersActive.Remove(orderOnBoard);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        _ordersEmitDepth--;
+                        if (_ordersEmitDepth == 0)
+                        {
+                            DrainDeferredOrderEvents();
+                        }
                     }
                 }
             }
@@ -2211,39 +2766,64 @@ namespace OsEngine.Market.Servers.Tester
         {
             Order orderToClose = null;
 
-            if (OrdersActive.Count != 0)
+            // BUG-0485: lookup + removal atomic against the worker thread (see _ordersActiveLocker);
+            // Message46/Fail above raise at the region exit, the Cancel event below is deferred when
+            // this method re-enters from a locker region (day/session storm), direct at depth==0 so
+            // UI-thread cancels keep their thread affinity
+            _ordersEmitDepth++;
+            try
             {
-                for (int i = 0; i < OrdersActive.Count; i++)
+                lock (_ordersActiveLocker)
                 {
-                    if (OrdersActive[i].NumberUser == order.NumberUser)
+                    if (OrdersActive.Count != 0)
                     {
-                        orderToClose = OrdersActive[i];
+                        for (int i = 0; i < OrdersActive.Count; i++)
+                        {
+                            if (OrdersActive[i].NumberUser == order.NumberUser)
+                            {
+                                orderToClose = OrdersActive[i];
+                                // BUG-0485: first match wins, same idiom as the remove loop below
+                                break;
+                            }
+                        }
+                    }
+
+                    if (orderToClose == null)
+                    {
+                        SendLogMessage(OsLocalization.Market.Message46, LogMessageType.Error);
+                        FailedOperationOrder(order);
+                        return;
+                    }
+
+                    for (int i = 0; i < OrdersActive.Count; i++)
+                    {
+                        if (OrdersActive[i].NumberUser == order.NumberUser)
+                        {
+                            OrdersActive.RemoveAt(i);
+                            break;
+                        }
                     }
                 }
             }
-
-            if (orderToClose == null)
+            finally
             {
-                SendLogMessage(OsLocalization.Market.Message46, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            for (int i = 0; i < OrdersActive.Count; i++)
-            {
-                if (OrdersActive[i].NumberUser == order.NumberUser)
+                _ordersEmitDepth--;
+                if (_ordersEmitDepth == 0)
                 {
-                    OrdersActive.RemoveAt(i);
-                    break;
+                    DrainDeferredOrderEvents();
                 }
             }
 
             orderToClose.State = OrderStateType.Cancel;
 
-            if (NewOrderIncomeEvent != null)
+            EmitOrderEventDelayed(() =>
             {
-                NewOrderIncomeEvent(orderToClose);
-            }
+                Action<Order> handler = NewOrderIncomeEvent;
+                if (handler != null)
+                {
+                    handler(orderToClose);
+                }
+            });
         }
 
         private void FailedOperationOrder(Order order)
@@ -2263,10 +2843,14 @@ namespace OsEngine.Market.Servers.Tester
             orderOnBoard.Comment = order.Comment;
             orderOnBoard.ServerType = order.ServerType;
 
-            if (NewOrderIncomeEvent != null)
+            EmitOrderEventDelayed(() =>
             {
-                NewOrderIncomeEvent(orderOnBoard);
-            }
+                Action<Order> handler = NewOrderIncomeEvent;
+                if (handler != null)
+                {
+                    handler(orderOnBoard);
+                }
+            });
         }
 
         private void ExecuteOnBoardOrder(Order order, decimal price, DateTime time, int slippage)
@@ -2317,10 +2901,14 @@ namespace OsEngine.Market.Servers.Tester
             order.State = OrderStateType.Done;
             order.Price = realPrice;
 
-            if (NewOrderIncomeEvent != null)
+            EmitOrderEventDelayed(() =>
             {
-                NewOrderIncomeEvent(order);
-            }
+                Action<Order> handler = NewOrderIncomeEvent;
+                if (handler != null)
+                {
+                    handler(order);
+                }
+            });
 
             ChangePosition(order);
 
@@ -2340,10 +2928,16 @@ namespace OsEngine.Market.Servers.Tester
 
             _myTrades.Add(trade);
 
-            if (NewMyTradeEvent != null)
+            // BUG-0485: the trade record stays written inside the locker, the handler goes to the
+            // deferred queue (see _ordersEmitDepth)
+            EmitOrderEventDelayed(() =>
             {
-                NewMyTradeEvent(trade);
-            }
+                Action<MyTrade> handler = NewMyTradeEvent;
+                if (handler != null)
+                {
+                    handler(trade);
+                }
+            });
         }
 
         private List<MyTrade> _myTrades;
@@ -2365,7 +2959,7 @@ namespace OsEngine.Market.Servers.Tester
         {
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + @"TestServerClearings.txt", false))
+                using (StreamWriter writer = new StreamWriter(EngineConfigPath("TestServerClearings.txt"), false))
                 {
                     for (int i = 0; i < ClearingTimes.Count; i++)
                     {
@@ -2375,22 +2969,22 @@ namespace OsEngine.Market.Servers.Tester
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignored
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Failed to save Tester settings_Ru:Не удалось сохранить настройки тестера_") + ". Path: " + EngineConfigPath("TestServerClearings.txt") + " " + error.Message, LogMessageType.Error);
             }
         }
 
         private void LoadClearingInfo()
         {
-            if (!File.Exists(@"Engine\" + @"TestServerClearings.txt"))
+            if (!File.Exists(EngineConfigPath("TestServerClearings.txt")))
             {
                 return;
             }
 
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + @"TestServerClearings.txt"))
+                using (StreamReader reader = new StreamReader(EngineConfigPath("TestServerClearings.txt")))
                 {
                     while (reader.EndOfStream == false)
                     {
@@ -2539,7 +3133,7 @@ namespace OsEngine.Market.Servers.Tester
         {
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + @"TestServerNonTradePeriods.txt", false))
+                using (StreamWriter writer = new StreamWriter(EngineConfigPath("TestServerNonTradePeriods.txt"), false))
                 {
                     for (int i = 0; i < NonTradePeriods.Count; i++)
                     {
@@ -2549,22 +3143,22 @@ namespace OsEngine.Market.Servers.Tester
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignored
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Failed to save Tester settings_Ru:Не удалось сохранить настройки тестера_") + ". Path: " + EngineConfigPath("TestServerNonTradePeriods.txt") + " " + error.Message, LogMessageType.Error);
             }
         }
 
         private void LoadNonTradePeriods()
         {
-            if (!File.Exists(@"Engine\" + @"TestServerNonTradePeriods.txt"))
+            if (!File.Exists(EngineConfigPath("TestServerNonTradePeriods.txt")))
             {
                 return;
             }
 
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + @"TestServerNonTradePeriods.txt"))
+                using (StreamReader reader = new StreamReader(EngineConfigPath("TestServerNonTradePeriods.txt")))
                 {
                     while (reader.EndOfStream == false)
                     {
@@ -3122,6 +3716,12 @@ namespace OsEngine.Market.Servers.Tester
                 Portfolio portfolio = tab.Portfolio;
                 BotManualControl manualPositionSupport = tab.ManualPositionSupport;
                 Journal.Journal journal = tab.GetJournal();
+                // Tab deleted in parallel: the gate stands above CreatePosition to leave no half-made dividend position
+                if (journal == null)
+                {
+                    SendLogMessage($"CreateDividendPosition for {position.SecurityName}: journal is deleted. Dividend skipped", LogMessageType.Error);
+                    return;
+                }
 
                 PositionCreator dealCreator = new PositionCreator();
                 OrderTypeTime orderTypeTime = manualPositionSupport.OrderTypeTime;
@@ -3668,6 +4268,12 @@ namespace OsEngine.Market.Servers.Tester
                 Portfolio portfolio = tab.Portfolio;
                 BotManualControl manualPositionSupport = tab.ManualPositionSupport;
                 Journal.Journal journal = tab.GetJournal();
+                // Tab deleted in parallel: the gate stands above CreatePosition to leave no half-made charge position
+                if (journal == null)
+                {
+                    SendLogMessage("CreateChargePosition: journal is deleted. Charge skipped", LogMessageType.Error);
+                    return;
+                }
 
                 PositionCreator dealCreator = new PositionCreator();
 
@@ -3730,12 +4336,26 @@ namespace OsEngine.Market.Servers.Tester
 
         public Security GetSecurityForName(string name, string secClass)
         {
-            if (_securities == null)
+            return FindRegisteredSecurity(name);
+        }
+
+        // Registration uses the OsData file name, so a bare requested name may match the .txt entry.
+        private Security FindRegisteredSecurity(string requested)
+        {
+            if (requested == null
+                || _securities == null)
             {
                 return null;
             }
 
-            return _securities.Find(security => security.Name == name);
+            Security exact = _securities.Find(security => security.Name == requested);
+
+            if (exact != null)
+            {
+                return exact;
+            }
+
+            return _securities.Find(security => security.Name == requested + ".txt");
         }
 
         private void _candleManager_CandleUpdateEvent(CandleSeries series)
@@ -4064,7 +4684,7 @@ namespace OsEngine.Market.Servers.Tester
                 }
 
                 _sourceDataType = value;
-                ReloadSecurities();
+                RequestSourceReload();
             }
         }
         private TesterSourceDataType _sourceDataType;
@@ -4084,12 +4704,14 @@ namespace OsEngine.Market.Servers.Tester
 
         private void CheckSet()
         {
-            if (!Directory.Exists(@"Data"))
+            string dataRoot = ResolveSetPath(@"Data");
+
+            if (!Directory.Exists(dataRoot))
             {
-                Directory.CreateDirectory(@"Data");
+                Directory.CreateDirectory(dataRoot);
             }
 
-            string[] folders = Directory.GetDirectories(@"Data" + @"\");
+            string[] folders = Directory.GetDirectories(dataRoot + @"\");
 
             if (folders.Length == 0)
             {
@@ -4138,7 +4760,7 @@ namespace OsEngine.Market.Servers.Tester
 
             if (_sourceDataType == TesterSourceDataType.Set)
             {
-                ReloadSecurities();
+                RequestSourceReload();
             }
             Save();
         }
@@ -4160,13 +4782,19 @@ namespace OsEngine.Market.Servers.Tester
 
             if (_sourceDataType == TesterSourceDataType.Folder)
             {
-                ReloadSecurities();
+                RequestSourceReload();
             }
             Save();
         }
 
         public void ReloadSecurities()
         {
+            SendLogMessage(OsLocalization.ConvertToLocString("Eng:Tester data source reload_Ru:Перезагрузка источника данных_")
+                + (TesterRegime == TesterRegime.Play || TesterRegime == TesterRegime.PlusOne
+                    ? OsLocalization.ConvertToLocString("Eng:. Current run is stopped. Restart the test to continue_Ru:. Текущий прогон остановлен. Для продолжения перезапустите тест_")
+                    : ""),
+                LogMessageType.System);
+
             // clear all data and disconnect / чистим все данные, отключаемся
             TesterRegime = TesterRegime.NotActive;
             _dataIsReady = false;
@@ -4184,6 +4812,40 @@ namespace OsEngine.Market.Servers.Tester
             if (NeedToReconnectEvent != null)
             {
                 NeedToReconnectEvent();
+            }
+        }
+
+        internal readonly object SourceConfigurationLocker = new object();
+        private volatile bool _sourceReloadDeferred;
+        private volatile bool _sourceReloadPending;
+
+        private void RequestSourceReload()
+        {
+            if (_sourceReloadDeferred)
+            {
+                _sourceReloadPending = true;
+                return;
+            }
+
+            ReloadSecurities();
+        }
+
+        internal void BeginSourceConfiguration()
+        {
+            // A concurrent UI setter can race the open window; its reload request is bounded to End.
+            _sourceReloadDeferred = true;
+        }
+
+        internal void EndSourceConfiguration()
+        {
+            // UI race possible, consequences bounded; End always reloads pending once.
+            bool pending = _sourceReloadPending;
+            _sourceReloadDeferred = false;
+            _sourceReloadPending = false;
+
+            if (pending)
+            {
+                ReloadSecurities();
             }
         }
 
@@ -4220,12 +4882,55 @@ namespace OsEngine.Market.Servers.Tester
             }
         }
 
+        // Relative set paths belong to the application folder: common dialogs can mutate the process CWD.
+        private static string ResolveSetPath(string configured)
+        {
+            if (string.IsNullOrWhiteSpace(configured) || Path.IsPathRooted(configured))
+            {
+                return configured;
+            }
+
+            return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, configured));
+        }
+
         private void LoadSecurities()
         {
-            if ((_sourceDataType == TesterSourceDataType.Set && (string.IsNullOrWhiteSpace(_activeSet) || !Directory.Exists(_activeSet))) ||
-                (_sourceDataType == TesterSourceDataType.Folder && (string.IsNullOrWhiteSpace(_pathToFolder) || !Directory.Exists(_pathToFolder))))
+            string resolvedSetPath = ResolveSetPath(_activeSet);
+
+            if (_sourceDataType == TesterSourceDataType.Set)
             {
-                return;
+                if (string.IsNullOrWhiteSpace(_activeSet))
+                {
+                    // An unselected set is an incomplete configuration, so this reports System not Error.
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:Tester data set is not selected. Select a set in Tester settings_Ru:Набор данных Тестера не выбран. Выберите набор в настройках Тестера_"), LogMessageType.System);
+                    return;
+                }
+
+                if (!Directory.Exists(resolvedSetPath))
+                {
+                    // A missing set ends the reload once with this Error, no retry spam.
+                    // ConvertToLocString splits on ':' and '_', so the path is concatenated outside it.
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:Tester data set folder not found_Ru:Папка набора данных тестера не найдена_")
+                        + ". Path: " + resolvedSetPath, LogMessageType.Error);
+                    return;
+                }
+            }
+            else if (_sourceDataType == TesterSourceDataType.Folder)
+            {
+                if (string.IsNullOrWhiteSpace(_pathToFolder))
+                {
+                    // An unselected folder is an incomplete configuration, so this reports System not Error.
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:Tester data folder is not selected. Select a folder in Tester settings_Ru:Папка данных тестера не выбрана. Выберите папку в настройках Тестера_"), LogMessageType.System);
+                    return;
+                }
+
+                if (!Directory.Exists(_pathToFolder))
+                {
+                    // A missing folder ends the reload once with this Error, no retry spam.
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:Tester data folder not found_Ru:Папка данных тестера не найдена_")
+                        + ". Path: " + _pathToFolder, LogMessageType.Error);
+                    return;
+                }
             }
 
             TimeMax = DateTime.MinValue;
@@ -4236,7 +4941,7 @@ namespace OsEngine.Market.Servers.Tester
 
             if (_sourceDataType == TesterSourceDataType.Set)
             { // Hercules data sets/сеты данных Геркулеса
-                string[] directories = Directory.GetDirectories(_activeSet);
+                string[] directories = Directory.GetDirectories(resolvedSetPath);
 
                 if (directories.Length == 0)
                 {
@@ -4267,6 +4972,15 @@ namespace OsEngine.Market.Servers.Tester
                 _dataIsReady = true;
             }
 
+            // data was not loaded: the inverted pair of bounds is not a range, for the UI the bounds are simply unknown
+            if (TimeMin > TimeMax)
+            {
+                TimeMin = DateTime.MinValue;
+                TimeMax = DateTime.MinValue;
+            }
+
+            NormalizeTestPeriod();
+
             LoadSetSecuritiesTimeFrameSettings();
         }
 
@@ -4281,7 +4995,7 @@ namespace OsEngine.Market.Servers.Tester
 
             for (int i = 0; i < directories.Length; i++)
             {
-                string name = directories[i].Split('\\')[3];
+                string name = Path.GetFileName(directories[i]);
 
                 if (name == "MarketDepth")
                 {
@@ -4298,6 +5012,45 @@ namespace OsEngine.Market.Servers.Tester
             }
         }
 
+        // A file starting with a documented OsEngine tick row belongs to the tick loader, so the candle loaders skip it silently
+        public static bool IsOsEngineTickRow(string row)
+        {
+            if (string.IsNullOrWhiteSpace(row))
+            {
+                return false;
+            }
+
+            string[] sIn = row.Split(',');
+
+            if (sIn.Length >= 6 && (sIn[5] == "C" || sIn[5] == "S"))
+            {
+                return true;
+            }
+
+            if (sIn.Length >= 5 && (string.Equals(sIn[4], "Buy", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sIn[4], "Sell", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sIn[4], "None", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sIn[4], "Unknown", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (sIn.Length == 4)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    if (!decimal.TryParse(sIn[i], NumberStyles.Float, CultureInfo.InvariantCulture, out _))
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            return false;
+        }
+
         private void LoadCandleFromFolder(string folderName)
         {
 
@@ -4312,6 +5065,11 @@ namespace OsEngine.Market.Servers.Tester
 
             for (int i = 0; i < files.Length; i++)
             {
+                if (IsTesterServiceFile(Path.GetFileName(files[i])))
+                {
+                    continue;
+                }
+
                 security.Add(new SecurityTester());
                 security[security.Count - 1].FileAddress = files[i];
                 security[security.Count - 1].NewCandleEvent += TesterServer_NewCandleEvent;
@@ -4345,6 +5103,14 @@ namespace OsEngine.Market.Servers.Tester
 
                 if (string.IsNullOrEmpty(firstRowInFile))
                 {
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:The first record in the file is empty. The file is rejected_Ru:Первая запись в файле пуста. Файл отклонён_") + " " + files[i], LogMessageType.System);
+                    security.Remove(security[security.Count - 1]);
+                    reader.Close();
+                    continue;
+                }
+
+                if (IsOsEngineTickRow(firstRowInFile))
+                {
                     security.Remove(security[security.Count - 1]);
                     reader.Close();
                     continue;
@@ -4360,11 +5126,29 @@ namespace OsEngine.Market.Servers.Tester
                     security[security.Count - 1].TimeStart = candle.TimeStart;
 
                     Candle candle2 = new Candle();
-                    candle2.SetCandleFromString(reader.ReadLine());
+                    // The second row may be absent: the span gate below rejects such a file
+                    string secondRowInFile = reader.ReadLine();
+                    TimeSpan firstInterval = TimeSpan.Zero;
+                    if (secondRowInFile != null)
+                    {
+                        candle2.SetCandleFromString(secondRowInFile);
+                        firstInterval = candle2.TimeStart - candle.TimeStart;
+                    }
 
                     security[security.Count - 1].DataType = SecurityTesterDataType.Candle;
-                    security[security.Count - 1].TimeFrameSpan = GetTimeSpan(reader);
-                    security[security.Count - 1].TimeFrame = GetTimeFrame(security[security.Count - 1].TimeFrameSpan);
+
+                    TimeSpan timeFrameSpan = GetTimeSpan(reader, firstInterval);
+                    if (timeFrameSpan == TimeSpan.Zero)
+                    {
+                        SendLogMessage(OsLocalization.ConvertToLocString(
+                            "Eng:Too few measurable intervals in the file. The file is rejected_Ru:В файле недостаточно измеримых интервалов. Файл отклонён_")
+                            + " " + files[i], LogMessageType.System);
+                        security.Remove(security[security.Count - 1]);
+                        continue;
+                    }
+
+                    security[security.Count - 1].TimeFrameSpan = timeFrameSpan;
+                    security[security.Count - 1].TimeFrame = GetTimeFrame(timeFrameSpan);
                     // step price / шаг цены
 
                     decimal minPriceStep = decimal.MaxValue;
@@ -4538,7 +5322,16 @@ namespace OsEngine.Market.Servers.Tester
                     security[security.Count - 1].Security.PriceStepCost = minPriceStep;
 
                     // last data / последняя дата
-                    string lastString = firstRowInFile;
+
+                    // The header and price scans above can leave this reader at EOF
+                    // (short files) or mid-file (reopens in the price loop). Rewind and scan the whole
+                    // file: otherwise the first row is silently used as the last one, TimeEnd becomes
+                    // the time of the first candle and the candle gate in CheckCandles kills every
+                    // later tick
+                    reader.DiscardBufferedData();
+                    reader.BaseStream.Seek(0, SeekOrigin.Begin);
+
+                    string lastString = null;
 
                     while (!reader.EndOfStream)
                     {
@@ -4551,14 +5344,37 @@ namespace OsEngine.Market.Servers.Tester
                         lastString = curStr;
                     }
 
+                    if (lastString == null)
+                    {
+                        // No last record established: reject the file with a log line
+                        SendLogMessage(OsLocalization.ConvertToLocString(
+                            "Eng:The last record was not found in the file. The file is rejected_Ru:Последняя запись в файле не найдена. Файл отклонён_")
+                            + " " + files[i], LogMessageType.System);
+                        security.Remove(security[security.Count - 1]);
+                        continue;
+                    }
+
                     Candle candle3 = new Candle();
                     candle3.SetCandleFromString(lastString);
                     security[security.Count - 1].TimeEnd = candle3.TimeStart;
                     security[security.Count - 1].Security.Expiration = candle3.TimeStart;
+
+                    // Records in descending order make TimeEnd earlier than TimeStart;
+                    // such a period silently delivers nothing, the file is not data in this shape
+                    if (security[security.Count - 1].TimeEnd < security[security.Count - 1].TimeStart)
+                    {
+                        SendLogMessage(OsLocalization.ConvertToLocString(
+                            "Eng:The file records go in descending time. TimeEnd is before TimeStart. The file is rejected_Ru:Записи в файле идут в порядке убывания времени. TimeEnd раньше TimeStart. Файл отклонён_")
+                            + " " + files[i], LogMessageType.System);
+                        security.Remove(security[security.Count - 1]);
+                        continue;
+                    }
+
                     continue;
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:The file was not loaded and is rejected by the Tester_Ru:Файл не загружен и отклонён Тестером_") + " " + files[i] + " " + error.GetType().Name + " " + error.Message, LogMessageType.System);
                     security.Remove(security[security.Count - 1]);
                 }
                 finally
@@ -4573,6 +5389,10 @@ namespace OsEngine.Market.Servers.Tester
             if (security == null ||
                 security.Count == 0)
             {
+                // The gate is only reachable with files present; an empty folder returned earlier.
+                SendLogMessage(OsLocalization.ConvertToLocString(
+                    "Eng:All files in the folder were rejected. No candle securities loaded_Ru:Все файлы в папке отклонены. Свечные бумаги не загружены_")
+                    + ". Folder " + folderName + ". Files " + files.Length + ", loaded 0", LogMessageType.System);
                 return;
             }
 
@@ -4633,6 +5453,42 @@ namespace OsEngine.Market.Servers.Tester
             RaiseSecuritiesChangeEvent();
         }
 
+        // Four decimal OHLC fields mean candle shape; tick side tokens are never decimal.
+        public static bool IsOsEngineCandleRow(string row)
+        {
+            if (string.IsNullOrWhiteSpace(row))
+            {
+                return false;
+            }
+
+            string[] fields = row.Split(',');
+
+            if (fields.Length < 6)
+            {
+                return false;
+            }
+
+            if (string.Equals(fields[4], "None", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fields[4], "Buy", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fields[4], "Sell", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fields[4], "Unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            decimal parsed;
+
+            for (int i = 2; i <= 5; i++)
+            {
+                if (!decimal.TryParse(fields[i], NumberStyles.Float, CultureInfo.InvariantCulture, out parsed))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         private void LoadTickFromFolder(string folderName)
         {
             string[] files = Directory.GetFiles(folderName);
@@ -4646,6 +5502,11 @@ namespace OsEngine.Market.Servers.Tester
 
             for (int i = 0; i < files.Length; i++)
             {
+                if (IsTesterServiceFile(Path.GetFileName(files[i])))
+                {
+                    continue;
+                }
+
                 security.Add(new SecurityTester());
                 security[security.Count - 1].FileAddress = files[i];
                 security[security.Count - 1].NewCandleEvent += TesterServer_NewCandleEvent;
@@ -4676,10 +5537,23 @@ namespace OsEngine.Market.Servers.Tester
                 // ticks ver.2 / тики 2 вар: 20151006,040529,3010,5,Buy/Sell/Unknown
 
                 string firstRowInFile = reader.ReadLine();
-                string lastString2 = firstRowInFile;
+                // The last record must be established by the reads below, otherwise the file is rejected
+                string lastString2 = null;
 
-                if (string.IsNullOrEmpty(firstRowInFile))
+                // The shared parser returns silently on blank rows, so the loader owns rejection of empty files.
+                if (string.IsNullOrWhiteSpace(firstRowInFile))
                 {
+                    reader.Close();
+                    security.Remove(security[security.Count - 1]);
+                    SendLogMessage(OsLocalization.ConvertToLocString(
+                        "Eng:The tick file is rejected. The first line is empty. The security is not loaded_Ru:Тиковый файл отклонён. Первая строка пуста. Бумага не загружена_")
+                        + " " + files[i], LogMessageType.Error);
+                    continue;
+                }
+
+                if (IsOsEngineCandleRow(firstRowInFile))
+                {
+                    // Candle shape means another loader owns the file, so no rejection log here.
                     security.Remove(security[security.Count - 1]);
                     reader.Close();
                     continue;
@@ -4694,6 +5568,11 @@ namespace OsEngine.Market.Servers.Tester
 
                     security[security.Count - 1].TimeStart = trade.Time;
                     security[security.Count - 1].DataType = SecurityTesterDataType.Tick;
+
+                    // Rewind to the file start so the reads below track the last
+                    // record for every file size, including files shorter than the price-step loop
+                    reader.DiscardBufferedData();
+                    reader.BaseStream.Seek(0, SeekOrigin.Begin);
 
                     // price step / шаг цены
 
@@ -4713,7 +5592,7 @@ namespace OsEngine.Market.Servers.Tester
 
                         string curStr = reader.ReadLine();
 
-                        if (string.IsNullOrEmpty(curStr))
+                        if (string.IsNullOrWhiteSpace(curStr))
                         {
                             continue;
                         }
@@ -4781,7 +5660,7 @@ namespace OsEngine.Market.Servers.Tester
                             // if the real part doesn't take place / если вещественной части нет
                             int length = 1;
 
-                            for (int i3 = open.ToString(culture).Length - 1; open.ToString(culture)[i3] == '0'; i3--)
+                            for (int i3 = open.ToString(culture).Length - 1; i3 >= 0 && open.ToString(culture)[i3] == '0'; i3--)
                             {
                                 length = length * 10;
                             }
@@ -4815,7 +5694,7 @@ namespace OsEngine.Market.Servers.Tester
                     {
                         string lastRowInFile = reader.ReadLine();
 
-                        if (string.IsNullOrEmpty(lastRowInFile))
+                        if (string.IsNullOrWhiteSpace(lastRowInFile))
                         {
                             continue;
                         }
@@ -4823,17 +5702,43 @@ namespace OsEngine.Market.Servers.Tester
                         lastString2 = lastRowInFile;
                     }
 
+                    if (lastString2 == null)
+                    {
+                        // Same rule as the candle loader: no last record
+                        // established means reject with a log
+                        SendLogMessage(OsLocalization.ConvertToLocString(
+                            "Eng:The last record was not found in the file. The file is rejected_Ru:Последняя запись в файле не найдена. Файл отклонён_")
+                            + " " + files[i], LogMessageType.System);
+                        security.Remove(security[security.Count - 1]);
+                        reader.Close();
+                        continue;
+                    }
+
                     Trade trade2 = new Trade();
                     trade2.SetTradeFromString(lastString2);
                     security[security.Count - 1].TimeEnd = trade2.Time;
                     security[security.Count - 1].Security.Expiration = trade2.Time;
+
+                    // Descending records make an empty period, reject as candles do
+                    if (trade2.Time < security[security.Count - 1].TimeStart)
+                    {
+                        SendLogMessage(OsLocalization.ConvertToLocString(
+                            "Eng:The file records go in descending time. TimeEnd is before TimeStart. The file is rejected_Ru:Записи в файле идут в порядке убывания времени. TimeEnd раньше TimeStart. Файл отклонён_")
+                            + " " + files[i], LogMessageType.System);
+                        security.Remove(security[security.Count - 1]);
+                        reader.Close();
+                        continue;
+                    }
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:The file was not loaded and is rejected by the Tester_Ru:Файл не загружен и отклонён Тестером_") + " " + files[i] + " " + error.GetType().Name + " " + error.Message, LogMessageType.System);
                     security.Remove(security[security.Count - 1]);
                 }
-
-                reader.Close();
+                finally
+                {
+                    reader.Close();
+                }
             }
 
             // save securities / сохраняем бумаги
@@ -4913,6 +5818,11 @@ namespace OsEngine.Market.Servers.Tester
 
             for (int i = 0; i < files.Length; i++)
             {
+                if (IsTesterServiceFile(Path.GetFileName(files[i])))
+                {
+                    continue;
+                }
+
                 // timeframe / тф
                 // price step / шаг цены
                 // begin / начало
@@ -5114,10 +6024,7 @@ namespace OsEngine.Market.Servers.Tester
 
                     Stream stream = GetDataStream(fs, prefix);
 
-                    if (stream == null)
-                    {
-                        return;
-                    }
+                    if (stream == null) throw new InvalidDataException("prefix_not_qscalp: " + fileName);
 
                     string securityName = "";
 
@@ -5126,17 +6033,17 @@ namespace OsEngine.Market.Servers.Tester
                         DataBinaryReader dataReader = new DataBinaryReader(stream);
                         long lastMilliseconds = 0;
 
-                        if (ReadFileHeader(stream, dataReader, ref securityTester, ref lastMilliseconds) == false) return;
+                        if (ReadFileHeader(stream, dataReader, ref securityTester, ref lastMilliseconds) == false) throw new InvalidDataException("header_invalid: " + fileName);
 
                         int streamCount = dataReader.ReadByte();
-                        if (streamCount != 1) return;
+                        if (streamCount != 1) throw new InvalidDataException("stream_count_mismatch: " + fileName);
 
                         StreamType streamType = (StreamType)dataReader.ReadByte();
-                        if (streamType != StreamType.Quotes) return;
+                        if (streamType != StreamType.Quotes) throw new InvalidDataException("stream_type_mismatch: " + fileName);
 
                         securityName = dataReader.ReadString();
 
-                        if (GetPriceStep(ref securityTester, securityName) == false) return;
+                        if (GetPriceStep(ref securityTester, securityName) == false) throw new InvalidDataException("price_step_invalid: " + fileName);
 
                         ReadQuotesFile(dataReader, ref securityTester, ref lastMilliseconds);
                     }
@@ -5146,24 +6053,47 @@ namespace OsEngine.Market.Servers.Tester
                         DealsStream dealsStream = new DealsStream();
                         long lastMilliseconds = 0;
 
-                        if (ReadFileHeader(stream, dataReader, ref securityTester, ref lastMilliseconds) == false) return;
+                        if (ReadFileHeader(stream, dataReader, ref securityTester, ref lastMilliseconds) == false) throw new InvalidDataException("header_invalid: " + fileName);
 
                         int streamCount = dataReader.ReadByte();
-                        if (streamCount != 1) return;
+                        if (streamCount != 1) throw new InvalidDataException("stream_count_mismatch: " + fileName);
 
                         StreamType streamType = (StreamType)dataReader.ReadByte();
-                        if (streamType != StreamType.Deals) return;
+                        if (streamType != StreamType.Deals) throw new InvalidDataException("stream_type_mismatch: " + fileName);
 
                         securityName = dataReader.ReadString();
 
-                        if (GetPriceStep(ref securityTester, securityName) == false) return;
+                        if (GetPriceStep(ref securityTester, securityName) == false) throw new InvalidDataException("price_step_invalid: " + fileName);
 
                         ReadDealsFile(dealsStream, dataReader, ref securityTester, ref lastMilliseconds);
                     }
-                    else return;
+                    else if (fileType == "Both")
+                    {
+                        DataBinaryReader dataReader = new DataBinaryReader(stream);
+                        long lastMilliseconds = 0;
+
+                        if (ReadFileHeader(stream, dataReader, ref securityTester, ref lastMilliseconds) == false) throw new InvalidDataException("header_invalid: " + fileName);
+
+                        int streamCount = dataReader.ReadByte();
+                        if (streamCount != 2) throw new InvalidDataException("stream_count_mismatch: " + fileName);
+
+                        StreamType streamType0 = (StreamType)dataReader.ReadByte();
+                        securityName = streamType0 == StreamType.Messages ? null : dataReader.ReadString();
+
+                        StreamType streamType1 = (StreamType)dataReader.ReadByte();
+                        string dealsSecurityName = streamType1 == StreamType.Messages ? null : dataReader.ReadString();
+
+                        if (streamType0 != StreamType.Quotes || streamType1 != StreamType.Deals) throw new InvalidDataException("stream_type_mismatch: " + fileName);
+
+                        if (GetPriceStep(ref securityTester, securityName) == false) throw new InvalidDataException("price_step_invalid: " + fileName);
+
+                        ReadBothFile(dataReader, ref securityTester, ref lastMilliseconds);
+                    }
+                    else throw new InvalidDataException("file_type_unknown: " + fileName);
                 }
-                catch
+                catch (Exception error)
                 {
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:The binary tester file was not loaded and is rejected_Ru:Бинарный файл тестера не загружен и отклонён_") + " " + fileName + " " + file + " " + error.GetType().Name + " " + error.Message, LogMessageType.Error);
                     return;
                 }
             }
@@ -5290,6 +6220,66 @@ namespace OsEngine.Market.Servers.Tester
             security.Security.Expiration = lastDateTime;
         }
 
+        private void ReadBothFile(DataBinaryReader dataReader, ref SecurityTester security, ref long lastMilliseconds)
+        {
+            DealsStream dealsStream = new DealsStream();
+            long dealsLastMilliseconds = 0;
+            long dealsLastId = 0;
+
+            DateTime timeStart = DateTime.MinValue;
+            DateTime timeEnd = DateTime.MinValue;
+            bool first = true;
+
+            try
+            {
+                while (true)
+                {
+                    lastMilliseconds = dataReader.ReadGrowing(lastMilliseconds);
+                    byte streamIndex = dataReader.ReadByte();
+
+                    DateTime frameTime = TimeManager.GetDateTimeFromStartTimeMilliseconds(lastMilliseconds);
+
+                    if (first)
+                    {
+                        timeStart = frameTime;
+                        first = false;
+                    }
+
+                    timeEnd = frameTime;
+
+                    if (streamIndex == 0)
+                    {
+                        long count = dataReader.ReadLeb128();
+                        for (long i = 0; i < count; i++)
+                        {
+                            dataReader.ReadLeb128();
+                            dataReader.ReadLeb128();
+                        }
+                    }
+                    else
+                    {
+                        byte flags = dataReader.ReadByte();
+
+                        if ((flags & (byte)DealFlags.DateTime) != 0) dealsLastMilliseconds = dataReader.ReadGrowing(dealsLastMilliseconds);
+                        if ((flags & (byte)DealFlags.Id) != 0) dealsLastId = dataReader.ReadGrowing(dealsLastId);
+                        if ((flags & (byte)DealFlags.OrderId) != 0) dataReader.ReadLeb128();
+                        if ((flags & (byte)DealFlags.Price) != 0) dataReader.ReadLeb128();
+                        if ((flags & (byte)DealFlags.Volume) != 0) dataReader.ReadLeb128();
+                        if ((flags & (byte)DealFlags.OI) != 0) dataReader.ReadLeb128();
+                    }
+                }
+            }
+            catch (EndOfStreamException)
+            {
+                // ignore
+            }
+
+            security.TimeStart = timeStart;
+            security.TimeEnd = timeEnd;
+            security.DataType = SecurityTesterDataType.MarketDepth;
+            security.Security.Expiration = timeEnd;
+        }
+
         private bool CheckPrefix(Stream stream, byte[] buffer, byte[] prefix)
         {
             int length = stream.Read(buffer, 0, buffer.Length);
@@ -5359,6 +6349,12 @@ namespace OsEngine.Market.Servers.Tester
 
         private DateTime _lastStartSecurityTime;
 
+        // TestingStart rejects starts within five seconds of a subscription; the MCP path waits it out.
+        public DateTime LastStartSecurityTime
+        {
+            get { return _lastStartSecurityTime; }
+        }
+
         public CandleSeries StartThisSecurity(string securityName, TimeFrameBuilder timeFrameBuilder, string securityClass)
         {
             lock (_starterLocker)
@@ -5379,21 +6375,15 @@ namespace OsEngine.Market.Servers.Tester
                     return null;
                 }
 
-                Security security = null;
-
-                for (int i = 0; i < _securities.Count; i++)
-                {
-                    if (_securities[i].Name == securityName)
-                    {
-                        security = _securities[i];
-                        break;
-                    }
-                }
+                Security security = FindRegisteredSecurity(securityName);
 
                 if (security == null)
                 {
                     return null;
                 }
+
+                // Series activation below matches the registered name, not the requested one.
+                securityName = security.Name;
 
                 // find security / находим бумагу
 
@@ -5401,6 +6391,11 @@ namespace OsEngine.Market.Servers.Tester
                     TypeTesterData == TesterDataType.TickOnlyReadyCandle)
                 {
                     timeFrameBuilder.CandleMarketDataType = CandleMarketDataType.Tick;
+                }
+                else if (TypeTesterData == TesterDataType.MarketDepthAllCandleState
+                    || TypeTesterData == TesterDataType.MarketDepthOnlyReadyCandle)
+                {
+                    timeFrameBuilder.CandleMarketDataType = CandleMarketDataType.MarketDepth;
                 }
 
                 // start security for unloading / запускаем бумагу на выгрузку
@@ -5680,6 +6675,13 @@ namespace OsEngine.Market.Servers.Tester
                 timeFrame = TimeFrame.Day;
             }
 
+            if (timeFrame == TimeFrame.Min1 && frameSpan != new TimeSpan(0, 0, 1, 0))
+            {
+                SendLogMessage(OsLocalization.ConvertToLocString(
+                    "Eng:The measured interval does not match a known time frame. Min1 is substituted_Ru:Измеренный интервал не сопоставлен с известным ТФ. Подставлен Min1_")
+                    + " " + frameSpan, LogMessageType.System);
+            }
+
             return timeFrame;
         }
 
@@ -5736,6 +6738,27 @@ namespace OsEngine.Market.Servers.Tester
 
         public List<SecurityTester> SecuritiesTester;
 
+        // Registrations carry the OsData file extension while configs may omit it; the gate must match both forms.
+        private static bool SecurityNamesMatch(string configName, string registeredName)
+        {
+            if (configName == registeredName)
+            {
+                return true;
+            }
+
+            return TrimTxtSuffix(configName) == TrimTxtSuffix(registeredName);
+        }
+
+        private static string TrimTxtSuffix(string name)
+        {
+            if (name != null && name.Length > 4 && name.EndsWith(".txt", StringComparison.Ordinal))
+            {
+                return name.Substring(0, name.Length - 4);
+            }
+
+            return name;
+        }
+
         public void SynchSecurities(List<BotPanel> bots)
         {
             if (bots == null || bots.Count == 0 ||
@@ -5752,9 +6775,12 @@ namespace OsEngine.Market.Servers.Tester
 
                 for (int i2 = 0; currentTabs != null && i2 < currentTabs.Count; i2++)
                 {
-                    if (currentTabs[i2].Security != null)
+                    // Name comes from the connector's configured security (may be not resolved yet at test start)
+                    ConnectorCandles connector = currentTabs[i2].Connector;
+
+                    if (connector != null && !string.IsNullOrWhiteSpace(connector.SecurityName))
                     {
-                        namesSecurity.Add(currentTabs[i2].Security.Name);
+                        namesSecurity.Add(connector.SecurityName);
                     }
                 }
             }
@@ -5765,19 +6791,43 @@ namespace OsEngine.Market.Servers.Tester
 
                 for (int i2 = 0; currentTabs != null && i2 < currentTabs.Count; i2++)
                 {
-                    List<PairToTrade> pairs = currentTabs[i2].Pairs;
+                    // snapshot before iterating: GetPairsSnapshot() takes the tab's pairs locker, so this
+                    // is serialized with the external mutators (UI or tester-init, CreatePair/DeletePair/
+                    // Delete) and a concurrent Add can no longer tear it; null = tab deleted by Delete()
+                    PairToTrade[] pairsArray = currentTabs[i2].GetPairsSnapshot();
 
-                    for (int i3 = 0; i3 < pairs.Count; i3++)
+                    if (pairsArray == null)
                     {
-                        PairToTrade pair = pairs[i3];
+                        // tab deleted on the real removal path (BotPanel.Delete -> Delete(), tab still in the list
+                        // snapshot until removed). BotTabPair.Delete() sets Pairs = null; skip, other tabs keep syncing
+                        continue;
+                    }
 
-                        if (pair.Tab1.Security != null)
+                    for (int i3 = 0; i3 < pairsArray.Length; i3++)
+                    {
+                        PairToTrade pair = pairsArray[i3];
+
+                        if (pair == null)
                         {
-                            namesSecurity.Add(pair.Tab1.Security.Name);
+                            // kept as a cheap defence: the snapshot now comes from GetPairsSnapshot() under
+                            // the tab's pairs locker, serialized with every external mutator, so the torn null cell
+                            // (net10 ToArray two _size reads + Clear) can no longer be produced on this path.
+                            // A direct write to the public Pairs field outside the locker would reopen it
+                            continue;
                         }
-                        if (pair.Tab2.Security != null)
+
+                        // Leg names come from the connectors' configured securities
+                        // (leg Security may be not resolved yet at the moment of synchronisation)
+                        ConnectorCandles leg1 = pair.Tab1.Connector;
+                        ConnectorCandles leg2 = pair.Tab2.Connector;
+
+                        if (leg1 != null && !string.IsNullOrWhiteSpace(leg1.SecurityName))
                         {
-                            namesSecurity.Add(pair.Tab2.Security.Name);
+                            namesSecurity.Add(leg1.SecurityName);
+                        }
+                        if (leg2 != null && !string.IsNullOrWhiteSpace(leg2.SecurityName))
+                        {
+                            namesSecurity.Add(leg2.SecurityName);
                         }
                     }
                 }
@@ -5842,7 +6892,7 @@ namespace OsEngine.Market.Servers.Tester
 
             for (int i = 0; i < SecuritiesTester.Count; i++)
             {
-                if (namesSecurity.Find(name => name == SecuritiesTester[i].Security.Name) == null)
+                if (namesSecurity.Find(name => SecurityNamesMatch(name, SecuritiesTester[i].Security.Name)) == null)
                 {
                     SecuritiesTester[i].IsActive = false;
                 }
@@ -5878,9 +6928,10 @@ namespace OsEngine.Market.Servers.Tester
 
         public void SaveSetSecuritiesTimeFrameSettings()
         {
+            string fileName = "";
             try
             {
-                string fileName = @"Engine\TestServerSecuritiesTf"
+                fileName = EngineConfigPath("TestServerSecuritiesTf")
                     + _sourceDataType.ToString()
                     + TypeTesterData.ToString();
 
@@ -5913,15 +6964,15 @@ namespace OsEngine.Market.Servers.Tester
                     writer.Close();
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // ignored
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Failed to save Tester settings_Ru:Не удалось сохранить настройки тестера_") + ". Path: " + fileName + " " + error.Message, LogMessageType.Error);
             }
         }
 
         private void LoadSetSecuritiesTimeFrameSettings()
         {
-            string fileName = @"Engine\TestServerSecuritiesTf"
+            string fileName = EngineConfigPath("TestServerSecuritiesTf")
                   + _sourceDataType.ToString()
                   + TypeTesterData.ToString();
 
@@ -6147,6 +7198,11 @@ namespace OsEngine.Market.Servers.Tester
 
         public List<Trade> GetAllTradesToSecurity(Security security)
         {
+            if (security == null)
+            {
+                return null;
+            }
+
             for (int i = 0; _allTrades != null && i < _allTrades.Length; i++)
             {
                 if (_allTrades[i] != null && _allTrades[i].Count != 0 &&
@@ -6173,9 +7229,36 @@ namespace OsEngine.Market.Servers.Tester
 
         public void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            try
             {
-                LogMessageEvent(message, type);
+                LogMessageEvent?.Invoke(message, type);
+            }
+            catch (Exception error)
+            {
+                ReportLogSubscriberFailure(error);
+            }
+        }
+
+        // One notice per instance: the channel must not flood while a subscriber keeps throwing.
+        private bool _logSubscriberFailureReported;
+
+        private void ReportLogSubscriberFailure(Exception error)
+        {
+            if (_logSubscriberFailureReported)
+            {
+                return;
+            }
+            _logSubscriberFailureReported = true;
+            string notice = OsLocalization.ConvertToLocString("Eng:A log message subscriber failed_Ru:Подписчик сообщений журнала завершился ошибкой_")
+                + " " + error.GetType().Name + " " + error.Message;
+            try
+            {
+                ServerMaster.SendNewLogMessage(notice, LogMessageType.Error);
+            }
+            catch (Exception channelError)
+            {
+                // Trace is the dead-channel sink. The notice already carries the root cause.
+                System.Diagnostics.Trace.WriteLine(notice + " " + channelError.GetType().Name);
             }
         }
 
@@ -6220,6 +7303,15 @@ namespace OsEngine.Market.Servers.Tester
 
         private Candle _lastCandle;
 
+        // Candle file lines read since the reader opened, rejected and null lines included
+        private long _candleLineNo;
+
+        // Blank candle lines rejected; not reset in Clear, the anti-flood scheme continues across runs
+        private long _rejectedBlankCandleLines;
+
+        // Rejections since the reader opened, drives the anti-flood log scheme
+        private int _rejectedBlankCandleLinesFromOpen;
+
         public Candle LastCandle
         {
             get { return _lastCandle; }
@@ -6228,10 +7320,21 @@ namespace OsEngine.Market.Servers.Tester
 
         private void CheckCandles(DateTime now)
         {
-            if (_reader == null || _reader.EndOfStream)
+            // No rewind at EndOfStream: it would replay the finished file from the start on every
+            // later tick, and the run would read the first records again as fresh ones.
+            // A repeat run re-creates the reader in Clear()
+            if (_reader == null)
             {
                 _reader = new StreamReader(FileAddress);
+                _candleLineNo = 0;
+                _rejectedBlankCandleLinesFromOpen = 0;
             }
+
+            if (DataExhausted)
+            {
+                return;
+            }
+
             if (now > TimeEnd ||
                 now < TimeStart)
             {
@@ -6309,8 +7412,25 @@ namespace OsEngine.Market.Servers.Tester
             while (LastCandle == null ||
                 LastCandle.TimeStart < now)
             {
+                string nextRow = _reader.ReadLine();
+                _candleLineNo++;
+
+                // Null first: IsNullOrWhiteSpace(null) is true, blank-first would spin on continue past EOF
+                if (nextRow == null)
+                {
+                    // EOF ahead of the period is the data boundary, not bad data: end the run without a reject log
+                    MarkDataExhausted();
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(nextRow))
+                {
+                    RejectBlankCandleLine();
+                    continue;
+                }
+
                 LastCandle = new Candle();
-                LastCandle.SetCandleFromString(_reader.ReadLine());
+                LastCandle.SetCandleFromString(nextRow);
             }
 
             if (LastCandle.TimeStart <= now)
@@ -6374,6 +7494,18 @@ namespace OsEngine.Market.Servers.Tester
             }
         }
 
+        private void RejectBlankCandleLine()
+        {
+            _rejectedBlankCandleLines++;
+            _rejectedBlankCandleLinesFromOpen++;
+
+            if (_rejectedBlankCandleLinesFromOpen <= 10 || _rejectedBlankCandleLinesFromOpen % 100 == 0)
+            {
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Empty or whitespace line in candle file. The line is rejected_Ru:Пустая или пробельная строка в свечном файле. Строка отклонена_")
+                    + " " + FileAddress + ":" + _candleLineNo);
+            }
+        }
+
         public event Action<Candle, string, TimeSpan> NewCandleEvent;
 
         #endregion
@@ -6388,6 +7520,18 @@ namespace OsEngine.Market.Servers.Tester
 
         private long _tradesId;
 
+        // ReadLine не отдаёт номера строк, ведём сами. Инкремент на каждом
+        // чтении, включая отклонённые строки и null на EOF, — иначе номер в отклон-записи врёт
+        private long _tickLineNo;
+
+        // Число отклонённых пустых/whitespace строк за тест, включая не залогированные
+        // анти-флудом. Сброс только в Clear()
+        private long _rejectedBlankLines;
+
+        // Отклонения от текущего открытия ридера — база анти-флуд лимитера:
+        // первые 10 пишутся в лог индивидуально, далее каждый сотый
+        private int _rejectedBlankLinesFromOpen;
+
         public bool IsNewDayTrade;
 
         public DateTime LastTradeTime;
@@ -6401,6 +7545,9 @@ namespace OsEngine.Market.Servers.Tester
             if (_reader == null || (_reader.EndOfStream && LastTrade == null))
             {
                 _reader = new StreamReader(FileAddress);
+                // Новое открытие файла — нумерация строк и база анти-флуда начинаются заново
+                _tickLineNo = 0;
+                _rejectedBlankLinesFromOpen = 0;
             }
             if (now > TimeEnd ||
                 now < TimeStart)
@@ -6419,16 +7566,33 @@ namespace OsEngine.Market.Servers.Tester
             if (LastTrade == null)
             {
                 _lastString = _reader.ReadLine();
+                _tickLineNo++;
                 LastTrade = new Trade();
-                LastTrade.SetTradeFromString(_lastString);
-                LastTrade.SecurityNameCode = Security.Name;
-                LastTrade.IdInTester = _tradesId++;
+                // Пустая первая строка отклоняется, но плейсхолдер LastTrade остаётся —
+                // перемотка первой секунды ниже допишет в него реальный тик (самоизлечение
+                // сохранено), призрачный тик в доставку не пойдёт
+                if (string.IsNullOrWhiteSpace(_lastString))
+                {
+                    RejectBlankTickLine();
+                }
+                else
+                {
+                    LastTrade.SetTradeFromString(_lastString);
+                    LastTrade.SecurityNameCode = Security.Name;
+                    LastTrade.IdInTester = _tradesId++;
+                }
             }
 
             while (_reader != null && !_reader.EndOfStream &&
                    LastTrade.Time.AddMilliseconds(-LastTrade.Time.Millisecond) < now)
             {
                 _lastString = _reader.ReadLine();
+                _tickLineNo++;
+                if (string.IsNullOrWhiteSpace(_lastString))
+                {
+                    RejectBlankTickLine();
+                    continue;
+                }
                 LastTrade.SetTradeFromString(_lastString);
                 LastTrade.SecurityNameCode = Security.Name;
                 LastTrade.IdInTester = _tradesId++;
@@ -6452,6 +7616,15 @@ namespace OsEngine.Market.Servers.Tester
             while (_reader != null && !_reader.EndOfStream)
             {
                 _lastString = _reader.ReadLine();
+                _tickLineNo++;
+                // Пустая/whitespace строка отклоняется до парсера — Trade не создаётся,
+                // серия не загрязняется, IdInTester не расходуется, NeedToCheckOrders на
+                // призраке не вызывается
+                if (string.IsNullOrWhiteSpace(_lastString))
+                {
+                    RejectBlankTickLine();
+                    continue;
+                }
                 Trade tradeN = new Trade() { SecurityNameCode = Security.Name };
                 tradeN.SetTradeFromString(_lastString);
                 tradeN.IdInTester = _tradesId++;
@@ -6492,6 +7665,26 @@ namespace OsEngine.Market.Servers.Tester
             }
         }
 
+        /// <summary>
+        /// Отклонение пустой/whitespace строки тикового файла. Призрак
+        /// Time=MinValue/Price=0/Volume=0 из молчаливого return Trade.SetTradeFromString
+        /// не должен попадать в NewTradesEvent
+        /// </summary>
+        private void RejectBlankTickLine()
+        {
+            _rejectedBlankLines++;
+            _rejectedBlankLinesFromOpen++;
+            // анти-флуд: сначала инкремент, потом проверка. При обратном порядке лишняя
+            // запись на 1-м отклонении (0 % 100) и сдвиг меток на 11/101/201
+            if (_rejectedBlankLinesFromOpen <= 10 || _rejectedBlankLinesFromOpen % 100 == 0)
+            {
+                // Тип Error приходит форвардом TesterServer_LogMessageEvent: контракт события
+                // Action<string> тип не перевозит
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Empty or whitespace line in tick file. The line is rejected_Ru:Пустая или пробельная строка в тиковом файле. Строка отклонена_")
+                    + " " + FileAddress + ":" + _tickLineNo);
+            }
+        }
+
         #endregion
 
         #region MarketDepth
@@ -6503,6 +7696,8 @@ namespace OsEngine.Market.Servers.Tester
         private long _lastMilliseconds = 0;
 
         private bool _isFirstFrame = true;
+
+        private int _pendingStreamType = -1;
 
         private string CurrentStreamType;
 
@@ -6554,6 +7749,14 @@ namespace OsEngine.Market.Servers.Tester
                     CreateMarketDepthStreams(marketDepthFile);
                     ReadFirstFrameTick(now);
                 }
+                else if (CurrentStreamType == "Both")
+                {
+                    LastMarketDepth = null;
+                    LastTrade = null;
+
+                    CreateMarketDepthStreams(marketDepthFile);
+                    ReadFirstFrameBoth(now);
+                }
                 else return;
             }
             else
@@ -6565,6 +7768,10 @@ namespace OsEngine.Market.Servers.Tester
                 else if (CurrentStreamType == "Deals")
                 {
                     ReadDealsFile(now);
+                }
+                else if (CurrentStreamType == "Both")
+                {
+                    ReadBothFile(now);
                 }
                 else return;
             }
@@ -6589,6 +7796,10 @@ namespace OsEngine.Market.Servers.Tester
                 else if (currentFileType == "Deals")
                 {
                     CurrentStreamType = "Deals";
+                }
+                else if (currentFileType == "Both")
+                {
+                    CurrentStreamType = "Both";
                 }
                 else continue;
 
@@ -6620,6 +7831,10 @@ namespace OsEngine.Market.Servers.Tester
                 else if (currentFileType == "Deals")
                 {
                     CurrentStreamType = "Deals";
+                }
+                else if (currentFileType == "Both")
+                {
+                    CurrentStreamType = "Both";
                 }
                 else continue;
 
@@ -6697,6 +7912,28 @@ namespace OsEngine.Market.Servers.Tester
             LastMarketDepth = new MarketDepth();
 
             ReadQuotesFile(now);
+        }
+
+        private void ReadFirstFrameBoth(DateTime now)
+        {
+            if (!ReadStreamHeader(_binaryReaderMarketDepth, ref _lastMilliseconds)) return;
+
+            int streamCount = _binaryReaderMarketDepth.ReadByte();
+            if (streamCount != 2) return;
+
+            StreamType streamType0 = (StreamType)_binaryReaderMarketDepth.ReadByte();
+            string securityName0 = streamType0 == StreamType.Messages ? null : _binaryReaderMarketDepth.ReadString();
+
+            StreamType streamType1 = (StreamType)_binaryReaderMarketDepth.ReadByte();
+            string securityName1 = streamType1 == StreamType.Messages ? null : _binaryReaderMarketDepth.ReadString();
+
+            if (streamType0 != StreamType.Quotes || streamType1 != StreamType.Deals) return;
+
+            LastMarketDepth = new MarketDepth();
+            LastTrade = null;
+            _pendingStreamType = -1;
+
+            ReadBothFile(now);
         }
 
         private bool ReadStreamHeader(DataBinaryReader reader, ref long lastTimeStamp)
@@ -6872,6 +8109,87 @@ namespace OsEngine.Market.Servers.Tester
                         NewMarketDepthEvent(LastMarketDepth);
 
                         this.NeedToCheckOrders();
+                    }
+                }
+            }
+            catch (EndOfStreamException)
+            {
+                OffStreamMarketDepth();
+            }
+            catch (Exception)
+            {
+                return;
+            }
+        }
+
+        private void ReadBothFile(DateTime now)
+        {
+            try
+            {
+                while (true)
+                {
+                    if (_dealsStream == null || _binaryReaderMarketDepth == null) return;
+
+                    if (_pendingStreamType == 0)
+                    {
+                        if (LastMarketDepth == null) return;
+
+                        if (LastMarketDepth.Time > now) return;
+
+                        if (NewMarketDepthEvent != null)
+                        {
+                            NewMarketDepthEvent(LastMarketDepth);
+                            this.NeedToCheckOrders();
+                        }
+                    }
+                    else if (_pendingStreamType == 1)
+                    {
+                        if (LastTrade == null) return;
+
+                        if (LastTrade.Time > now) return;
+
+                        LastTradeSeries = new List<Trade> { LastTrade };
+
+                        if (NewTradesEvent != null)
+                        {
+                            NewTradesEvent(LastTradeSeries);
+                            this.NeedToCheckOrders();
+                        }
+                    }
+
+                    _pendingStreamType = -1;
+
+                    _lastMilliseconds = _binaryReaderMarketDepth.ReadGrowing(_lastMilliseconds);
+                    byte streamIndex = _binaryReaderMarketDepth.ReadByte();
+
+                    if (streamIndex == 0)
+                    {
+                        LastMarketDepth.Time = TimeManager.GetDateTimeFromStartTimeMilliseconds(_lastMilliseconds);
+                        LastDateTime = LastMarketDepth.Time;
+
+                        LastMarketDepth.SetMarketDepthFromBinaryFile(_binaryReaderMarketDepth, Security.PriceStep, Security.VolumeStep, _lastMilliseconds);
+
+                        LastMarketDepth.SecurityNameCode = Security.Name;
+
+                        _pendingStreamType = 0;
+                    }
+                    else
+                    {
+                        Trade trade = _dealsStream.Read(_binaryReaderMarketDepth, Security.PriceStep, Security.VolumeStep);
+
+                        if (trade.Time == DateTime.MinValue)
+                        {
+                            trade.Time = TimeManager.GetDateTimeFromStartTimeMilliseconds(_lastMilliseconds);
+                        }
+
+                        trade.SecurityNameCode = Security.Name;
+                        trade.IdInTester = ++_tradesId;
+
+                        LastTrade = trade;
+                        LastDateTime = trade.Time;
+                        LastTradeTime = trade.Time;
+
+                        _pendingStreamType = 1;
                     }
                 }
             }
@@ -7083,6 +8401,23 @@ namespace OsEngine.Market.Servers.Tester
 
         private StreamReader _reader;
 
+        // The candle file reached EOF while the test period was still running.
+        // The flag lets LoadNextData stop the run as finished
+        public bool DataExhausted;
+
+        private void MarkDataExhausted()
+        {
+            if (DataExhausted)
+            {
+                return;
+            }
+
+            DataExhausted = true;
+
+            SendLogMessage(OsLocalization.ConvertToLocString(
+                "Eng:The data file is exhausted for_Ru:Данные файла исчерпаны для_") + Security.Name);
+        }
+
         private DealsStream _dealsStream;
 
         private DataBinaryReader _binaryReaderMarketDepth;
@@ -7099,12 +8434,19 @@ namespace OsEngine.Market.Servers.Tester
                 _dealsStream = null;
                 LastDateTime = DateTime.MinValue;
                 LastCandle = null;
+                DataExhausted = false;
                 CurrentStreamType = "";
                 _currentFileDate = DateTime.MinValue;
                 LastTrade = null;
                 LastMarketDepth = null;
                 _isFirstFrame = true;
+                _pendingStreamType = -1;
                 _tradesId = 0;
+                // Счётчики отклонённых строк сбрасываются только здесь,
+                // Start()/RestartServer их не трогают
+                _tickLineNo = 0;
+                _rejectedBlankLines = 0;
+                _rejectedBlankLinesFromOpen = 0;
             }
             catch (Exception errror)
             {
@@ -7138,9 +8480,36 @@ namespace OsEngine.Market.Servers.Tester
 
         private void SendLogMessage(string message)
         {
-            if (LogMessageEvent != null)
+            try
             {
-                LogMessageEvent(message);
+                LogMessageEvent?.Invoke(message);
+            }
+            catch (Exception error)
+            {
+                ReportLogSubscriberFailure(error);
+            }
+        }
+
+        // One notice per instance: the channel must not flood while a subscriber keeps throwing.
+        private bool _logSubscriberFailureReported;
+
+        private void ReportLogSubscriberFailure(Exception error)
+        {
+            if (_logSubscriberFailureReported)
+            {
+                return;
+            }
+            _logSubscriberFailureReported = true;
+            string notice = OsLocalization.ConvertToLocString("Eng:A log message subscriber failed_Ru:Подписчик сообщений журнала завершился ошибкой_")
+                + " " + error.GetType().Name + " " + error.Message;
+            try
+            {
+                ServerMaster.SendNewLogMessage(notice, LogMessageType.Error);
+            }
+            catch (Exception channelError)
+            {
+                // Trace is the dead-channel sink. The notice already carries the root cause.
+                System.Diagnostics.Trace.WriteLine(notice + " " + channelError.GetType().Name);
             }
         }
 

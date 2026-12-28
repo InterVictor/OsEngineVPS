@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Threading;
 using OsEngine.Entity;
@@ -47,6 +48,9 @@ namespace OsEngine.Market.Servers.Optimizer
             CreatePortfolio(portfolioStratValue);
             NumberServer = num;
 
+            // BUG-0478: the list must exist before the worker thread can reach CheckOrders
+            OrdersActive = new List<Order>();
+
             Task.Run(WorkThreadArea);
 
             _candleManager = new CandleManager(this, StartProgram.IsOsOptimizer);
@@ -55,8 +59,6 @@ namespace OsEngine.Market.Servers.Optimizer
             _candleManager.TypeTesterData = dataStorage.TypeTesterData;
 
             _candleSeriesTesterActivate = new List<SecurityOptimizer>();
-
-            OrdersActive = new List<Order>();
         }
 
         private bool _dividendsIsOn;
@@ -105,6 +107,33 @@ namespace OsEngine.Market.Servers.Optimizer
         {
             // обозначаем рабочему потоку что надо за собой почистить
             _cleared = true;
+
+            // FEATURE-0089: разбудить припаркованный на паузе поток, чтобы он увидел
+            // _cleared и завершился штатно, а не простоял в WaitOne до конца процесса.
+            // После штатного cleanup поля уже null — будить некого, это не ошибка.
+            try
+            {
+                _manualReset?.Set();
+            }
+            catch (ObjectDisposedException)
+            {
+                // поток уже вышел — будить некого
+            }
+
+            // Watchdog снятого сервера больше не нужен; Dispose не ждёт колбэки и не бросает
+            try
+            {
+                Timer timer = Interlocked.Exchange(ref _watchdogTimer, null);
+
+                if (timer != null)
+                {
+                    timer.Dispose();
+                }
+            }
+            catch (Exception error)
+            {
+                SendLogMessage("TestingWatchdog: " + error, LogMessageType.Error);
+            }
         }
         private bool _cleared;
 
@@ -173,6 +202,13 @@ namespace OsEngine.Market.Servers.Optimizer
 
         public void TestingStart()
         {
+            // per-run state must not leak into a restarted run; strictly under the lock added by 0478,
+            // otherwise the Add-vs-iterate race returns. Silent: no NewOrderIncomeEvent for dropped orders.
+            lock (_ordersActiveLocker)
+            {
+                OrdersActive.Clear();
+            }
+
             _serverTime = DateTime.MinValue;
 
             _lastCheckSessionOrdersTime = DateTime.MinValue;
@@ -241,7 +277,15 @@ namespace OsEngine.Market.Servers.Optimizer
 
             _dataIsActive = false;
 
+            // mirror of TesterServer: reset the minute-boundary gate so a repeat run on this reused server is not suppressed
+            _timeLastEventNextMinute = DateTime.MinValue;
+
             _lastTimeStartTest = DateTime.Now;
+
+            // FEATURE-0089: новый прогон — сброс guard'ов, heartbeat и watchdog-таймер
+            ResetTestingEndGuard();
+            TouchTestProgress();
+            StartWatchdogTimer();
 
             _testerRegime = TesterRegime.Play;
             _manualReset.Set();
@@ -252,6 +296,263 @@ namespace OsEngine.Market.Servers.Optimizer
         public event Action TestingStartEvent;
 
         public event Action<int, TimeSpan> TestingEndEvent;
+
+        #region Hanged test watchdog (FEATURE-0089)
+
+        /// <summary>
+        /// Таймаут зависшего прогона, секунд (30/60/120 из настроек оптимизатора).
+        /// &lt;=0 — watchdog служебно выключен; OptimizerMaster пробрасывает настройку
+        /// в каждый сервер, поэтому не в конструкторе: N принадлежит оптимизатору.
+        /// </summary>
+        public int WatchdogTimeoutSeconds = 60;
+
+        private Timer _watchdogTimer;
+
+        private long _lastTestProgressUtcTicks;
+
+        private int _playIterations;
+
+        private int _testingEndRaised;
+
+        private int _hangedPhaseDone;
+
+        private int _hangedPhaseFailedAttempts;
+
+        private long _testEpoch;
+
+        /// <summary>
+        /// Точка прогресса прогона для watchdog. Virtual — чтобы тест-стенд считал
+        /// фактические точки; public — чтобы тест читал heartbeat без ожидания N секунд.
+        /// </summary>
+        public virtual void TouchTestProgress()
+        {
+            Interlocked.Exchange(ref _lastTestProgressUtcTicks, TestingWatchdog.UtcNowProvider().Ticks);
+        }
+
+        public DateTime LastTestProgressUtc
+        {
+            get { return new DateTime(Interlocked.Read(ref _lastTestProgressUtcTicks), DateTimeKind.Utc); }
+        }
+
+        public TesterRegime CurrentTesterRegime
+        {
+            get { return _testerRegime; }
+        }
+
+        /// <summary>
+        /// Завершение прогона ровно один раз за TestingStart: один Interlocked-guard на
+        /// подъём TestingEndEvent. Поздний естественный подъём после watchdog подавляется (AC5).
+        /// Public как тестовый seam; штатные пути вызывают только через этот метод.
+        /// </summary>
+        public void RaiseTestingEnd()
+        {
+            if (Interlocked.CompareExchange(ref _testingEndRaised, 1, 0) != 0)
+            {
+                return;
+            }
+
+            if (TestingEndEvent != null)
+            {
+                TestingEndEvent(NumberServer, DateTime.Now - _lastTimeStartTest);
+            }
+        }
+
+        /// <summary>
+        /// Сброс guard'ов однократности перед новым прогоном; вызывается из TestingStart.
+        /// </summary>
+        public void ResetTestingEndGuard()
+        {
+            Interlocked.Increment(ref _testEpoch);
+            Volatile.Write(ref _testingEndRaised, 0);
+            Volatile.Write(ref _hangedPhaseDone, 0);
+            Volatile.Write(ref _playIterations, 0);
+            Volatile.Write(ref _hangedPhaseFailedAttempts, 0);
+        }
+
+        /// <summary>
+        /// Принудительное завершение зависшего прогона: «Error-лог -&gt; Pause -&gt;
+        /// TestingEndEvent -&gt; минидамп» под одним Interlocked-guard (R2, R5).
+        /// Дамп — detached-задача после снятия: MiniDumpWriteDump суспендирует все
+        /// потоки и при зависшем локе сам может не завершиться (R5). true — фазу
+        /// выполнил этот вызов. Дальнейшее освобождение делает обработчик
+        /// TestingEndEvent (bot.Delete, ServerMaster.RemoveOptimizerServer -&gt; ClearDelete).
+        /// </summary>
+        public bool TryCompleteHangedTest()
+        {
+            return TryCompleteHangedTest(Volatile.Read(ref _testEpoch));
+        }
+
+        /// <summary>
+        /// То же для колбэка таймера: epoch — эпоха прогона на входе в колбэк.
+        /// Epoch разошёлся (в фазе стартовал новый прогон), event уже поднят или сервер
+        /// снят — фаза откатывается и старый колбэк не снимает чужой прогон (R4).
+        /// Сбой диагностики откатывает гейт для retry на следующем тике; после двух
+        /// сбоев фазы завершение идёт без диагностического лога (R3).
+        /// </summary>
+        public bool TryCompleteHangedTest(long epoch)
+        {
+            if (Interlocked.CompareExchange(ref _hangedPhaseDone, 1, 0) != 0)
+            {
+                return false;
+            }
+
+            if (Volatile.Read(ref _testEpoch) != epoch
+                || Volatile.Read(ref _testingEndRaised) != 0
+                || _cleared)
+            {
+                Volatile.Write(ref _hangedPhaseDone, 0);
+                return false;
+            }
+
+            if (Volatile.Read(ref _hangedPhaseFailedAttempts) < 2)
+            {
+                try
+                {
+                    int fired = TestingWatchdog.RegisterFire();
+
+                    DateTime timeEnd = DateTime.MinValue;
+
+                    if (_storages != null && _storages.Count > 0)
+                    {
+                        timeEnd = _storages[0].TimeEndAddDay;
+                    }
+
+                    using (Process process = Process.GetCurrentProcess())
+                    {
+                        SendLogMessage(TestingWatchdogDump.BuildDiagnostic(
+                                NumberServer,
+                                _testerRegime,
+                                TimeNow,
+                                timeEnd,
+                                (TestingWatchdog.UtcNowProvider() - LastTestProgressUtc).TotalSeconds,
+                                DateTime.Now - _lastTimeStartTest,
+                                process.Threads.Count,
+                                ThreadPool.ThreadCount,
+                                fired),
+                            LogMessageType.Error);
+                    }
+                }
+                catch (Exception error)
+                {
+                    // R3: фаза не «сгорает»: гейт откатан, следующий тик повторит;
+                    // после двух сбоев диагностика пропускается и завершение идёт безусловно
+                    Interlocked.Increment(ref _hangedPhaseFailedAttempts);
+                    Volatile.Write(ref _hangedPhaseDone, 0);
+                    // канал лога мог сломаться сам — повторная запись только in-proc, без броска
+                    try
+                    {
+                        SendLogMessage("TestingWatchdog: diagnostics failed, retry next tick: " + error,
+                            LogMessageType.Error);
+                    }
+                    catch (Exception)
+                    {
+                        // лог-подписчик бросает и здесь — watchdog живёт дальше, повторная запись бессмысленна
+                    }
+
+                    return false;
+                }
+            }
+
+            // Страховка (ОдФ): epoch мог разойтись во время диагностики — старый колбэк
+            // не имеет права снимать уже новый прогон
+            if (Volatile.Read(ref _testEpoch) != epoch)
+            {
+                Volatile.Write(ref _hangedPhaseDone, 0);
+                return false;
+            }
+
+            // Pause, а не NotActive: цикл WorkThreadArea при NotActive крутит busy-spin (AC9)
+            _testerRegime = TesterRegime.Pause;
+
+            RaiseTestingEnd();
+
+            // R5: дамп после снятия и вне фазы — сбой или подвисание дампа не задерживает
+            // снятие и освобождение робота; лог записи дампа тоже под guard'ом: бросок
+            // лог-подписчика не должен вывалиться неукроченным исключением на ThreadPool
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    string path = TestingWatchdogDump.TryWriteDump(NumberServer);
+
+                    try
+                    {
+                        if (path != null)
+                        {
+                            SendLogMessage("TestingWatchdog: dump written " + path, LogMessageType.System);
+                        }
+                        else
+                        {
+                            SendLogMessage("TestingWatchdog: dump failed, win32="
+                                + TestingWatchdogDump.LastWin32Error, LogMessageType.Error);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // результат дампа уже на диске; канал лога сломан — за борт колбэка не бросаем
+                    }
+                }
+                catch (Exception error)
+                {
+                    try
+                    {
+                        SendLogMessage("TestingWatchdog: " + error, LogMessageType.Error);
+                    }
+                    catch (Exception)
+                    {
+                        // лог-канал сломан и здесь — колбэк пула не обязан ронять процесс
+                    }
+                }
+            });
+
+            return true;
+        }
+
+        private void StartWatchdogTimer()
+        {
+            Timer old = Interlocked.Exchange(ref _watchdogTimer, null);
+
+            if (old != null)
+            {
+                old.Dispose();
+            }
+
+            _watchdogTimer = new Timer(WatchdogTimerCallback, null,
+                TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+        }
+
+        private void WatchdogTimerCallback(object state)
+        {
+            try
+            {
+                // epoch читаем до предиката: фаза сверит её с текущей (R4)
+                long epoch = Volatile.Read(ref _testEpoch);
+
+                if (TestingWatchdog.ShouldFire(_testerRegime,
+                        LastTestProgressUtc,
+                        TestingWatchdog.UtcNowProvider(),
+                        WatchdogTimeoutSeconds,
+                        Volatile.Read(ref _testingEndRaised) != 0,
+                        _cleared))
+                {
+                    TryCompleteHangedTest(epoch);
+                }
+            }
+            catch (Exception error)
+            {
+                // Фоновый entry point: ошибка watchdog идёт в лог, не глотаем
+                try
+                {
+                    SendLogMessage("TestingWatchdog: " + error, LogMessageType.Error);
+                }
+                catch (Exception)
+                {
+                    // лог-канал сломан — таймер не должен ронять процесс повторным броском
+                }
+            }
+        }
+
+        #endregion
 
         public event Action<int, int, int> TestingProgressChangeEvent;
 
@@ -385,6 +686,13 @@ namespace OsEngine.Market.Servers.Optimizer
                     if (_testerRegime == TesterRegime.Pause)
                     {
                         _manualReset.WaitOne();
+                        // R4: после реальной паузы heartbeat не должен выглядеть зависанием.
+                        // Только если прогон уже шёл: на старте поток проходит WaitOne
+                        // по сигналу конструктора и не должен затирать heartbeat тестовых часов
+                        if (Volatile.Read(ref _playIterations) > 0)
+                        {
+                            TouchTestProgress();
+                        }
                         continue;
                     }
 
@@ -395,11 +703,28 @@ namespace OsEngine.Market.Servers.Optimizer
                         CheckOrders();
                         CheckDividends(_serverTime);
                         CheckMarginAndTaxes(_serverTime);
+                        // Полная точка прогресса итерации для watchdog (P4)
+                        Interlocked.Increment(ref _playIterations);
+                        TouchTestProgress();
                     }
                 }
                 catch (Exception error)
                 {
                     SendLogMessage(error.ToString(), LogMessageType.Error);
+                    // Crash in test thread: report end once, otherwise OptimizerExecutor keeps the bot forever. Never while _cleared: the server is being torn down (phantom end).
+                    try
+                    {
+                        if (_testerRegime == TesterRegime.Play && !_cleared)
+                        {
+                            _testerRegime = TesterRegime.Pause;
+                            SendLogMessage(OsLocalization.ConvertToLocString("Eng:Test stopped. Critical error in test thread_Ru:Тест остановлен. Критическая ошибка в потоке теста_"), LogMessageType.Error);
+                            RaiseTestingEnd();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        SendLogMessage(ex.ToString(), LogMessageType.Error);
+                    }
                     Thread.Sleep(1000);
                 }
             }
@@ -431,10 +756,30 @@ namespace OsEngine.Market.Servers.Optimizer
             {
                 return;
             }
+
+            // FEATURE-0107: windowed tick storage is created fresh on every call (it holds its own file cursor),
+            // so repeated requests for the same key (security + timeframe + period) are dropped by key
+            // before the file is opened and counted
+
+            if (_storagePrime.RemoveTradesFromMemory == true)
+            {
+                DataStorage already = _storages.Find(s => s.TradeAccess != null &&
+                                                          s.Security.Name == security.Name &&
+                                                          s.TimeFrame == timeFrame &&
+                                                          s.TimeStart == timeStart &&
+                                                          s.TimeEnd == timeEnd);
+
+                if (already != null)
+                {
+                    return;
+                }
+            }
             
+            DataStorage newStorage = null;
+
             try
             {
-                DataStorage newStorage = _storagePrime.GetStorageToSecurity(security, timeFrame, timeStart, timeEnd);
+                newStorage = _storagePrime.GetStorageToSecurity(security, timeFrame, timeStart, timeEnd);
 
                 if (newStorage == null)
                 {
@@ -447,7 +792,12 @@ namespace OsEngine.Market.Servers.Optimizer
                     }
                 }
 
-                if (_storages.Find(s => s.Security.Name == newStorage.Security.Name &&
+                // FEATURE-0107: windowed storages carry no lists, so the reference match below would falsely
+                // unite them across different periods and leak the just-created file cursor on return.
+                // Windowed duplicates are caught by the key guard above, so they never reach this legacy match
+
+                if (newStorage.TradeAccess == null &&
+                    _storages.Find(s => s.Security.Name == newStorage.Security.Name &&
                                         s.Candles == newStorage.Candles &&
                                         s.TimeFrame == newStorage.TimeFrame &&
                                         s.Trades == newStorage.Trades &&
@@ -485,11 +835,13 @@ namespace OsEngine.Market.Servers.Optimizer
                 {
                     securityOpt.DataType = SecurityTesterDataType.Tick;
                     securityOpt.Trades = _storages[_storages.Count - 1].Trades;
+                    securityOpt.TradeAccess = _storages[_storages.Count - 1].TradeAccess;
                 }
                 else if (_storages[_storages.Count - 1].StorageType == TesterDataType.TickAllCandleState)
                 {
                     securityOpt.DataType = SecurityTesterDataType.Tick;
                     securityOpt.Trades = _storages[_storages.Count - 1].Trades;
+                    securityOpt.TradeAccess = _storages[_storages.Count - 1].TradeAccess;
                 }
                 else if (_storages[_storages.Count - 1].StorageType == TesterDataType.MarketDepthOnlyReadyCandle)
                 {
@@ -509,12 +861,30 @@ namespace OsEngine.Market.Servers.Optimizer
             catch(Exception error)
             {
                 SendLogMessage(error.ToString(),LogMessageType.Error);
+
+                // FEATURE-0107: never leave a half-initialized storage with a disposed access in the list,
+                // the key guard would hand it out as healthy; then release the file if no SecurityOptimizer took it over
+
+                if (newStorage != null)
+                {
+                    _storages.Remove(newStorage);
+
+                    if (newStorage.TradeAccess != null &&
+                        _candleSeriesTesterActivate.Find(s => s.TradeAccess == newStorage.TradeAccess) == null)
+                    {
+                        newStorage.TradeAccess.Dispose();
+                    }
+                }
             }
         }
 
         public DateTime TimeNow;
 
-        private void LoadNextData()
+        /// <summary>
+        /// Загрузка следующего шага данных. Public как тестовый seam (юниты H03/P7);
+        /// штатно вызывается только из WorkThreadArea.
+        /// </summary>
+        public void LoadNextData()
         {
             for (int i = 0; i < _storages.Count; i++)
             {
@@ -523,12 +893,7 @@ namespace OsEngine.Market.Servers.Optimizer
                     _testerRegime = TesterRegime.Pause;
 
                     SendLogMessage(OsLocalization.Market.Message37, LogMessageType.System);
-                    if (TestingEndEvent != null)
-                    {
-                        TimeSpan testLiveTime = DateTime.Now - _lastTimeStartTest;
-
-                        TestingEndEvent(NumberServer, testLiveTime);
-                    }
+                    RaiseTestingEnd();
                     return;
                 }
             }
@@ -540,12 +905,7 @@ namespace OsEngine.Market.Servers.Optimizer
 
                 SendLogMessage(OsLocalization.Market.Message38,
                     LogMessageType.System);
-                if (TestingEndEvent != null)
-                {
-                    TimeSpan testLiveTime = DateTime.Now - _lastTimeStartTest;
-
-                    TestingEndEvent(NumberServer, testLiveTime);
-                }
+                RaiseTestingEnd();
                 return;
             }
 
@@ -573,6 +933,9 @@ namespace OsEngine.Market.Servers.Optimizer
                     continue;
                 }
                 _candleSeriesTesterActivate[i].Load(TimeNow);
+                // Heartbeat на каждом инструменте: легитимно долгая итерация
+                // из нескольких инструментов не накапливает бездействие (P7)
+                TouchTestProgress();
             }
 
             if (EndNextMinuteWithCandlesEvent != null
@@ -581,17 +944,44 @@ namespace OsEngine.Market.Servers.Optimizer
             {
                 EndNextMinuteWithCandlesEvent();
             }
+
+            // Sub-minute regimes (ticks, market depth, sub-minute candles): the old candle gate never fires there — no candle pipeline (ticks, depth) or candles built sub-minute so _timeLastCandle never matches the minute boundary. Raise the event once at each minute boundary; readiness criterion is delivered data. FiveMinute is excluded — it goes through the candle gate above.
+            if (EndNextMinuteWithCandlesEvent != null
+                && _timeAddType != TimeAddInTestType.Minute
+                && _timeAddType != TimeAddInTestType.FiveMinute
+                && _dataIsActive)
+            {
+                DateTime minuteNow = new DateTime(TimeNow.Year, TimeNow.Month, TimeNow.Day, TimeNow.Hour, TimeNow.Minute, 0);
+                if (minuteNow > _timeLastEventNextMinute)
+                {
+                    _timeLastEventNextMinute = minuteNow;
+                    EndNextMinuteWithCandlesEvent();
+                }
+            }
         }
 
         public event Action EndNextMinuteWithCandlesEvent;
 
         private DateTime _timeLastCandle;
 
+        private DateTime _timeLastEventNextMinute;
+
         #endregion
 
         #region Orders 1. Check order execution
 
         private void CheckOrders()
+        {
+            // BUG-0478: worker-thread side of the OrdersActive contract. Re-entrancy is required:
+            // on day rollover CheckRejectOrdersOnClearing calls CancelOnBoardOrder, which takes
+            // the same locker.
+            lock (_ordersActiveLocker)
+            {
+                CheckOrdersLocked();
+            }
+        }
+
+        private void CheckOrdersLocked()
         {
             if (OrdersActive.Count == 0)
             {
@@ -629,7 +1019,8 @@ namespace OsEngine.Market.Servers.Optimizer
                 { // running on candles / прогон на свечках
                     Candle lastCandle = security.LastCandle;
 
-                    if (order.Price == 0)
+                    // no candle of this series arrived yet: leave price unfilled, execution takes it from the first candle
+                    if (order.Price == 0 && lastCandle != null)
                     {
                         order.Price = lastCandle.Open;
                     }
@@ -652,6 +1043,8 @@ namespace OsEngine.Market.Servers.Optimizer
             }
         }
 
+        // BUG-0478: mutates OrdersActive. Every call path (CheckOrders, worker loop and the
+        // submission stop-fire) holds _ordersActiveLocker. New callers must lock around this call.
         private bool CheckOrdersInCandleTest(Order order, Candle lastCandle)
         {
             decimal minPrice = decimal.MaxValue;
@@ -676,6 +1069,12 @@ namespace OsEngine.Market.Servers.Optimizer
 
             if (order.IsStopOrProfit)
             {
+                if (lastCandle == null)
+                {
+                    // stop cannot trigger on a series without a single candle: silently wait for the first one
+                    return false;
+                }
+
                 int slippage = 0;
 
                 if (_slippageToStopOrder > 0)
@@ -885,6 +1284,8 @@ namespace OsEngine.Market.Servers.Optimizer
             return false;
         }
 
+        // BUG-0478: mutates OrdersActive. Every call path (CheckOrders, worker loop and the
+        // submission stop-fire) holds _ordersActiveLocker. New callers must lock around this call.
         private bool CheckOrdersInTickTest(Order order, Trade lastTrade, bool firstTime, bool isNewDay)
         {
             SecurityOptimizer security = _candleSeriesTesterActivate.Find(s => s.Security.Name == order.SecurityNameCode);
@@ -1080,10 +1481,18 @@ namespace OsEngine.Market.Servers.Optimizer
             return false;
         }
 
+        // BUG-0478: mutates OrdersActive. Every call path (CheckOrders, worker loop and the
+        // submission stop-fire) holds _ordersActiveLocker. New callers must lock around this call.
         private bool CheckOrdersInMarketDepthTest(Order order, MarketDepth lastMarketDepth)
         {
             if (lastMarketDepth == null)
             {
+                return false;
+            }
+            if ((lastMarketDepth.Asks == null || (lastMarketDepth.Asks != null && lastMarketDepth.Asks.Count == 0)) ||
+                 (lastMarketDepth.Bids == null || (lastMarketDepth.Bids != null && lastMarketDepth.Bids.Count == 0)))
+            {
+                // BUG-0479: empty book side (limit up/down, auction) — silent wait, port of TesterServer.cs:1946 gate
                 return false;
             }
             decimal sellBestPrice = lastMarketDepth.Asks[0].Price.ToDecimal();
@@ -1323,6 +1732,11 @@ namespace OsEngine.Market.Servers.Optimizer
 
         private List<Order> OrdersActive;
 
+        // BUG-0478: OrdersActive is shared between the test worker thread (CheckOrders, day-rollover
+        // cancel storm) and foreign caller threads (ExecuteOrder / CancelOrder from non-gated user
+        // strategy threads). Every access must hold this locker; Monitor is re-entrant by design.
+        private object _ordersActiveLocker = new object();
+
         private int _iteratorNumbersOrders;
 
         private int _iteratorNumbersMyTrades;
@@ -1339,66 +1753,73 @@ namespace OsEngine.Market.Servers.Optimizer
                 return;
             }
 
-            if (OrdersActive.Count != 0)
+            Order orderOnBoard;
+
+            // BUG-0478: single lock region from the duplicate check through OrdersActive.Add, so
+            // that the check -> Add window cannot be entered by a foreign thread with same NumberUser
+            lock (_ordersActiveLocker)
             {
-                for (int i = 0; i < OrdersActive.Count; i++)
+                if (OrdersActive.Count != 0)
                 {
-                    if (OrdersActive[i].NumberUser == order.NumberUser)
+                    for (int i = 0; i < OrdersActive.Count; i++)
                     {
-                        SendLogMessage(OsLocalization.Market.Message39, LogMessageType.Error);
-                        FailedOperationOrder(order);
-                        return;
+                        if (OrdersActive[i].NumberUser == order.NumberUser)
+                        {
+                            SendLogMessage(OsLocalization.Market.Message39, LogMessageType.Error);
+                            FailedOperationOrder(order);
+                            return;
+                        }
                     }
                 }
+
+                if (ServerStatus == ServerConnectStatus.Disconnect)
+                {
+                    SendLogMessage(OsLocalization.Market.Message40, LogMessageType.Error);
+                    FailedOperationOrder(order);
+                    return;
+                }
+
+                if (order.Volume <= 0)
+                {
+                    SendLogMessage(OsLocalization.Market.Message42 + order.Volume, LogMessageType.Error);
+                    FailedOperationOrder(order);
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(order.PortfolioNumber))
+                {
+                    SendLogMessage(OsLocalization.Market.Message43, LogMessageType.Error);
+                    FailedOperationOrder(order);
+                    return;
+                }
+
+                if (string.IsNullOrWhiteSpace(order.SecurityNameCode))
+                {
+                    SendLogMessage(OsLocalization.Market.Message44, LogMessageType.Error);
+                    FailedOperationOrder(order);
+                    return;
+                }
+
+                orderOnBoard = new Order();
+                orderOnBoard.NumberMarket = _iteratorNumbersOrders++.ToString();
+                orderOnBoard.NumberUser = order.NumberUser;
+                orderOnBoard.PortfolioNumber = order.PortfolioNumber;
+                orderOnBoard.Price = order.Price;
+                orderOnBoard.SecurityNameCode = order.SecurityNameCode;
+                orderOnBoard.Side = order.Side;
+                orderOnBoard.State = OrderStateType.Active;
+                orderOnBoard.TimeCallBack = ServerTime;
+                orderOnBoard.TimeCreate = ServerTime;
+                orderOnBoard.TypeOrder = order.TypeOrder;
+                orderOnBoard.Volume = order.Volume;
+                orderOnBoard.Comment = order.Comment;
+                orderOnBoard.LifeTime = order.LifeTime;
+                orderOnBoard.IsStopOrProfit = order.IsStopOrProfit;
+                orderOnBoard.TimeFrameInTester = order.TimeFrameInTester;
+                orderOnBoard.OrderTypeTime = order.OrderTypeTime;
+
+                OrdersActive.Add(orderOnBoard);
             }
-
-            if (ServerStatus == ServerConnectStatus.Disconnect)
-            {
-                SendLogMessage(OsLocalization.Market.Message40, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            if (order.Volume <= 0)
-            {
-                SendLogMessage(OsLocalization.Market.Message42 + order.Volume, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(order.PortfolioNumber))
-            {
-                SendLogMessage(OsLocalization.Market.Message43, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(order.SecurityNameCode))
-            {
-                SendLogMessage(OsLocalization.Market.Message44, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            Order orderOnBoard = new Order();
-            orderOnBoard.NumberMarket = _iteratorNumbersOrders++.ToString();
-            orderOnBoard.NumberUser = order.NumberUser;
-            orderOnBoard.PortfolioNumber = order.PortfolioNumber;
-            orderOnBoard.Price = order.Price;
-            orderOnBoard.SecurityNameCode = order.SecurityNameCode;
-            orderOnBoard.Side = order.Side;
-            orderOnBoard.State = OrderStateType.Active;
-            orderOnBoard.TimeCallBack = ServerTime;
-            orderOnBoard.TimeCreate = ServerTime;
-            orderOnBoard.TypeOrder = order.TypeOrder;
-            orderOnBoard.Volume = order.Volume;
-            orderOnBoard.Comment = order.Comment;
-            orderOnBoard.LifeTime = order.LifeTime;
-            orderOnBoard.IsStopOrProfit = order.IsStopOrProfit;
-            orderOnBoard.TimeFrameInTester = order.TimeFrameInTester;
-            orderOnBoard.OrderTypeTime = order.OrderTypeTime;
-
-            OrdersActive.Add(orderOnBoard);
 
             if (NewOrderIncomeEvent != null)
             {
@@ -1414,11 +1835,32 @@ namespace OsEngine.Market.Servers.Optimizer
 
                 SecurityOptimizer security = GetMySecurity(order);
 
-                if (security.DataType == SecurityTesterDataType.Candle)
-                { // testing with using candles / прогон на свечках
-                    if (CheckOrdersInCandleTest(orderOnBoard, security.LastCandle))
+                // BUG-0475: no data series for this stop. CheckOrders skips null security forever
+                // (:981), so the stop would stay a phantom Active on the board. Veto here: Fail is
+                // terminal for the bot, same rejection path as the ExecuteOrder preamble (:1705-:1752).
+                if (security == null)
+                {
+                    SendLogMessage("Stop order rejected. No test data series for security " + order.SecurityNameCode, LogMessageType.Error);
+                    lock (_ordersActiveLocker)
                     {
                         OrdersActive.Remove(orderOnBoard);
+                    }
+                    FailedOperationOrder(order);
+                    return;
+                }
+                if (security.DataType == SecurityTesterDataType.Candle)
+                { // testing with using candles / прогон на свечках
+                    // BUG-0478: the candle-test scans and mutates OrdersActive. Keep test + removal
+                    // atomic against foreign-thread Execute/Cancel
+                    bool executedOnSubmission;
+                    lock (_ordersActiveLocker)
+                    {
+                        executedOnSubmission = CheckOrdersInCandleTest(orderOnBoard, security.LastCandle);
+
+                        if (executedOnSubmission)
+                        {
+                            OrdersActive.Remove(orderOnBoard);
+                        }
                     }
                 }
             }
@@ -1501,30 +1943,36 @@ namespace OsEngine.Market.Servers.Optimizer
         {
             Order orderToClose = null;
 
-            if (OrdersActive.Count != 0)
+            // BUG-0478: lookup + removal atomic against the worker thread (see _ordersActiveLocker)
+            lock (_ordersActiveLocker)
             {
+                if (OrdersActive.Count != 0)
+                {
+                    for (int i = 0; i < OrdersActive.Count; i++)
+                    {
+                        if (OrdersActive[i].NumberUser == order.NumberUser)
+                        {
+                            orderToClose = OrdersActive[i];
+                            // BUG-0478: first match wins, same idiom as the remove loop below
+                            break;
+                        }
+                    }
+                }
+
+                if (orderToClose == null)
+                {
+                    SendLogMessage(OsLocalization.Market.Message46, LogMessageType.Error);
+                    FailedOperationOrder(order);
+                    return;
+                }
+
                 for (int i = 0; i < OrdersActive.Count; i++)
                 {
                     if (OrdersActive[i].NumberUser == order.NumberUser)
                     {
-                        orderToClose = OrdersActive[i];
+                        OrdersActive.RemoveAt(i);
+                        break;
                     }
-                }
-            }
-
-            if (orderToClose == null)
-            {
-                SendLogMessage(OsLocalization.Market.Message46, LogMessageType.Error);
-                FailedOperationOrder(order);
-                return;
-            }
-
-            for (int i = 0; i < OrdersActive.Count; i++)
-            {
-                if (OrdersActive[i].NumberUser == order.NumberUser)
-                {
-                    OrdersActive.RemoveAt(i);
-                    break;
                 }
             }
 
@@ -1882,6 +2330,15 @@ namespace OsEngine.Market.Servers.Optimizer
         #region Subscribe securities to robots
 
         private List<SecurityOptimizer> _candleSeriesTesterActivate;
+
+        /// <summary>
+        /// Активные серии прогона. Getter как тестовый seam (юнит H03 добавляет серии);
+        /// свойства не вводит — список мутируется штатными путями этого класса.
+        /// </summary>
+        public List<SecurityOptimizer> CandleSeriesTesterActivate
+        {
+            get { return _candleSeriesTesterActivate; }
+        }
 
         private CandleManager _candleManager;
 
@@ -2536,6 +2993,12 @@ namespace OsEngine.Market.Servers.Optimizer
                 Portfolio portfolio = tab.Portfolio;
                 BotManualControl manualPositionSupport = tab.ManualPositionSupport;
                 Journal.Journal journal = tab.GetJournal();
+                // Tab deleted in parallel: the gate stands above CreatePosition to leave no half-made dividend position
+                if (journal == null)
+                {
+                    SendLogMessage($"CreateDividendPosition for {position.SecurityName}: journal is deleted. Dividend skipped", LogMessageType.Error);
+                    return;
+                }
 
                 PositionCreator dealCreator = new PositionCreator();
                 OrderTypeTime orderTypeTime = manualPositionSupport.OrderTypeTime;
@@ -3020,6 +3483,12 @@ namespace OsEngine.Market.Servers.Optimizer
                 Portfolio portfolio = tab.Portfolio;
                 BotManualControl manualPositionSupport = tab.ManualPositionSupport;
                 Journal.Journal journal = tab.GetJournal();
+                // Tab deleted in parallel: the gate stands above CreatePosition to leave no half-made charge position
+                if (journal == null)
+                {
+                    SendLogMessage("CreateChargePosition: journal is deleted. Charge skipped", LogMessageType.Error);
+                    return;
+                }
 
                 PositionCreator dealCreator = new PositionCreator();
 
@@ -3075,10 +3544,7 @@ namespace OsEngine.Market.Servers.Optimizer
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
-            {
-                LogMessageEvent(message, type);
-            }
+            LogMessageEvent?.Invoke(message, type);
         }
 
         private Log _logMaster;
@@ -3156,6 +3622,13 @@ namespace OsEngine.Market.Servers.Optimizer
                 _lastCandleIndex = 0;
                 _lastMarketDepthIndex = 0;
                 Candles = null;
+
+                if (TradeAccess != null)
+                {
+                    TradeAccess.Dispose();
+                    TradeAccess = null;
+                }
+
                 Trades = null;
                 LastTradeSeries = null;
                 MarketDepths = null;
@@ -3389,6 +3862,35 @@ namespace OsEngine.Market.Servers.Optimizer
 
         public List<Trade> Trades;
 
+        /// <summary>FEATURE-0107. Windowed tick access when RemoveTradesFromMemory is on; Trades is used otherwise.</summary>
+        public ITradeAccess TradeAccess;
+
+        private int TickCount
+        {
+            get
+            {
+                if (TradeAccess != null)
+                {
+                    return TradeAccess.Count;
+                }
+                if (Trades != null)
+                {
+                    return Trades.Count;
+                }
+                return 0;
+            }
+        }
+
+        private Trade TickAt(int index)
+        {
+            if (TradeAccess != null)
+            {
+                TradeAccess.EnsureLoaded(index);
+                return TradeAccess.At(index);
+            }
+            return Trades[index];
+        }
+
         public Trade LastTrade;
 
         private int _lastTradeIndexInArray;
@@ -3409,13 +3911,15 @@ namespace OsEngine.Market.Servers.Optimizer
                 return;
             }
 
+            // срез миллисекунд и выдача <= now — формула тестера (SecurityTester.CheckTrades):
+            // тик с ms и out-of-order иначе молча теряется, now всегда целая секунда
             if (LastTrade != null &&
-                LastTrade.Time > now)
+                LastTrade.Time.AddMilliseconds(-LastTrade.Time.Millisecond) > now)
             {
                 return;
             }
 
-            if (_lastTradeIndexInArray >= Trades.Count)
+            if (_lastTradeIndexInArray >= TickCount)
             {
                 return;
             }
@@ -3424,11 +3928,11 @@ namespace OsEngine.Market.Servers.Optimizer
 
             if (LastTrade == null)
             {
-                LastTrade = Trades[_lastTradeIndexInArray];
+                LastTrade = TickAt(_lastTradeIndexInArray);
                 _lastTradeIndexInArray++;
             }
 
-            if (LastTrade.Time > now)
+            if (LastTrade.Time.AddMilliseconds(-LastTrade.Time.Millisecond) > now)
             {
                 return;
             }
@@ -3438,17 +3942,17 @@ namespace OsEngine.Market.Servers.Optimizer
             List<Trade> lastTradesSeries = new List<Trade>();
 
             if(LastTrade != null 
-                && LastTrade.Time == now)
+                && LastTrade.Time.AddMilliseconds(-LastTrade.Time.Millisecond) <= now)
             {
                 lastTradesSeries.Add(LastTrade);
             }
 
-            while (_lastTradeIndexInArray < Trades.Count)
+            while (_lastTradeIndexInArray < TickCount)
             {
-                Trade tradeN = Trades[_lastTradeIndexInArray];
+                Trade tradeN = TickAt(_lastTradeIndexInArray);
                 _lastTradeIndexInArray++;
 
-                if (tradeN.Time == now)
+                if (tradeN.Time.AddMilliseconds(-tradeN.Time.Millisecond) <= now)
                 {
                     lastTradesSeries.Add(tradeN);
                 }
@@ -3477,12 +3981,19 @@ namespace OsEngine.Market.Servers.Optimizer
                 List<Trade> trades = new List<Trade>() { lastTradesSeries[i] };
                 LastTradeSeries = trades;
                 NeedToCheckOrders();
-                NewTradesEvent(trades, _lastTradeIndexInArray, Trades.Count);
+                NewTradesEvent(trades, _lastTradeIndexInArray, TickCount);
             }
 
             if (lastTradesSeries.Count > 0)
             {
                 LastTradeTime = lastTradesSeries[^1].Time;
+            }
+
+            // FEATURE-0107: everything before the next unread tick is already dispatched, release it
+
+            if (TradeAccess != null)
+            {
+                TradeAccess.TrimBefore(_lastTradeIndexInArray);
             }
         }
 
@@ -3548,10 +4059,7 @@ namespace OsEngine.Market.Servers.Optimizer
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
-            {
-                LogMessageEvent(message, type);
-            }
+            LogMessageEvent?.Invoke(message, type);
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

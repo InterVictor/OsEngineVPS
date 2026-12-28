@@ -518,7 +518,7 @@ namespace OsEngine.Market
         /// <summary>
         /// multi-thread locker to portfolios
         /// </summary>
-        private string _lockerPortfolio = "portfolio_locker";
+        private readonly object _lockerPortfolio = new object();
 
         /// <summary>
         /// portfolios changed in the server
@@ -896,13 +896,14 @@ namespace OsEngine.Market
         /// </summary>
         private void SendNewLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler != null)
             {
-                LogMessageEvent(message, type);
+                handler(message, type);
             }
             else if (type == LogMessageType.Error)
             { // if nobody is substribed to us and there is a log error / если на нас никто не подписан и в логе ошибка
-                MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 

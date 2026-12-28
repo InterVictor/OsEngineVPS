@@ -124,11 +124,20 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 IRestResponse responseMessage = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("Connect error. Url: " + requestRest.Resource + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode != HttpStatusCode.OK)
                 {
                     SendLogMessage($"The server is not available. No internet", LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
                 else
                 {
@@ -143,7 +152,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                         SendLogMessage(exception.ToString(), LogMessageType.Error);
                         SendLogMessage("The connection cannot be opened. BingXFutures. Error Request", LogMessageType.Error);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
             }
@@ -179,7 +188,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -211,6 +220,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                 request.AddHeader("X-BX-APIKEY", _publicKey);
 
                 IRestResponse json = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("SetPositionMode error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
@@ -262,6 +280,11 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
         //private RateGate _generalRateGate2 = new RateGate(1, TimeSpan.FromMilliseconds(110));
 
         //private RateGate _generalRateGate3 = new RateGate(2, TimeSpan.FromMilliseconds(110));
+
+        // Candle HTTP and retry-delay seams for unit tests; null keeps the production path.
+        private Func<string, string, string, IRestResponse> _candleHttpGetOverride;
+
+        private Action<int> _candleRetryDelayOverride;
 
         private RateGate _generalRateGate1 = new RateGate(10, TimeSpan.FromSeconds(1));
 
@@ -320,6 +343,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                 request.AddHeader("X-BX-APIKEY", _publicKey);
 
                 IRestResponse json = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("GetSecurities error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
@@ -388,7 +420,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                 }
             }
 
-            SecurityEvent(securities);
+            SecurityEvent?.Invoke(securities);
         }
 
         public event Action<List<Security>> SecurityEvent;
@@ -451,7 +483,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
             Portfolios.Add(portfolioInitial);
 
-            PortfolioEvent(Portfolios);
+            PortfolioEvent?.Invoke(Portfolios);
         }
 
         private RateGate _positionsRateGate = new RateGate(1, TimeSpan.FromMilliseconds(250));
@@ -480,6 +512,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                 request.AddHeader("X-BX-APIKEY", _publicKey);
 
                 IRestResponse json = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("CreateQueryPositions error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
@@ -539,7 +580,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                             }
                         }
 
-                        PortfolioEvent(Portfolios);
+                        PortfolioEvent?.Invoke(Portfolios);
                     }
                     else
                     {
@@ -592,6 +633,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 IRestResponse json = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("CreateQueryPortfolio error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseFuturesBingXMessage<Balance> response = JsonConvert.DeserializeObject<ResponseFuturesBingXMessage<Balance>>(json.Content);
@@ -632,7 +682,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                             portfolio.ValueCurrent = 1;
                         }
 
-                        PortfolioEvent(Portfolios);
+                        PortfolioEvent?.Invoke(Portfolios);
                     }
                     else
                     {
@@ -679,66 +729,114 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
             try
             {
                 string endPoint = "/openApi/swap/v3/quote/klines";
-                string timeStamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
 
-                string parameters = "";
-                if (fromTimeStamp != 0 && toTimeStamp != 0)
+                // BingX returns body code 100410 sporadically, not as a deterministic rate verdict.
+                int[] retryDelaysMs = new int[] { 15000, 45000 };
+                Random jitter = new Random();
+
+                for (int attempt = 0; ; attempt++)
                 {
-                    parameters = $"symbol={nameSec}&interval={tameFrame}&startTime={fromTimeStamp}&endTime={toTimeStamp}&limit={limit}&timestamp={timeStamp}";
-                }
-                else
-                {
-                    parameters = $"symbol={nameSec}&interval={tameFrame}&limit={limit}&timestamp={timeStamp}";
-                }
+                    string timeStamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
 
-                string sign = CalculateHmacSha256(parameters);
-                string requestUri = $"{endPoint}?{parameters}"; // &signature={sign}
-
-                RestClient client = new RestClient(_baseUrl);
-
-                if (_myProxy != null)
-                {
-                    client.Proxy = _myProxy;
-                }
-
-                RestRequest request = new RestRequest(requestUri, Method.GET);
-
-                request.AddParameter("timestamp", timeStamp);
-                request.AddParameter("signature", sign);
-                request.AddHeader("X-BX-APIKEY", _publicKey);
-
-                IRestResponse responseMessage = client.Execute(request);
-
-                if (responseMessage.StatusCode == HttpStatusCode.OK)
-                {
-                    try
+                    string parameters = "";
+                    if (fromTimeStamp != 0 && toTimeStamp != 0)
                     {
-                        ResponseFuturesBingX<CandlestickChartDataFutures> response =
-                            JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseFuturesBingX<CandlestickChartDataFutures>());
+                        parameters = $"symbol={nameSec}&interval={tameFrame}&startTime={fromTimeStamp}&endTime={toTimeStamp}&limit={limit}&timestamp={timeStamp}";
+                    }
+                    else
+                    {
+                        parameters = $"symbol={nameSec}&interval={tameFrame}&limit={limit}&timestamp={timeStamp}";
+                    }
 
-                        // if the start and end date of the candles is incorrect, the exchange sends one last candle instead of an error
-                        if (response.code == "0" && response.data.Count != 1)
+                    string sign = CalculateHmacSha256(parameters);
+                    string requestUri = $"{endPoint}?{parameters}"; // &signature={sign}
+
+                    IRestResponse responseMessage;
+                    if (_candleHttpGetOverride != null)
+                    {
+                        responseMessage = _candleHttpGetOverride(requestUri, timeStamp, sign);
+                    }
+                    else
+                    {
+                        RestClient client = new RestClient(_baseUrl);
+
+                        if (_myProxy != null)
                         {
-                            return ConvertCandles(response.data);
+                            client.Proxy = _myProxy;
                         }
-                        else if (response.data.Count == 1)
+
+                        RestRequest request = new RestRequest(requestUri, Method.GET);
+
+                        request.AddParameter("timestamp", timeStamp);
+                        request.AddParameter("signature", sign);
+                        request.AddHeader("X-BX-APIKEY", _publicKey);
+
+                        responseMessage = client.Execute(request);
+                    }
+
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                    {
+                        SendLogMessage("RequestCandleHistory error. Url: " + requestUri + ". ResponseStatus: "
+                            + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                            + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                            LogMessageType.Error);
+                        return null;
+                    }
+
+                    // A 100410 body can arrive without data, so the code check runs before any parsing.
+                    // BingX sends the code unquoted on quote/klines and quoted elsewhere: accept both forms.
+                    if (responseMessage.StatusCode == HttpStatusCode.OK && responseMessage.Content != null
+                        && (responseMessage.Content.Contains("\"code\":100410,") || responseMessage.Content.Contains("\"code\":100410}")
+                            || responseMessage.Content.Contains("\"code\":\"100410\"")))
+                    {
+                        if (attempt < retryDelaysMs.Length)
                         {
-                            return null;
-                        }
-                        else
-                        {
-                            SendLogMessage($"RequestCandleHistory> Error: code {response.code}", LogMessageType.Error);
+                            int delayMs = retryDelaysMs[attempt] + jitter.Next(-5000, 5001);
+                            SendLogMessage($"Eng:RequestCandleHistory FREQUENCY_LIMIT, retry {attempt + 1} after {delayMs / 1000}s" +
+                                $"_Ru:RequestCandleHistory FREQUENCY_LIMIT 100410, повтор {attempt + 1} через {delayMs / 1000} сек_", LogMessageType.System);
+                            if (_candleRetryDelayOverride != null)
+                            {
+                                _candleRetryDelayOverride(delayMs);
+                            }
+                            else
+                            {
+                                Thread.Sleep(delayMs);
+                            }
+                            continue;
                         }
                     }
-                    catch
+
+                    if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
-                        JsonErrorResponse responseError = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new JsonErrorResponse());
-                        SendLogMessage($"RequestCandleHistory> Http State Code: {responseError.code} - message: {responseError.msg}", LogMessageType.Error);
+                        try
+                        {
+                            ResponseFuturesBingX<CandlestickChartDataFutures> response =
+                                JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseFuturesBingX<CandlestickChartDataFutures>());
+
+                            // Code "0" is data at any count: a narrow window legitimately holds one candle
+                            if (response.code == "0")
+                            {
+                                return ConvertCandles(response.data);
+                            }
+                            else
+                            {
+                                SendLogMessage($"RequestCandleHistory> Error: code {response.code}", LogMessageType.Error);
+                            }
+                        }
+                        catch
+                        {
+                            JsonErrorResponse responseError = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new JsonErrorResponse());
+                            SendLogMessage($"RequestCandleHistory> Http State Code: {responseError.code} - message: {responseError.msg}", LogMessageType.Error);
+                        }
                     }
-                }
-                else
-                {
-                    SendLogMessage($"RequestCandleHistory> Http State Code: {responseMessage.StatusCode} - {responseMessage.Content}", LogMessageType.Error);
+                    else
+                    {
+                        // Numeric status is logged because enum names hide 429 and 418 from the measurement.
+                        SendLogMessage($"RequestCandleHistory> Http State Code: {responseMessage.StatusCode} ({(int)responseMessage.StatusCode}) - {responseMessage.Content}", LogMessageType.Error);
+                    }
+
+                    break;
                 }
             }
             catch (Exception exception)
@@ -827,7 +925,10 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
             string interval = GetInterval(timeFrameBuilder.TimeFrameTimeSpan);
 
             DateTime startTimeData = startTime;
-            DateTime partEndTime = startTimeData.AddMinutes(timeFrameBuilder.TimeFrameTimeSpan.TotalMinutes * 1200);
+            // The loop clock is pinned per iteration; a moving UtcNow spins forever on a future endTime
+            DateTime utcNowBound = DateTime.UtcNow;
+            DateTime partEndTime = GetPartEndTime(startTimeData, timeFrameBuilder, endTime, utcNowBound);
+            bool caughtUpWithNow = false;
 
             do
             {
@@ -838,7 +939,17 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 candles = RequestCandleHistory(security.Name, interval, 1200, from, to); // maximum 1440 candles
 
-                if (candles == null || candles.Count == 0)
+                // A failed request must reach the caller as null; a legit empty BingX window is code 0 with an empty data array.
+                if (candles == null)
+                {
+                    if (allCandles.Count == 0)
+                    {
+                        return null;
+                    }
+                    break;
+                }
+
+                if (candles.Count == 0)
                 {
                     break;
                 }
@@ -866,22 +977,39 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 allCandles.AddRange(candles);
 
-                startTimeData = partEndTime;
-                partEndTime = startTimeData.AddMinutes(timeFrameBuilder.TimeFrameTimeSpan.TotalMinutes * 1200);
+                caughtUpWithNow = partEndTime >= utcNowBound;
 
-                if (startTimeData >= DateTime.UtcNow)
+                startTimeData = partEndTime;
+                utcNowBound = DateTime.UtcNow;
+                partEndTime = GetPartEndTime(startTimeData, timeFrameBuilder, endTime, utcNowBound);
+
+                // The window reached now or endTime; further requests fetch only the not-yet-formed tail
+                if (startTimeData >= endTime || caughtUpWithNow)
                 {
                     break;
-                }
-
-                if (partEndTime > DateTime.UtcNow)
-                {
-                    partEndTime = DateTime.UtcNow;
                 }
             }
             while (true);
 
             return allCandles;
+        }
+
+        private DateTime GetPartEndTime(DateTime startTimeData, TimeFrameBuilder timeFrameBuilder, DateTime endTime, DateTime utcNow)
+        {
+            // Out-of-range windows draw undocumented exchange answers, indistinguishable from real data
+            DateTime partEndTime = startTimeData.AddMinutes(timeFrameBuilder.TimeFrameTimeSpan.TotalMinutes * 1200);
+
+            if (partEndTime > endTime)
+            {
+                partEndTime = endTime;
+            }
+
+            if (partEndTime > utcNow)
+            {
+                partEndTime = utcNow;
+            }
+
+            return partEndTime;
         }
 
         private bool CheckTime(DateTime startTime, DateTime endTime, DateTime actualTime)
@@ -1049,7 +1177,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
             }
         }
 
-        private string _socketActivateLocker = "socketActivateLocker";
+        private readonly object _socketActivateLocker = new object();
 
         private void CheckSocketsActivate()
         {
@@ -1086,7 +1214,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                     if (ServerStatus != ServerConnectStatus.Connect)
                     {
                         ServerStatus = ServerConnectStatus.Connect;
-                        ConnectEvent();
+                        ConnectEvent?.Invoke();
 
                         SetPositionMode();
                     }
@@ -1380,6 +1508,8 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                     {
                         _webSocketPublic.Add(socket);
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(socket); }
                 }
 
                 if (_webSocketPublic.Count == 0)
@@ -1414,6 +1544,8 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                         _webSocketPublic.Add(newSocket);
                         webSocketPublic = newSocket;
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
 
                 if (webSocketPublic != null)
@@ -1431,6 +1563,33 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
             catch (Exception ex)
             {
                 SendLogMessage(ex.Message, LogMessageType.Error);
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= WebSocketPublicNew_OnOpen;
+                socket.OnClose -= WebSocketPublicNew_OnClose;
+                socket.OnMessage -= WebSocketPublicNew_OnMessage;
+                socket.OnError -= WebSocketPublicNew_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1462,6 +1621,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                     request.AddHeader("X-BX-APIKEY", _publicKey);
 
                     IRestResponse json = client.Execute(request);
+
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                    {
+                        SendLogMessage("GetFundingHistory error. Url: " + request.Resource + ". ResponseStatus: "
+                            + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                            + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                            LogMessageType.Error);
+                    }
 
                     if (json.StatusCode == HttpStatusCode.OK)
                     {
@@ -1545,6 +1713,9 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
         private List<OpenInterestData> _openInterest = new List<OpenInterestData>();
 
+        // Guards _openInterest: written by ThreadExtendedData, read per trade by UpdateTrade
+        private readonly object _openInterestLocker = new object();
+
         private DateTime _timeLastUpdateExtendedData = DateTime.Now;
 
         private void ThreadExtendedData()
@@ -1616,6 +1787,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                     IRestResponse json = client.Execute(request);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                    {
+                        SendLogMessage("GetFundingRate error. Url: " + request.Resource + ". ResponseStatus: "
+                            + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                            + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     if (json.StatusCode == HttpStatusCode.OK)
                     {
                         ResponseFuturesBingXMessage<FundingInfo> response = JsonConvert.DeserializeAnonymousType(json.Content, new ResponseFuturesBingXMessage<FundingInfo>());
@@ -1681,6 +1861,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                     IRestResponse json = client.Execute(request);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                    {
+                        SendLogMessage("GetOpenInterest error. Url: " + request.Resource + ". ResponseStatus: "
+                            + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                            + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     if (json.StatusCode == HttpStatusCode.OK)
                     {
                         ResponseFuturesBingXMessage<OpenInterestInfo> response = JsonConvert.DeserializeAnonymousType(json.Content, new ResponseFuturesBingXMessage<OpenInterestInfo>());
@@ -1697,19 +1886,22 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                                 bool isInArray = false;
 
-                                for (int j = 0; j < _openInterest.Count; j++)
+                                lock (_openInterestLocker)
                                 {
-                                    if (_openInterest[j].SecutityName == openInterestData.SecutityName)
+                                    for (int j = 0; j < _openInterest.Count; j++)
                                     {
-                                        _openInterest[j].OpenInterestValue = openInterestData.OpenInterestValue;
-                                        isInArray = true;
-                                        break;
+                                        if (_openInterest[j].SecutityName == openInterestData.SecutityName)
+                                        {
+                                            _openInterest[j].OpenInterestValue = openInterestData.OpenInterestValue;
+                                            isInArray = true;
+                                            break;
+                                        }
                                     }
-                                }
 
-                                if (isInArray == false)
-                                {
-                                    _openInterest.Add(openInterestData);
+                                    if (isInArray == false)
+                                    {
+                                        _openInterest.Add(openInterestData);
+                                    }
                                 }
                             }
                         }
@@ -1892,7 +2084,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                         trade.OpenInterest = GetOpenInterestValue(trade.SecurityNameCode);
                     }
 
-                    NewTradesEvent(trade);
+                    NewTradesEvent?.Invoke(trade);
                 }
             }
             catch (Exception exception)
@@ -1903,21 +2095,24 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
         private decimal GetOpenInterestValue(string securityNameCode)
         {
-            if (_openInterest.Count == 0
-                  || _openInterest == null)
+            lock (_openInterestLocker)
             {
+                if (_openInterest == null
+                    || _openInterest.Count == 0)
+                {
+                    return 0;
+                }
+
+                for (int i = 0; i < _openInterest.Count; i++)
+                {
+                    if (_openInterest[i].SecutityName == securityNameCode)
+                    {
+                        return _openInterest[i].OpenInterestValue.ToDecimal();
+                    }
+                }
+
                 return 0;
             }
-
-            for (int i = 0; i < _openInterest.Count; i++)
-            {
-                if (_openInterest[i].SecutityName == securityNameCode)
-                {
-                    return _openInterest[i].OpenInterestValue.ToDecimal();
-                }
-            }
-
-            return 0;
         }
 
         private void UpdatePortfolio(string message)
@@ -1938,7 +2133,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                     portfolio.SetNewPosition(pos);
 
-                    PortfolioEvent(Portfolios);
+                    PortfolioEvent?.Invoke(Portfolios);
                 }
             }
             catch (Exception exception)
@@ -1976,7 +2171,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                         portfolio.SetNewPosition(position);
 
-                        PortfolioEvent(new List<Portfolio> { portfolio });
+                        PortfolioEvent?.Invoke(new List<Portfolio> { portfolio });
 
                         continue;
                     }
@@ -1998,7 +2193,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                     position.UnrealizedPnl = accountUpdate.a.P[i].up.ToDecimal();
 
-                    PortfolioEvent(Portfolios);
+                    PortfolioEvent?.Invoke(Portfolios);
                 }
             }
             catch (Exception exception)
@@ -2060,7 +2255,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                 newOrder.TypeOrder = responseOrder.o.o.Equals("MARKET") ? OrderPriceType.Market : OrderPriceType.Limit;
                 newOrder.ServerType = ServerType.BingXFutures;
 
-                MyOrderEvent(newOrder);
+                MyOrderEvent?.Invoke(newOrder);
 
                 if (orderState == OrderStateType.Done
                     || orderState == OrderStateType.Partial)
@@ -2092,7 +2287,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 newTrade.Volume = responseOrder.o.z.ToDecimal() - previousVolume;
 
-                MyTradeEvent(newTrade);
+                MyTradeEvent?.Invoke(newTrade);
 
                 _myTrades.Add(newTrade);
 
@@ -2148,7 +2343,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                         Ask = responceDepths.data.asks[i][1].ToDouble()
                     };
 
-                    ascs.Insert(0, level);
+                    ascs.Add(level);
                 }
 
                 for (int i = 0; i < responceDepths.data.bids.Count; i++)
@@ -2159,6 +2354,10 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                         Bid = responceDepths.data.bids[i][1].ToDouble()
                     });
                 }
+
+                // BingX does not guarantee the arrays order in depth frames; sorting by the MarketDepth contract (best level at index 0)
+                ascs.Sort((a, b) => a.Price.CompareTo(b.Price));
+                bids.Sort((a, b) => b.Price.CompareTo(a.Price));
 
                 depth.Asks = ascs;
                 depth.Bids = bids;
@@ -2172,7 +2371,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 _lastTimeMd = depth.Time;
 
-                MarketDepthEvent(depth);
+                MarketDepthEvent?.Invoke(depth);
             }
             catch (Exception exception)
             {
@@ -2258,6 +2457,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 IRestResponse json = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("SendOrder error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseFuturesBingXMessage<OrderData> response = JsonConvert.DeserializeObject<ResponseFuturesBingXMessage<OrderData>>(json.Content);
@@ -2278,7 +2486,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                     SendLogMessage($"Http State Code: {json.StatusCode} - {json.Content}", LogMessageType.Error);
                 }
 
-                MyOrderEvent.Invoke(order);
+                MyOrderEvent?.Invoke(order);
             }
             catch (Exception exception)
             {
@@ -2370,6 +2578,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 IRestResponse json = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("CancelOrder error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseFuturesBingXMessage<OrderData> response = JsonConvert.DeserializeObject<ResponseFuturesBingXMessage<OrderData>>(json.Content);
@@ -2423,10 +2640,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
         {
             order.State = OrderStateType.Fail;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         private RateGate _getOpenOrdersRateGate = new RateGate(1, TimeSpan.FromMilliseconds(210)); // individual IP speed limit is 5 requests per 1 second
@@ -2456,6 +2670,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                 request.AddHeader("X-BX-APIKEY", _publicKey);
 
                 IRestResponse json = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("GetAllActivOrders error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
@@ -2508,10 +2731,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                             openOrder.TypeOrder = response.data.orders[i].type.Equals("MARKET") ? OrderPriceType.Market : OrderPriceType.Limit;
                             openOrder.ServerType = ServerType.BingXFutures;
 
-                            if (MyOrderEvent != null)
-                            {
-                                MyOrderEvent(openOrder);
-                            }
+                            MyOrderEvent?.Invoke(openOrder);
                         }
                     }
                     else
@@ -2574,6 +2794,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 IRestResponse json = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("GetMyTradesBySecurity error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseFuturesBingXMessage<FillOrdersData> response = JsonConvert.DeserializeObject<ResponseFuturesBingXMessage<FillOrdersData>>(json.Content);
@@ -2597,10 +2826,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                             newTrade.Side = response.data.fill_orders[i].side.Contains("BUY") ? Side.Buy : Side.Sell;
                             newTrade.Volume = response.data.fill_orders[i].volume.ToDecimal();
 
-                            if (MyTradeEvent != null)
-                            {
-                                MyTradeEvent(newTrade);
-                            }
+                            MyTradeEvent?.Invoke(newTrade);
                         }
                     }
                 }
@@ -2641,6 +2867,15 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                 request.AddHeader("X-BX-APIKEY", _publicKey);
 
                 IRestResponse json = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (json.ResponseStatus != ResponseStatus.Completed || json.ErrorException != null)
+                {
+                    SendLogMessage("GetOrderStatusBySecurity error. Url: " + request.Resource + ". ResponseStatus: "
+                        + json.ResponseStatus + ". StatusCode: " + json.StatusCode + ". Error: "
+                        + (json.ErrorException != null ? json.ErrorException.ToString() : json.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (json.StatusCode == HttpStatusCode.OK)
                 {
@@ -2691,10 +2926,7 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                         openOrder.TypeOrder = response.data.order.type.Equals("MARKET") ? OrderPriceType.Market : OrderPriceType.Limit;
                         openOrder.ServerType = ServerType.BingXFutures;
 
-                        if (MyOrderEvent != null)
-                        {
-                            MyOrderEvent(openOrder);
-                        }
+                        MyOrderEvent?.Invoke(openOrder);
 
                         return openOrder.State;
                     }
@@ -2750,9 +2982,27 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
                     client.Proxy = _myProxy;
                 }
 
-                string json = client.Execute(request).Content;
+                IRestResponse response = client.Execute(request);
 
-                ListenKeyBingXFutures responseStr = JsonConvert.DeserializeObject<ListenKeyBingXFutures>(json);
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreateListenKey error. Url: " + request.Resource + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
+                ListenKeyBingXFutures responseStr = JsonConvert.DeserializeObject<ListenKeyBingXFutures>(response.Content);
+
+                if (responseStr == null || string.IsNullOrEmpty(responseStr.listenKey))
+                {
+                    // Биржа вернула отказ либо пустое тело: пишем HTTP-причину, а не даём NRE на разыменовании (bug-0420)
+                    string body = response.Content ?? "";
+                    if (body.Length > 500) body = body.Substring(0, 500);
+                    SendLogMessage($"CreateListenKey> Listen key not created. Http State Code: {response.StatusCode} | {body}", LogMessageType.Error);
+                    return null;
+                }
 
                 _timeLastUpdateListenKey = DateTime.Now;
 
@@ -2789,8 +3039,9 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                 try
                 {
-                    if (_listenKey == "")
+                    if (string.IsNullOrEmpty(_listenKey))
                     {
+                        Thread.Sleep(5000);
                         continue;
                     }
 
@@ -2812,11 +3063,20 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
                     IRestResponse response = client.Execute(request);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                    {
+                        SendLogMessage("RequestListenKey error. Url: " + request.Resource + ". ResponseStatus: "
+                            + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                            + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     _timeLastUpdateListenKey = DateTime.Now;
                 }
-                catch
+                catch (Exception error)
                 {
-                    SendLogMessage("Request Listen Key Error", LogMessageType.Error);
+                    SendLogMessage("Request Listen Key Error: " + error.Message, LogMessageType.Error);
                 }
             }
         }
@@ -2829,10 +3089,28 @@ namespace OsEngine.Market.Servers.BingX.BingXFutures
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, messageType);
+                return;
             }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "BingXFutures";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

@@ -126,10 +126,18 @@ namespace OsEngine.OsTrader.Panels.Tab
 
         public void Clear()
         {
-            for (int i = 0; i < Pairs.Count; i++)
+            // Snapshot under the locker, loop over the snapshot (bug-0695): indexed reads of the live
+            // Pairs field raced with the UI mutators of this class. Null list is tolerated (gate from
+            // bug-0696 kept): after Delete() the tab is dead, Pairs is nulled and the loop is skipped.
+            PairToTrade[] snapshot;
+            lock (_pairsLock)
             {
-                Pairs[i].Tab1.Clear();
-                Pairs[i].Tab2.Clear();
+                snapshot = Pairs == null ? null : Pairs.ToArray();
+            }
+            for (int i = 0; snapshot != null && i < snapshot.Length; i++)
+            {
+                snapshot[i].Tab1.Clear();
+                snapshot[i].Tab2.Clear();
             }
         }
 
@@ -140,59 +148,74 @@ namespace OsEngine.OsTrader.Panels.Tab
         {
             try
             {
+                if (_deleteCompleted)
+                {   // тихий no-op только после завершённого teardown (идемпотентность PR 2330);
+                    // оборванный первый Delete дозавершается повтором (FEATURE-0142 retry-repair)
+                    return;
+                }
                 _isDeleted = true;
 
                 try
                 {
-                    if (File.Exists(@"Engine\" + TabName + @"StandartPairsSettings.txt"))
+                    if (File.Exists(EnginePaths.Get(TabName + @"StandartPairsSettings.txt")))
                     {
-                        File.Delete(@"Engine\" + TabName + @"StandartPairsSettings.txt");
+                        File.Delete(EnginePaths.Get(TabName + @"StandartPairsSettings.txt"));
                     }
                 }
-                catch
+                catch (Exception error)
                 {
-                    // ignore
+                    SafeLog(error);
                 }
 
                 try
                 {
-                    if (File.Exists(@"Engine\" + TabName + @"StrategSettings.txt"))
+                    if (File.Exists(EnginePaths.Get(TabName + @"StrategSettings.txt")))
                     {
-                        File.Delete(@"Engine\" + TabName + @"StrategSettings.txt");
+                        File.Delete(EnginePaths.Get(TabName + @"StrategSettings.txt"));
                     }
                 }
-                catch
+                catch (Exception error)
                 {
-                    // ignore
+                    SafeLog(error);
                 }
 
                 try
                 {
-                    if (File.Exists(@"Engine\" + TabName + @"PairsNamesToLoad.txt"))
+                    if (File.Exists(EnginePaths.Get(TabName + @"PairsNamesToLoad.txt")))
                     {
-                        File.Delete(@"Engine\" + TabName + @"PairsNamesToLoad.txt");
+                        File.Delete(EnginePaths.Get(TabName + @"PairsNamesToLoad.txt"));
                     }
                 }
-                catch
+                catch (Exception error)
                 {
-                    // ignore
+                    SafeLog(error);
                 }
 
-                for (int i = 0; i < Pairs.Count; i++)
+                // Snapshot under lock: a re-entrant second pass must skip the already-completed
+                // legs section when the first pass nulled Pairs (retry-repair, FEATURE-0142).
+                PairToTrade[] pairsSnapshot;
+                lock (_pairsLock)
                 {
-                    Pairs[i].Delete();
+                    pairsSnapshot = Pairs == null ? null : Pairs.ToArray();
+                }
+                for (int i = 0; pairsSnapshot != null && i < pairsSnapshot.Length; i++)
+                {
+                    pairsSnapshot[i].Delete();
 
-                    Pairs[i].CointegrationPositionSideChangeEvent -= Pair_CointegrationPositionSideChangeEvent;
-                    Pairs[i].CorrelationChangeEvent -= NewPair_CorrelationChangeEvent;
-                    Pairs[i].CointegrationChangeEvent -= Pair_CointegrationChangeEvent;
-                    Pairs[i].CandlesInPairSyncFinishedEvent -= Pair_CandlesInPairSyncFinishedEvent;
-                    Pairs[i].LogMessageEvent -= SendNewLogMessage;
+                    pairsSnapshot[i].CointegrationPositionSideChangeEvent -= Pair_CointegrationPositionSideChangeEvent;
+                    pairsSnapshot[i].CorrelationChangeEvent -= NewPair_CorrelationChangeEvent;
+                    pairsSnapshot[i].CointegrationChangeEvent -= Pair_CointegrationChangeEvent;
+                    pairsSnapshot[i].CandlesInPairSyncFinishedEvent -= Pair_CandlesInPairSyncFinishedEvent;
+                    pairsSnapshot[i].LogMessageEvent -= SendNewLogMessage;
                 }
 
-                if (Pairs != null)
+                lock (_pairsLock)
                 {
-                    Pairs.Clear();
-                    Pairs = null;
+                    if (Pairs != null)
+                    {
+                        Pairs.Clear();
+                        Pairs = null;
+                    }
                 }
 
                 if (_grid != null)
@@ -213,7 +236,31 @@ namespace OsEngine.OsTrader.Panels.Tab
                     _positionViewer.UserSelectActionEvent -= _globalController_UserSelectActionEvent;
                     _positionViewer.UserClickOnPositionShowBotInTableEvent -= _globalPositionViewer_UserClickOnPositionShowBotInTableEvent;
                     _positionViewer.Delete();
+                    // Null right after the call: a re-entrant second pass must skip the section
+                    // rather than delete the viewer twice (retry-repair, FEATURE-0142)
+                    _positionViewer = null;
                 }
+
+                if (StandardManualControl != null)
+                {
+                    StandardManualControl.Delete();
+                    StandardManualControl = null;
+                }
+
+                if (_uiList != null)
+                {
+                    // Close open pair windows. Snapshot first: Close() raises Ui_Closed synchronously
+                    // and that handler removes the element from _uiList.
+                    BotTabPairUi[] uis = _uiList.ToArray();
+                    for (int i = 0; i < uis.Length; i++)
+                    {
+                        uis[i].Close();
+                    }
+                }
+
+                // Completed flag set before raising the event: a re-entrant or racing call during
+                // dispatch must not see the tab repairable again — TabDeletedEvent fires exactly once
+                _deleteCompleted = true;
 
                 if (TabDeletedEvent != null)
                 {
@@ -233,12 +280,27 @@ namespace OsEngine.OsTrader.Panels.Tab
         {
             try
             {
+                // Tab deleted: nothing to enumerate, skip silently without a false ERROR from the catch below (teardown race with periodic journal polls)
+                if (_isDeleted)
+                {
+                    return null;
+                }
+
                 List<Journal.Journal> journals = new List<Journal.Journal>();
 
                 for (int i = 0; i < Pairs.Count; i++)
                 {
-                    journals.Add(Pairs[i].Tab1.GetJournal());
-                    journals.Add(Pairs[i].Tab2.GetJournal());
+                    // A leg deleted in parallel has no journal (Delete() nulls it). A null in this list breaks every consumer that enumerates it
+                    Journal.Journal journal1 = Pairs[i].Tab1.GetJournal();
+                    if (journal1 != null)
+                    {
+                        journals.Add(journal1);
+                    }
+                    Journal.Journal journal2 = Pairs[i].Tab2.GetJournal();
+                    if (journal2 != null)
+                    {
+                        journals.Add(journal2);
+                    }
                 }
 
                 return journals;
@@ -380,6 +442,12 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void SaveStandartSettings()
         {
+            // tab was deleted; late save must not recreate its settings file
+            if (_isDeleted)
+            {
+                return;
+            }
+
             if (StartProgram == StartProgram.IsOsOptimizer)
             {
                 return;
@@ -387,7 +455,7 @@ namespace OsEngine.OsTrader.Panels.Tab
 
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + TabName + @"StandartPairsSettings.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"StandartPairsSettings.txt"), false))
                 {
 
                     writer.WriteLine(Sec1Slippage);
@@ -412,9 +480,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -423,13 +491,13 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void LoadStandartSettings()
         {
-            if (!File.Exists(@"Engine\" + TabName + @"StandartPairsSettings.txt"))
+            if (!File.Exists(EnginePaths.Get(TabName + @"StandartPairsSettings.txt")))
             {
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + TabName + @"StandartPairsSettings.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"StandartPairsSettings.txt")))
                 {
                     Sec1Slippage = reader.ReadLine().ToDecimal();
                     Sec1Volume = reader.ReadLine().ToDecimal();
@@ -456,9 +524,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -470,6 +538,30 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// Pair array 
         /// </summary>
         public List<PairToTrade> Pairs = new List<PairToTrade>();
+
+        // Single locker for every structural Pairs mutation and for GetPairsSnapshot(): in-place
+        // leg swaps (RePaintGrid) and UI-only DeleteAllPairs run outside it; field UI-mutated, tester-read
+        private readonly object _pairsLock = new object();
+
+        /// <summary>
+        /// Thread-consistent copy of the pairs for reading from background threads
+        /// </summary>
+        public PairToTrade[] GetPairsSnapshot()
+        {
+            // Why: List.ToArray() reads _size twice (array allocation, then length for Array.Copy),
+            // a concurrent UI Add between the reads throws ArgumentException (bug-0695). The snapshot
+            // is taken under the same _pairsLock as the leaf mutators here, so readers see one whole
+            // list state. null when the field is reset by Delete() (tab removal in progress)
+            lock (_pairsLock)
+            {
+                List<PairToTrade> pairs = Pairs;
+                if (pairs == null)
+                {
+                    return null;
+                }
+                return pairs.ToArray();
+            }
+        }
 
         /// <summary>
         /// Create a new trading pair
@@ -512,7 +604,10 @@ namespace OsEngine.OsTrader.Panels.Tab
                 pair.EventsIsOn = _eventsIsOn;
                 pair.Save();
 
-                Pairs.Add(pair);
+                lock (_pairsLock)
+                {
+                    Pairs.Add(pair);
+                }
 
                 SavePairNames();
 
@@ -586,7 +681,10 @@ namespace OsEngine.OsTrader.Panels.Tab
                         Pairs[i].LogMessageEvent -= SendNewLogMessage;
                         Pairs[i].CandlesInPairSyncFinishedEvent -= Pair_CandlesInPairSyncFinishedEvent;
                         Pairs[i].Delete();
-                        Pairs.RemoveAt(i);
+                        lock (_pairsLock)
+                        {
+                            Pairs.RemoveAt(i);
+                        }
                         SavePairNames();
 
                         if (needToRepaint)
@@ -628,9 +726,15 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void SavePairNames()
         {
+            // tab was deleted; late save must not recreate its settings file
+            if (_isDeleted)
+            {
+                return;
+            }
+
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + TabName + @"PairsNamesToLoad.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(TabName + @"PairsNamesToLoad.txt"), false))
                 {
 
                     for (int i = 0; i < Pairs.Count; i++)
@@ -641,9 +745,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -652,13 +756,13 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void LoadPairs()
         {
-            if (!File.Exists(@"Engine\" + TabName + @"PairsNamesToLoad.txt"))
+            if (!File.Exists(EnginePaths.Get(TabName + @"PairsNamesToLoad.txt")))
             {
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + TabName + @"PairsNamesToLoad.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(TabName + @"PairsNamesToLoad.txt")))
                 {
                     while (reader.EndOfStream == false)
                     {
@@ -669,7 +773,10 @@ namespace OsEngine.OsTrader.Panels.Tab
                         newPair.CointegrationChangeEvent += Pair_CointegrationChangeEvent;
                         newPair.LogMessageEvent += SendNewLogMessage;
                         newPair.CandlesInPairSyncFinishedEvent += Pair_CandlesInPairSyncFinishedEvent;
-                        Pairs.Add(newPair);
+                        lock (_pairsLock)
+                        {
+                            Pairs.Add(newPair);
+                        }
                     }
 
                     reader.Close();
@@ -1337,6 +1444,12 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private bool _isDeleted;
 
+        /// <summary>
+        /// Teardown in Delete() ran to the end. Only this makes repeat Delete() a silent no-op;
+        /// _isDeleted alone means teardown started and lets an aborted pass be repaired by a retry
+        /// </summary>
+        private bool _deleteCompleted;
+
         private GlobalPositionViewer _positionViewer;
 
         /// <summary>
@@ -1428,13 +1541,20 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                     if (curPair.Tab1 != null)
                     {
+                        // A leg deleted in parallel has no journal: a null here reaches the viewer worker unguarded
                         Journal.Journal journal = curPair.Tab1.GetJournal();
-                        journals.Add(journal);
+                        if (journal != null)
+                        {
+                            journals.Add(journal);
+                        }
                     }
                     if (curPair.Tab2 != null)
                     {
                         Journal.Journal journal = curPair.Tab2.GetJournal();
-                        journals.Add(journal);
+                        if (journal != null)
+                        {
+                            journals.Add(journal);
+                        }
                     }
                 }
 
@@ -1516,9 +1636,16 @@ namespace OsEngine.OsTrader.Panels.Tab
         {
             try
             {
-                if (_grid.InvokeRequired)
+                // BUG-0282: Control.InvokeRequired лжёт на grid с несозданным handle (скрытая вкладка) —
+                // маршалинг через Dispatcher WPF-хоста
+                WindowsFormsHost host = _host;
+                if (host == null)
                 {
-                    _grid.Invoke(new Action(RePaintGrid));
+                    return;
+                }
+                if (!host.Dispatcher.CheckAccess())
+                {
+                    host.Dispatcher.Invoke(new Action(RePaintGrid));
                     return;
                 }
 
@@ -1555,6 +1682,19 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void TryRePaintGrid()
         {
+            // BUG-0282: вызывается PainterThread с пула — гард на входе, ДО GetRowsToGrid
+            // и сверки rows.Count с _grid.Rows (иначе само чтение структуры идёт с чужого потока)
+            WindowsFormsHost host = _host;
+            if (host == null)
+            {
+                return;
+            }
+            if (!host.Dispatcher.CheckAccess())
+            {
+                host.Dispatcher.Invoke(new Action(TryRePaintGrid));
+                return;
+            }
+
             List<DataGridViewRow> rows = GetRowsToGrid();
 
             if (rows == null)
@@ -1646,9 +1786,12 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void TryRePaintRow(DataGridViewRow rowInGrid, DataGridViewRow rowInArray)
         {
-            if (_grid.InvokeRequired)
+            // BUG-0282: маршалинг через Dispatcher хоста (InvokeRequired лжёт при несозданном handle)
+            WindowsFormsHost host = _host;
+            if (host != null
+                && !host.Dispatcher.CheckAccess())
             {
-                _grid.Invoke(new Action<DataGridViewRow, DataGridViewRow>(TryRePaintRow), rowInGrid, rowInArray);
+                host.Dispatcher.Invoke(new Action<DataGridViewRow, DataGridViewRow>(TryRePaintRow), rowInGrid, rowInArray);
                 return;
             }
 
@@ -1931,17 +2074,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                 row.Cells.Add(imageCell);
                 imageCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
 
-                string altPath = Path.Combine(Application.StartupPath, @"Images\InstructionPosts\GreenPostCollection.png");
-
-                if (File.Exists(altPath))
-                {
-                    using (FileStream fs = new FileStream(altPath, FileMode.Open, FileAccess.Read))
-                    {
-                        Image originalImage = Image.FromStream(fs);
-                        Image resizedImage = new Bitmap(originalImage, new Size(25, 20));
-                        row.Cells[4].Value = resizedImage;
-                    }
-                }
+                row.Cells[4].Value = DataGridFactory.GetInstructionPostImage(); // общий кэш; null -> пустая ячейка, как при отсутствии файла
             }
             catch (Exception error)
             {
@@ -2077,8 +2210,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                 }
                 else if (column == 3 && row == 0)
                 { // кнопка открытия окна авто генерации пар
+                    // IsLoaded, not IsActive: a deactivated but alive window must not be re-created (crash BUG-0170)
                     if (_autoSelectPairsUi != null
-                        && _autoSelectPairsUi.IsActive == true)
+                        && _autoSelectPairsUi.IsLoaded == true)
                     {
                         _autoSelectPairsUi.Activate();
                         return;
@@ -2195,16 +2329,24 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void _commonSettingsUi_Closed(object sender, EventArgs e)
         {
-            _commonSettingsUi.Closed -= _commonSettingsUi_Closed;
-            _commonSettingsUi = null;
+            BotTabPairCommonSettingsUi ui = (BotTabPairCommonSettingsUi)sender;
+            ui.Closed -= _commonSettingsUi_Closed;
+            if (ReferenceEquals(_commonSettingsUi, ui))
+            {
+                _commonSettingsUi = null;
+            }
         }
 
         BotTabPairAutoSelectPairsUi _autoSelectPairsUi;
 
         private void _autoSelectPairsUi_Closed(object sender, EventArgs e)
         {
-            _autoSelectPairsUi.Closed -= _autoSelectPairsUi_Closed;
-            _autoSelectPairsUi = null;
+            BotTabPairAutoSelectPairsUi ui = (BotTabPairAutoSelectPairsUi)sender;
+            ui.Closed -= _autoSelectPairsUi_Closed;
+            if (ReferenceEquals(_autoSelectPairsUi, ui))
+            {
+                _autoSelectPairsUi = null;
+            }
         }
 
         #endregion
@@ -2273,7 +2415,20 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             else if (type == LogMessageType.Error)
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
+            }
+        }
+
+        // Teardown catch handlers stay non-throwing. A failing log pipeline is swallowed here.
+        private void SafeLog(Exception error)
+        {
+            try
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+            catch (Exception logError)
+            {
+                System.Diagnostics.Debug.WriteLine(error + " | log delivery failed: " + logError);
             }
         }
 
@@ -2337,13 +2492,13 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         private void Load()
         {
-            if (!File.Exists(@"Engine\" + Name + @"PairsSettings.txt"))
+            if (!File.Exists(EnginePaths.Get(Name + @"PairsSettings.txt")))
             {
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + Name + @"PairsSettings.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(Name + @"PairsSettings.txt")))
                 {
                     PairNum = Convert.ToInt32(reader.ReadLine());
 
@@ -2368,9 +2523,9 @@ namespace OsEngine.OsTrader.Panels.Tab
                     reader.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2379,9 +2534,15 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// </summary>
         public void Save()
         {
+            // pair was deleted; late save must not recreate its settings file
+            if (_isDeleted)
+            {
+                return;
+            }
+
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + Name + @"PairsSettings.txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(Name + @"PairsSettings.txt"), false))
                 {
                     writer.WriteLine(PairNum);
 
@@ -2406,27 +2567,35 @@ namespace OsEngine.OsTrader.Panels.Tab
                     writer.Close();
                 }
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // ignore
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
+
+        /// <summary>
+        /// Flag indicating whether the pair has been deleted or not. true - deleted
+        /// </summary>
+        private bool _isDeleted;
 
         /// <summary>
         /// Delete the pair 
         /// </summary>
         public void Delete()
         {
+            // set before teardown: late Save() must not recreate PairsSettings.txt even if teardown aborts
+            _isDeleted = true;
+
             try
             {
-                if (File.Exists(@"Engine\" + Name + @"PairsSettings.txt"))
+                if (File.Exists(EnginePaths.Get(Name + @"PairsSettings.txt")))
                 {
-                    File.Delete(@"Engine\" + Name + @"PairsSettings.txt");
+                    File.Delete(EnginePaths.Get(Name + @"PairsSettings.txt"));
                 }
             }
-            catch
+            catch (Exception error)
             {
-                // ignore
+                SafeLog(error);
             }
 
 
@@ -3420,7 +3589,20 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             else if (type == LogMessageType.Error)
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
+            }
+        }
+
+        // Teardown catch handlers stay non-throwing. A failing log pipeline is swallowed here.
+        private void SafeLog(Exception error)
+        {
+            try
+            {
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+            catch (Exception logError)
+            {
+                System.Diagnostics.Debug.WriteLine(error + " | log delivery failed: " + logError);
             }
         }
 

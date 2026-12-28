@@ -178,6 +178,8 @@ JSON-RPC endpoint принимает только методы MCP-проток�
 }
 ```
 
+Инструменты `*_set_config` (11 шт.) сверяют payload с InputSchema: неизвестные поля, объект/массив вместо скаляра, несовпадение типа и `null` (разрешён только в `tester_execution_set_config.order_execution_type`) отклоняются целиком, до применения любого поля.
+
 ### 2.4. Доступные инструменты
 
 Полный список возвращает `tools/list`. Каждый инструмент вызывается через `tools/call` с параметрами `name` и `arguments`.
@@ -249,6 +251,8 @@ JSON-RPC endpoint принимает только методы MCP-проток�
 | `bot_set_config_tab_screener` | Настроить вкладку `BotTabScreener` (сервер, портфель, эмулятор, таймфрейм, список бумаг). После изменения автоматически пересоздаются дочерние вкладки |
 | `bot_get_config_tab_index` | Получить конфигурацию вкладки `BotTabIndex` (сервер, портфель, таймфрейм, список бумаг, формула, глубина расчёта, авто-формула) |
 | `bot_set_config_tab_index` | Настроить вкладку `BotTabIndex` (сервер, портфель, таймфрейм, список бумаг, формула `A0+A1`, глубина расчёта, авто-формула). После изменения списка бумаг или общих настроек пересоздаются коннекторы |
+| `bot_get_config_tab_pair` | Получить конфигурацию вкладки `BotTabPair`: стандарт вкладки и все торговые пары. Каждая пара: `pair_num` (ключ), `pair_name`, `security_key` (read-only идентификатор), попарные флаги `events_is_on`/`emulator_is_on` (один флаг на обе ноги) и поля ног с префиксами `sec1_`/`sec2_` |
+| `bot_set_config_tab_pair` | Настроить пару `BotTabPair` (частичное обновление). Адресат — `pair_num` либо `create_pair=true` (`pair_name` генерирует движок, `security_key` read-only); без адреса поля применяются к стандарту вкладки и каскадируются на существующие пары. Ограничения: `events_is_on=false` отвергается для роботов-тестеров; на оптимизаторе настройки не сохраняются (`SaveStandartSettings` и `ConnectorCandles.Save` — no-op); на Tester портфель ноги принудится в GodMode при загрузке робота; смена полей данных перезапускает подписку только вне reconnect-троттла (1 с) — настраивать до `tester_start`; `emulator_is_on` на уровне API молча игнорируется, пока у ноги есть открытые позиции (движок пишет Error-строку в журнал вкладки). Подписка свечей пары требует трёх условий: робот в `Regime=On` (`bot_set_params`) — выключенный робот не подписывает ничего; у Tester задан период (`date_from`/`date_to`) — иначе прогон гаснет мгновенно; конфигурация пары завершена до `tester_start`. Иначе тестер прерывается «на инструменты сервера не подписан ни один бот». Движковый разрыв подписки плечей (проверено 26.11.2026, стенд MCP m24 и эксперимент B): свечные коннекторы плечей `BotTabPair` не поднимают серию и с запечёнными фикстурами — воспроизведено и в `-testerlight` (прогоны v7–v14), и в UI `-tester` (26.11.2026 12:42, Message38, `sources` без плечей); прогон пары через MCP заблокирован до проводки `GetConnectors`/`SubscribeCandles` для плечей в ядре |
 | `bot_get_position_support` | Получить настройки сопровождения позиции (`BotManualControl`) для вкладки. Поддерживаются вкладки `Simple` и `Screener` (возвращаются настройки первой внутренней вкладки), для остальных типов — ошибка с пояснением. `second_to_open`/`second_to_close` — в секундах |
 | `bot_set_position_support` | Установить настройки сопровождения позиции для вкладки (все поля опциональны). Для `Screener` применяется к первой внутренней вкладке и синхронизируется со всеми остальными |
 | `bot_grid_get` | Сетки вкладки `Simple`. Без `grid_number` — список сеток, с `grid_number` — полные настройки и линии сетки |
@@ -291,11 +295,11 @@ JSON-RPC endpoint принимает только методы MCP-проток�
 | `optimizer_bot_get` / `optimizer_bot_set` | Текущий робот оптимизации / выбор робота (создаётся сразу, `is_loaded`) |
 | `optimizer_trade_settings_get` / `optimizer_trade_settings_set` | Комиссия, тип исполнения, проскальзывания, стартовый депозит |
 | `optimizer_position_support_get` / `optimizer_position_support_set` | Общее сопровождение позиций для прогонов (`BotManualControl`) |
-| `optimizer_phases_get` / `optimizer_phases_set` | Фазы walk-forward и их пересчёт (`ReloadFazes`) |
-| `optimizer_filters_get` / `optimizer_filters_set` | Фильтры отсева между фазами (значение + вкл/выкл каждого) |
+| `optimizer_phases_get` / `optimizer_phases_set` | Фазы walk-forward и их пересчёт (`ReloadFazes`). `optimizer_phases_set` нельзя во время работы |
+| `optimizer_filters_get` / `optimizer_filters_set` | Фильтры отсева между фазами (значение + вкл/выкл каждого). `optimizer_filters_set` нельзя во время работы |
 | `optimizer_params_get` / `optimizer_params_set` / `optimizer_params_reset` | Пространство параметров: значения, диапазоны, on/off, сброс на стандартные. Для числовых параметров `value` эквивалентно колонке «По умолчанию» грида оптимизатора: записывается и в Value, и в Defolt, и именно оно используется в прогоне для зафиксированных (on=false) параметров. В отчётах `optimizer_get_report` `value` — фактическое значение прогона |
 | `optimizer_get_pass_count` | Предполагаемое число прогонов (нельзя во время работы) |
-| `optimizer_get_threads` / `optimizer_set_threads` | Число потоков оптимизации (1..50) |
+| `optimizer_get_threads` / `optimizer_set_threads` | Число потоков оптимизации (1..256) |
 | `optimizer_bot_tab_get_config` / `optimizer_bot_tab_set_config` | Вкладки робота оптимизации. Simple: бумага + таймфрейм. Screener: массив `securities` + таймфрейм одним источником (внутренние вкладки пересоздаются сразу; портфель по умолчанию `GodMode`, можно переопределить `portfolio_name`). Настроить нужно все вкладки перед `optimizer_start` |
 | `optimizer_start` / `optimizer_stop` | Запуск (ошибки готовности списком, без диалогов) / остановка |
 | `optimizer_get_status` | `is_running`, прогресс по фазе и потокам, оценка времени до конца |
@@ -1241,6 +1245,14 @@ event: server_instance.log
 data: {"event":"server_instance.log","timestamp":"2026-06-22T18:10:07","payload":{"type":"TInvest","number":7,"message":"TInvest_7 Connect","messageType":"Connect"}}
 
 ```
+
+#### Жизненный цикл v1-SSE и зависшие клиенты
+
+Fan-out (`SendEvent`) пишет всем v1-клиентам под `_sseClientsLocker` ограниченной по времени записью `TryWriteSse` (BUG-0330): потолок `StreamableSendTimeoutMs` (10 с, общий с v2/POST-гардами 0327/0329). Зависший (переставший читать) клиент разрывается по таймауту: один лог уровня Connect `v1 SSE client killed` в лог владеющего хоста, `Abort`, снятие с списка; keep-alive-нитка клиента выходит по `IsClosed` (BUG-0294). Без гарда один zero-window клиент вешал под локом всех продюсеров событий (включая UI-поток) и морил v2-очереди. Welcome-кадр при подключении пишется тем же гардом.
+
+Разрыв клиентов в `Stop()` — конвенция Abort-before-Close: `Abort()` перед `Close()`, т.к. `Close` имеет flush-семантику и на висящем в Write клиенте зависает сам (факт BUG-0327).
+
+Живые клиенты не меняются: незаблокированная запись проходит гард сразу, трафик и заголовки без изменений.
 
 ### 2.7. Коды ошибок JSON-RPC
 

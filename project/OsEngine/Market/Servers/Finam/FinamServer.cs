@@ -35,15 +35,24 @@ namespace OsEngine.Market.Servers.Finam
         {
             ServerStatus = ServerConnectStatus.Disconnect;
             _tokenProvider = new FinamTokenProvider(this);
-
-            if (!Directory.Exists(@"Data\Temp\FinamTempFiles\"))
-            {
-                Directory.CreateDirectory(@"Data\Temp\FinamTempFiles\");
-            }
         }
 
         public void Connect(WebProxy proxy)
         {
+            try
+            {
+                if (!Directory.Exists(@"Data\Temp\FinamTempFiles\"))
+                {
+                    Directory.CreateDirectory(@"Data\Temp\FinamTempFiles\");
+                }
+            }
+            catch (Exception ex)
+            {
+                // tmp-путь залочен/недоступен (AV, backup, чужой handle) — не выпускать бросок в ServerMaster/AServer; ConnectEvent не поднят, реконнект повторит
+                SendLogMessage($"Temp files folder error.\n{ex.Message}", LogMessageType.Error);
+                return;
+            }
+
             string token = GetToken();
 
             if (string.IsNullOrWhiteSpace(token))
@@ -63,7 +72,7 @@ namespace OsEngine.Market.Servers.Finam
             if (response.StatusCode == HttpStatusCode.OK)
             {
                 ServerStatus = ServerConnectStatus.Connect;
-                ConnectEvent();
+                ConnectEvent?.Invoke();
             }
             else
             {
@@ -75,20 +84,31 @@ namespace OsEngine.Market.Servers.Finam
 
         public void Dispose()
         {
-            string[] files = Directory.GetFiles(@"Data\Temp\FinamTempFiles\");
-
-            if (files.Length > 0)
+            try
             {
-                for (int i = 0; i < files.Length; i++)
+                if (Directory.Exists(@"Data\Temp\FinamTempFiles\"))
                 {
-                    File.Delete(files[i]);
+                    string[] files = Directory.GetFiles(@"Data\Temp\FinamTempFiles\");
+
+                    if (files.Length > 0)
+                    {
+                        for (int i = 0; i < files.Length; i++)
+                        {
+                            File.Delete(files[i]);
+                        }
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                // залоченный tmp не мешает отключению; каталога нет — Exists, не бросаем (F1: AServer Dispose :1362 до Connect)
+                SendLogMessage($"Temp files cleanup error.\n{ex.Message}", LogMessageType.Error);
             }
 
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -531,7 +551,7 @@ namespace OsEngine.Market.Servers.Finam
                 SendLogMessage($"{_securities.Count} securities loaded", LogMessageType.System);
             }
 
-            SecurityEvent(_securities);
+            SecurityEvent?.Invoke(_securities);
         }
 
         private static string GetSecFromFile()
@@ -587,7 +607,7 @@ namespace OsEngine.Market.Servers.Finam
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
 
@@ -677,7 +697,28 @@ namespace OsEngine.Market.Servers.Finam
 
         public void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Finam";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

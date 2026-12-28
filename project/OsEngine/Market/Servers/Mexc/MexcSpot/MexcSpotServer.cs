@@ -101,6 +101,15 @@ namespace OsEngine.Market.Servers.Mexc
                 RestRequest request = new RestRequest("/api/v3/time", Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("Connect error. Url: " + request.Resource + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     _lastTimeProlongListenKey = DateTime.Now;
@@ -164,7 +173,7 @@ namespace OsEngine.Market.Servers.Mexc
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -215,6 +224,15 @@ namespace OsEngine.Market.Servers.Mexc
                 }
 
                 IRestResponse response = client.Execute(requestRest);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("GetSecurities error. Url: " + requestRest.Resource + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
@@ -274,7 +292,7 @@ namespace OsEngine.Market.Servers.Mexc
 
                         if (SecurityEvent != null)
                         {
-                            SecurityEvent.Invoke(securities);
+                            SecurityEvent?.Invoke(securities);
                         }
                     }
                 }
@@ -391,10 +409,7 @@ namespace OsEngine.Market.Servers.Mexc
                 _myPortfolios.Add(portfolio);
             }
 
-            if (PortfolioEvent != null)
-            {
-                PortfolioEvent(_myPortfolios);
-            }
+            PortfolioEvent?.Invoke(_myPortfolios);
         }
 
         public event Action<List<Portfolio>> PortfolioEvent;
@@ -554,6 +569,15 @@ namespace OsEngine.Market.Servers.Mexc
 
                 IRestResponse response = client.Execute(requestRest);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("GetHistoryCandle error. Url: " + endPoint + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
                     MexcCandlesHistory parsed = JsonConvert.DeserializeAnonymousType(response.Content, new MexcCandlesHistory());
@@ -658,7 +682,7 @@ namespace OsEngine.Market.Servers.Mexc
 
         private WebSocket _webSocketPrivate;
 
-        private string _socketLocker = "webSocketLockerMexc";
+        private readonly object _socketLocker = new object();
 
         private string _listenKey = "";
 
@@ -825,7 +849,7 @@ namespace OsEngine.Market.Servers.Mexc
             }
         }
 
-        private string _lockerCheckActivateionSockets = "lockerCheckActivateionSocketsMexcSpot";
+        private readonly object _lockerCheckActivateionSockets = new object();
 
         private void CheckActivationSockets()
         {
@@ -975,7 +999,7 @@ namespace OsEngine.Market.Servers.Mexc
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1096,7 +1120,7 @@ namespace OsEngine.Market.Servers.Mexc
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1247,6 +1271,8 @@ namespace OsEngine.Market.Servers.Mexc
                     {
                         _webSocketPublicSpot.Add(newSocket);
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
 
                 if (_webSocketPublicSpot.Count == 0)
@@ -1278,6 +1304,8 @@ namespace OsEngine.Market.Servers.Mexc
                         _webSocketPublicSpot.Add(newSocket);
                         _webSocketPublic = newSocket;
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
 
                 if (_webSocketPublic != null)
@@ -1289,6 +1317,33 @@ namespace OsEngine.Market.Servers.Mexc
             catch (Exception exception)
             {
                 SendLogMessage(exception.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= _webSocketPublic_OnOpen;
+                socket.OnClose -= _webSocketPublic_OnClose;
+                socket.OnMessage -= _webSocketPublic_OnMessage;
+                socket.OnError -= _webSocketPublic_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1909,10 +1964,7 @@ namespace OsEngine.Market.Servers.Mexc
         {
             order.State = OrderStateType.Fail;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         public void ChangeOrderPrice(Order order, decimal newPrice)
@@ -2172,10 +2224,7 @@ namespace OsEngine.Market.Servers.Mexc
 
             for (int i = 0; i < ordersOnBoard.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(ordersOnBoard[i]);
-                }
+                MyOrderEvent?.Invoke(ordersOnBoard[i]);
             }
         }
 
@@ -2406,6 +2455,15 @@ namespace OsEngine.Market.Servers.Mexc
 
                 IRestResponse response = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePrivateQuery error. Url: " + endPoint + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 return response;
             }
             catch (Exception exception)
@@ -2471,7 +2529,28 @@ namespace OsEngine.Market.Servers.Mexc
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent?.Invoke(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "MexcSpot";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

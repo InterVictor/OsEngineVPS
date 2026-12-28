@@ -44,9 +44,13 @@ public final class TerminalsActivity extends Activity {
     private boolean unavailable;
     /** the open positions and the profit of the day are keyed by the terminal key, the services being restarted by "vps:service" */
     /** Per terminal: open positions and the profit of today (absent until the first answer). */
-    private static final class Stats { int open; double profit; }
+    private static final class Stats { int open; int longs = -1; int shorts = -1; double profit; double month; boolean stale;
+        /** day and month result in money (whatever the display mode is), the capital of the terminal and when it was read */
+        double dayAbs; double monthAbs; double capital = Double.NaN; long capitalTime; }
     private final java.util.Map<String, Stats> stats = new java.util.HashMap<>();
     private McpBridge bridge;
+    /** true after the "not connected" picture was drawn, so the retry every few seconds does not redraw it */
+    private boolean drawnDisconnected;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -58,10 +62,17 @@ public final class TerminalsActivity extends Activity {
         profile = new ProfileStore(this);
         findViewById(R.id.settings_button).setOnClickListener(view ->
             startActivity(new Intent(this, SettingsActivity.class)));
+        ((BarScrollView) findViewById(R.id.scroll_root)).setOnPullListener(this::refreshNow);
         preview =(getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0
             && getIntent().getBooleanExtra("preview_terminals", false);
         if (preview) {
             lastSnapshots.put(TerminalKey.FIRST_VPS, previewSnapshot());
+            for (VpsSnapshot.Terminal demo : lastSnapshots.get(TerminalKey.FIRST_VPS).terminals) {
+                Stats sample = new Stats();
+                sample.open = 5; sample.longs = 3; sample.shorts = 2; sample.profit = 12.5; sample.month = -40.25;
+                sample.dayAbs = 125; sample.monthAbs = -402.5; sample.capital = 10000;
+                stats.put(demo.key(), sample);
+            }
             renderAll();
             status.setText(R.string.terminal_preview);
             return;
@@ -99,18 +110,31 @@ public final class TerminalsActivity extends Activity {
         return result;
     }
 
+    /** pull to refresh: read everything again right now */
+    private void refreshNow() {
+        if (preview || loading) return;
+        status.setText(R.string.terminal_loading);
+        handler.removeCallbacks(refresh);
+        loadSnapshot();
+    }
+
     private void loadSnapshot() {
         handler.removeCallbacks(refresh);
         if (!visible || loading) return;
         java.util.List<String> vps = configuredVps();
         if (!RemoteSsh.isConnected()) {
-            // nothing connected: the sections show what was seen last and a button to connect each VPS
-            if (!lastSnapshots.isEmpty() || vps.size() > 1) renderAll();
+            // nothing connected: the sections show what was seen last (dimmed) and a button to connect each VPS;
+            // the app reconnects by itself, so look again every few seconds and read the data as soon as the link is back
+            if (!drawnDisconnected && (!lastSnapshots.isEmpty() || vps.size() > 1)) renderAll();
+            drawnDisconnected = true;
             status.setText(R.string.status_not_connected);
+            handler.postDelayed(refresh, 3_000);
             return;
         }
+        drawnDisconnected = false;
         loading = true;
         worker.execute(() -> {
+            // step 1: resources and the list of terminals of every VPS, shown at once
             java.util.Map<String, VpsSnapshot> fresh = new java.util.LinkedHashMap<>();
             java.util.Map<String, String> failed = new java.util.HashMap<>();
             for (String id : vps) {
@@ -118,18 +142,22 @@ public final class TerminalsActivity extends Activity {
                 VpsSnapshotReader reader = readers.get(id);
                 if (reader == null) { reader = new VpsSnapshotReader(id); readers.put(id, reader); }
                 try {
-                    VpsSnapshot snapshot = reader.read();
-                    loadStats(snapshot);
-                    fresh.put(id, snapshot);
+                    fresh.put(id, reader.read());
                 } catch (Exception e) {
                     failed.put(id, e.getMessage() == null ? "ошибка" : e.getMessage());
                 }
             }
             runOnUiThread(() -> {
-                loading = false;
                 if (!visible || isDestroyed()) return;
                 lastSnapshots.putAll(fresh);
                 problems = failed;
+                renderAll();
+            });
+            // step 2: open positions and the profit of the day (a request to every terminal), drawn when they are in
+            for (VpsSnapshot snapshot : fresh.values()) loadStats(snapshot);
+            runOnUiThread(() -> {
+                loading = false;
+                if (!visible || isDestroyed()) return;
                 renderAll();
                 handler.postDelayed(refresh, 10_000);
             });
@@ -146,22 +174,85 @@ public final class TerminalsActivity extends Activity {
             try {
                 java.util.Map<String, Object> result = bridge.callBatch(terminal.key(),
                     McpBridge.call("bot_get_list", null),
-                    McpBridge.call("bot_journal_get_equity", new org.json.JSONObject().put("chart_type", mode)));
+                    McpBridge.call("bot_journal_get_equity", new org.json.JSONObject().put("chart_type", mode)),
+                    McpBridge.call("bot_journal_get_open_positions", null));
                 Object list = result.get("bot_get_list");
                 Object equity = result.get("bot_journal_get_equity");
-                if (!(list instanceof org.json.JSONObject) || !(equity instanceof org.json.JSONObject)) continue;
+                if (!(list instanceof org.json.JSONObject) || !(equity instanceof org.json.JSONObject)) { markStale(terminal.key()); continue; }
                 org.json.JSONArray bots = ((org.json.JSONObject) list).optJSONArray("bots");
                 org.json.JSONArray points = ((org.json.JSONObject) equity).optJSONArray("points");
-                if (bots == null) continue;
+                if (bots == null) { markStale(terminal.key()); continue; }
                 Stats value = new Stats();
-                for (int i = 0; i < bots.length(); i++) {
-                    org.json.JSONObject bot = bots.optJSONObject(i);
-                    if (bot != null) value.open += bot.optInt("open_positions_count");
-                }
+                // long / short split of the open positions; unknown (-1) when that answer did not come.
+                // A grid (FS200) on one ticker counts as one position, test positions (emulator, TestPaper) are not counted.
+                Object opened = result.get("bot_journal_get_open_positions");
+                org.json.JSONArray rows = opened instanceof org.json.JSONObject
+                    ? ((org.json.JSONObject) opened).optJSONArray("positions") : null;
+                OpenPositionCount count = OpenPositionCount.of(bots, rows);
+                value.open = count.total;
+                value.longs = count.longs;
+                value.shorts = count.shorts;
+                AlertCenter.setEmulatorBots(terminal.key(), OpenPositionCount.emulatorBots(bots));
                 value.profit = points == null ? 0 : DayProfit.today(points);
+                value.month = points == null ? 0 : DayProfit.thisMonth(points);
+                // the summary needs the result in money: the same curve when the mode is «Абсолют», else one more request
+                org.json.JSONArray money = points;
+                if (!DayProfit.ABSOLUTE.equals(mode)) {
+                    try {
+                        Object absolute = bridge.callBatch(terminal.key(), McpBridge.call("bot_journal_get_equity",
+                            new org.json.JSONObject().put("chart_type", DayProfit.ABSOLUTE))).get("bot_journal_get_equity");
+                        money = absolute instanceof org.json.JSONObject
+                            ? ((org.json.JSONObject) absolute).optJSONArray("points") : null;
+                    } catch (Exception e) { money = null; }
+                }
+                value.dayAbs = money == null ? Double.NaN : DayProfit.today(money);
+                value.monthAbs = money == null ? Double.NaN : DayProfit.thisMonth(money);
+                // the capital changes slowly: read it once a minute, keep the previous value in between
+                Stats previous;
+                synchronized (stats) { previous = stats.get(terminal.key()); }
+                if (previous != null) { value.capital = previous.capital; value.capitalTime = previous.capitalTime; }
+                if (System.currentTimeMillis() - value.capitalTime > 60_000) {
+                    double capital = loadCapital(terminal.key());
+                    if (!Double.isNaN(capital)) { value.capital = capital; value.capitalTime = System.currentTimeMillis(); }
+                }
                 synchronized (stats) { stats.put(terminal.key(), value); }
-            } catch (Exception ignored) { /* keep the previous numbers */ }
+            } catch (Exception ignored) { markStale(terminal.key()); }   // keep the previous numbers, shown dimmed
         }
+    }
+
+    /** the money on the portfolios of all connections of the terminal ("Средства сейчас"); NaN when it could not be read */
+    private double loadCapital(String key) {
+        try {
+            Object response = bridge.callBatch(key, McpBridge.call("server_management_get_list", null))
+                .get("server_management_get_list");
+            if (!(response instanceof org.json.JSONArray)) return Double.NaN;
+            org.json.JSONArray servers = (org.json.JSONArray) response;
+            double total = 0;
+            boolean any = false;
+            for (int i = 0; i < servers.length(); i++) {
+                org.json.JSONObject server = servers.optJSONObject(i);
+                if (server == null || server.optString("type").isEmpty()) continue;
+                Object value = bridge.callBatch(key, McpBridge.call("server_instance_get_portfolios",
+                    new org.json.JSONObject().put("type", server.optString("type")).put("number", server.optInt("number"))))
+                    .get("server_instance_get_portfolios");
+                if (!(value instanceof org.json.JSONObject)) continue;
+                org.json.JSONArray items = ((org.json.JSONObject) value).optJSONArray("portfolios");
+                if (items == null) continue;
+                for (int j = 0; j < items.length(); j++) {
+                    org.json.JSONObject item = items.optJSONObject(j);
+                    if (item == null || "FinamVirtual".equals(item.optString("number"))) continue;
+                    double current = item.optDouble("valueCurrent", Double.NaN);
+                    if (Double.isNaN(current)) continue;
+                    total += current;
+                    any = true;
+                }
+            }
+            return any ? total : Double.NaN;
+        } catch (Exception e) { return Double.NaN; }
+    }
+
+    private void markStale(String key) {
+        synchronized (stats) { Stats value = stats.get(key); if (value != null) value.stale = true; }
     }
 
     /** One section per VPS: its name (when there are several), its resources and its terminals, or a button to connect it. */
@@ -240,6 +331,7 @@ public final class TerminalsActivity extends Activity {
         ((TextView) section.findViewById(R.id.cpu_total)).setText(snapshot.cores > 0 ? coresText(snapshot.cores) : "");
         ((TextView) section.findViewById(R.id.ram_total)).setText(snapshot.ramTotal > 0 ? gigabytes(snapshot.ramTotal) : "");
         ((TextView) section.findViewById(R.id.disk_total)).setText(snapshot.diskTotal > 0 ? gigabytes(snapshot.diskTotal) : "");
+        fillSummary(section.findViewById(R.id.summary_panel), snapshot);
         LinearLayout terminalList = section.findViewById(R.id.terminal_list);
         terminalList.removeAllViews();
         if (snapshot.terminals.isEmpty()) {
@@ -251,6 +343,81 @@ public final class TerminalsActivity extends Activity {
             if (available && RemoteSsh.isConnected(terminal.vpsId)) AlertCenter.ensureStream(this, terminal.key());
             terminalList.addView(card(terminal));
         }
+    }
+
+    /**
+     * The totals of the terminals of one VPS: how many are running, the open positions (long / short), the capital and the
+     * result of the day and of the month. In the mode «Абсолют» the results are money; in the percent modes they are the
+     * percent of the total capital (the percent per contract has no meaning for a sum, so it is shown like the deposit one).
+     */
+    private void fillSummary(LinearLayout panel, VpsSnapshot snapshot) {
+        panel.removeAllViews();
+        int running = 0, open = 0, longs = 0, shorts = 0, known = 0;
+        boolean splitKnown = true, stale = false, capitalKnown = false;
+        double capital = 0, day = 0, month = 0;
+        boolean resultKnown = true;
+        for (VpsSnapshot.Terminal terminal : snapshot.terminals) {
+            if ("active".equals(terminal.state)) running++;
+            Stats value;
+            synchronized (stats) { value = stats.get(terminal.key()); }
+            if (value == null) continue;
+            known++;
+            open += value.open;
+            if (value.longs >= 0) { longs += value.longs; shorts += value.shorts; } else splitKnown = false;
+            if (value.stale || unavailable) stale = true;
+            if (!Double.isNaN(value.capital)) { capital += value.capital; capitalKnown = true; }
+            if (Double.isNaN(value.dayAbs) || Double.isNaN(value.monthAbs)) resultKnown = false;
+            else { day += value.dayAbs; month += value.monthAbs; }
+        }
+        String mode = DayProfit.mode(this);
+        boolean money = DayProfit.ABSOLUTE.equals(mode);
+        panel.addView(summaryRow("Терминалов подключено", running + "/" + snapshot.terminals.size(), R.color.text_primary));
+        LinearLayout positions = summaryRow("Открытых позиций", known == 0 ? "—" : String.valueOf(open), R.color.text_primary);
+        if (known > 0 && splitKnown) {
+            TextView split = (TextView) positions.getChildAt(1);
+            split.setText(open + "   ");
+            TextView longText = label(String.valueOf(longs), 14, R.color.connected);
+            TextView slash = label(" / ", 14, R.color.text_secondary);
+            TextView shortText = label(String.valueOf(shorts), 14, R.color.loss);
+            positions.addView(longText);
+            positions.addView(slash);
+            positions.addView(shortText);
+        }
+        panel.addView(positions);
+        panel.addView(summaryRow("Капитал", capitalKnown ? groups(capital) : "—", R.color.text_primary));
+        boolean percentOk = money || (capitalKnown && capital > 0);
+        panel.addView(summaryRow("За день", resultText(day, capital, money, resultKnown && known > 0 && percentOk),
+            resultColor(day, resultKnown && known > 0 && percentOk)));
+        panel.addView(summaryRow("За месяц", resultText(month, capital, money, resultKnown && known > 0 && percentOk),
+            resultColor(month, resultKnown && known > 0 && percentOk)));
+        if (stale) panel.setAlpha(0.45f); else panel.setAlpha(1f);
+    }
+
+    private LinearLayout summaryRow(String name, String value, int color) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(3), 0, dp(3));
+        TextView left = label(name, 14, R.color.text_secondary);
+        row.addView(left, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView right = label(value, 16, color);
+        right.setTypeface(null, android.graphics.Typeface.BOLD);
+        row.addView(right);
+        return row;
+    }
+
+    private String resultText(double value, double capital, boolean money, boolean known) {
+        if (!known) return "—";
+        return money ? DayProfit.format(value, DayProfit.ABSOLUTE) : DayProfit.format(value / capital * 100, DayProfit.DEPOSIT);
+    }
+
+    private int resultColor(double value, boolean known) {
+        return !known || Math.abs(value) < 0.005 ? R.color.text_primary : value > 0 ? R.color.connected : R.color.loss;
+    }
+
+    /** 12 345.67 */
+    private String groups(double value) {
+        return String.format(Locale.US, "%,.2f", value).replace(',', ' ');
     }
 
     /** journalTab: 0 «Эквити» (chart), 1 «Открытые позиции»; the zone opens that journal tab of the terminal. */
@@ -270,6 +437,16 @@ public final class TerminalsActivity extends Activity {
         TextView text = label(caption, 11, R.color.text_secondary);
         text.setGravity(Gravity.CENTER);
         zone.addView(text, new LinearLayout.LayoutParams(-2, -2));
+        return zone;
+    }
+
+    /** the tile of the result for a period ("за день" / "за месяц"): the number is coloured by its sign, null while unknown */
+    private View profitZone(Double profit, String period, boolean old, String mode, VpsSnapshot.Terminal terminal) {
+        int color = profit == null || Math.abs(profit) < 0.005 ? R.color.text_primary
+            : profit > 0 ? R.color.connected : R.color.loss;
+        View zone = statZone(profit == null ? "—" : DayProfit.format(profit, mode),
+            period + " · " + (old ? "старые данные" : DayProfit.label(mode).toLowerCase(Locale.ROOT)), color, 0, terminal);
+        if (old) zone.setAlpha(0.45f);
         return zone;
     }
 
@@ -294,14 +471,34 @@ public final class TerminalsActivity extends Activity {
         Stats value;
         synchronized (stats) { value = stats.get(terminal.key()); }
         String mode = DayProfit.mode(this);
-        header.addView(statZone(value == null ? "—" : String.valueOf(value.open),
-            "открытых позиций", R.color.text_primary, 1, terminal),
-            new LinearLayout.LayoutParams(0, dp(78), 1));
-        int profitColor = value == null || Math.abs(value.profit) < 0.005 ? R.color.text_primary
-            : value.profit > 0 ? R.color.connected : R.color.loss;
-        header.addView(statZone(value == null ? "—" : DayProfit.format(value.profit, mode),
-            "за день · " + DayProfit.label(mode).toLowerCase(Locale.ROOT), profitColor, 0, terminal),
-            new LinearLayout.LayoutParams(0, dp(78), 1.25f));
+        boolean old = value != null && (value.stale || unavailable);
+        View openZone = statZone(value == null ? "—" : String.valueOf(value.open),
+            old ? "открытых · старые данные" : "открытых позиций", R.color.text_primary, 1, terminal);
+        // under the total, smaller: how many of them are long (green) and short (red)
+        if (value != null && value.longs >= 0) {
+            LinearLayout split = new LinearLayout(this);
+            split.setGravity(Gravity.CENTER);
+            TextView longs = label(String.valueOf(value.longs), 13, R.color.connected);
+            TextView slash = label(" / ", 13, R.color.text_secondary);
+            TextView shorts = label(String.valueOf(value.shorts), 13, R.color.loss);
+            split.addView(longs);
+            split.addView(slash);
+            split.addView(shorts);
+            LinearLayout.LayoutParams splitParams = new LinearLayout.LayoutParams(-2, -2);
+            splitParams.topMargin = dp(10);
+            ((LinearLayout) openZone).addView(split, splitParams);
+        }
+        if (old) openZone.setAlpha(0.45f);
+        // the open positions tile is as tall as the two profit tiles (day, then month under it)
+        header.addView(openZone, new LinearLayout.LayoutParams(0, dp(164), 1));
+        LinearLayout profits = new LinearLayout(this);
+        profits.setOrientation(LinearLayout.VERTICAL);
+        header.addView(profits, new LinearLayout.LayoutParams(0, -2, 1.25f));
+        profits.addView(profitZone(value == null ? null : value.profit, "за день", old, mode, terminal),
+            new LinearLayout.LayoutParams(-1, dp(78)));
+        LinearLayout.LayoutParams monthParams = new LinearLayout.LayoutParams(-1, dp(78));
+        monthParams.topMargin = dp(8);
+        profits.addView(profitZone(value == null ? null : value.month, "за месяц", old, mode, terminal), monthParams);
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams actionsParams = new LinearLayout.LayoutParams(dp(96), -2);

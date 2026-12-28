@@ -323,6 +323,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                     // Значки входа/выхода и индикаторы, настроенные ботом, — на графике всегда, вне
                     // зависимости от того, какая боковая вкладка сейчас выбрана (в отличие от таблиц ниже).
                     await RefreshChartPositionsAsync();
+                    await RefreshChartGridLinesAsync(candles);
 
                     DateTime lastCandleTimeUtc = candles[candles.Count - 1].TimeStart;
                     if (lastCandleTimeUtc != _lastIndicatorRefreshCandleTimeUtc)
@@ -405,6 +406,8 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 // однозначно совпадает с _tabName этого окна.
                 if (!string.Equals(ReadString(p, "bot_name"), _tabName, StringComparison.OrdinalIgnoreCase)) continue;
 
+                RememberPositionCreateTime(p);
+
                 Position position = BuildChartPosition(p, closed);
                 if (position == null) continue;
 
@@ -441,7 +444,11 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         {
             decimal volume = ReadDecimal(p, "volume");
             decimal entryPrice = ReadDecimal(p, "entry_price");
-            DateTime openTime = ReadDateTime(p, "open_time");
+            // first_trade_time - время первого исполнения заявки открытия (сервер с 09.12.2026). open_time в ядре
+            // OsEngine = время создания позиции (Position.TimeOpen возвращает TimeCreate), а у сетки все позиции
+            // создаются в момент выставления лимиток - без этого значки входа стояли столбиком на одной свече.
+            DateTime openTime = ReadDateTime(p, "first_trade_time");
+            if (openTime == DateTime.MinValue) openTime = ReadDateTime(p, "open_time");
             if (openTime == DateTime.MinValue) openTime = ReadDateTime(p, "time_create");
             if (volume <= 0 || entryPrice <= 0 || openTime == DateTime.MinValue) return null;
 
@@ -927,9 +934,10 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
         private async System.Threading.Tasks.Task RefreshClosedPositionsAsync()
         {
-            // The Lite shared positions tab shows closed positions from every robot.
-            // Keep that same scope in the VPS chart's historical positions panel.
-            JsonElement response = await _client.CallToolAsync("bot_journal_get_closed_positions", new { limit = 500 });
+            // The shared positions tab of the main window shows closed positions of every robot; the chart window of a
+            // tab shows its own, like the open positions: this robot's journal, then only the rows of this tab
+            // (RenderPositionRows; for a screener its own tab and its securities, for one security only that one).
+            JsonElement response = await _client.CallToolAsync("bot_journal_get_closed_positions", new { bot_name = _botId, limit = 500 });
             RenderPositionRows(_closedPositionsGrid, response, true);
         }
 
@@ -980,7 +988,8 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 // ответе bot_journal_get_open_positions: сервер кладёт туда имя ВКЛАДКИ (tab.TabName), а не
                 // общее имя бота, и оно однозначно совпадает с _tabName этого окна.
                 // у скринера вкладка позиции — дочерняя («<бумага> <имя скринера>»): IsOwnTab принимает и её
-                if (!closed && !IsOwnTab(ReadString(p, "bot_name"))) continue;
+                // и закрытые, и открытые: позиции только этой вкладки (закрытые раньше брались со всех роботов)
+                if (!IsOwnTab(ReadString(p, "bot_name"))) continue;
                 // 1:1 с Journal/Internal/PositionController.GetRow (и с тем же фиксом в RobotsVpsJournalUi):
                 // каждая ячейка — DataGridViewTextBoxCell, включая колонки 0-4 (в DataGridFactory.GetDataGridPosition
                 // это DataGridViewButtonColumn). Обычный grid.Rows.Add() берёт CellTemplate колонки и создал бы там

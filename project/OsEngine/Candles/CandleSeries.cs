@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using OsEngine.Candles.Series;
 using OsEngine.Market.Servers.Tester;
 
 namespace OsEngine.Entity
@@ -164,22 +165,25 @@ namespace OsEngine.Entity
         {
             get
             {
-                if (CandlesAll == null)
-                {
-                    return null;
-                }
-
                 List<Candle> history = CandlesAll;
 
-                if (history == null ||
-                    history.Count == 0)
+                if (history == null)
                 {
                     return null;
                 }
 
-                if (history[history.Count - 1].State != CandleState.Finished)
+                // список может параллельно перестраиваться: Count снимаем один раз, живой индекс не перечитываем
+                int count = history.Count;
+
+                if (count == 0 ||
+                    history[count - 1] == null)
                 {
-                    return history.GetRange(0, history.Count - 1);
+                    return null;
+                }
+
+                if (history[count - 1].State != CandleState.Finished)
+                {
+                    return history.GetRange(0, count - 1);
                 }
 
                 return history;
@@ -199,6 +203,16 @@ namespace OsEngine.Entity
         public bool IsSendInStandardStarter;
 
         /// <summary>
+        /// flag. The series was activated without full candle history and must repeat the history request on reconnect
+        /// </summary>
+        public bool HistoryPending
+        {
+            get { return _historyPending; }
+            set { _historyPending = value; }
+        }
+        private bool _historyPending;
+
+        /// <summary>
         /// whether to keep loading the object
         /// </summary>
         private bool _isStoped;
@@ -209,6 +223,14 @@ namespace OsEngine.Entity
         public void Stop()
         {
             _isStoped = true;
+        }
+
+        /// <summary>
+        /// the series was stopped (unsubscribed). A stopped series is not started by the manager anymore
+        /// </summary>
+        public bool IsStopped
+        {
+            get { return _isStoped; }
         }
 
         /// <summary>
@@ -245,11 +267,20 @@ namespace OsEngine.Entity
                 }
                 UpDateCandle(trades[i].Time, trades[i].Price, trades[i].Volume, false, trades[i].Side);
 
-                List<Trade> tradesInCandle = CandlesAll[CandlesAll.Count - 1].Trades;
+                // snapshot. If the realization was destroyed mid-load, CandlesAll is null.
+                // abort without _isStarted. The manager logs the abort and does not activate the series (bug-0077)
+                List<Candle> candles = CandlesAll;
+
+                if (candles == null || candles.Count == 0)
+                {
+                    return;
+                }
+
+                List<Trade> tradesInCandle = candles[candles.Count - 1].Trades;
 
                 tradesInCandle.Add(trades[i]);
 
-                CandlesAll[CandlesAll.Count - 1].Trades = tradesInCandle;
+                candles[candles.Count - 1].Trades = tradesInCandle;
             }
             UpdateChangeCandle();
 
@@ -336,7 +367,12 @@ namespace OsEngine.Entity
                 return;
             }
 
-            if (TimeFrameBuilder.CandleCreateMethodType != "Simple")
+            // TimeShiftCandle тоже закрываем по времени сервера: без этого свеча со сдвигом на неликвидной бумаге ждала первой сделки
+            // следующего интервала (до минуты и дольше, разбор 2026-12-02: HUSDT.P 06:45:58, BERAUSDT.P 15:00:59 вместо :10/:20)
+            TimeShiftCandle shiftRealization = TimeFrameBuilder.CandleSeriesRealization as TimeShiftCandle;
+
+            if (TimeFrameBuilder.CandleCreateMethodType != "Simple"
+                && shiftRealization == null)
             {
                 return;
             }
@@ -359,7 +395,12 @@ namespace OsEngine.Entity
                 return;
             }
 
-            if (lastCandle.TimeStart.Add(TimeFrameSpan) < time.AddSeconds(-5))
+            DateTime candleEnd =
+                shiftRealization != null
+                ? shiftRealization.GetCandleEndTime(lastCandle)
+                : lastCandle.TimeStart.Add(TimeFrameSpan);
+
+            if (candleEnd < time.AddSeconds(-5))
             {
                 // пришло время закрыть свечу
                 lastCandle.State = CandleState.Finished;
@@ -504,12 +545,18 @@ namespace OsEngine.Entity
 
         private void UpDateCandle(DateTime time, decimal price, decimal volume, bool canPushUp, Side side)
         {
+            if (TimeFrameBuilder == null || TimeFrameBuilder.CandleSeriesRealization == null)
+            {
+                return;
+            }
+
             TimeFrameBuilder.CandleSeriesRealization.UpDateCandle(time, price, volume, canPushUp, side);
         }
 
         public void UpdateAllCandles()
         {
-            if (CandlesAll == null)
+            // An update event with no candles carries no data and breaks list-trusting subscribers.
+            if (CandlesAll == null || CandlesAll.Count == 0)
             {
                 return;
             }

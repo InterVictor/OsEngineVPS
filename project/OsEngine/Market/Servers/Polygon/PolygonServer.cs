@@ -88,7 +88,7 @@ namespace OsEngine.Market.Servers.Polygon
                 SendLogMessage($"Connect: Error connect - {exception.Message}", LogMessageType.Error);
 
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
 
                 return;
             }                        
@@ -153,7 +153,7 @@ namespace OsEngine.Market.Servers.Polygon
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -257,10 +257,7 @@ namespace OsEngine.Market.Servers.Polygon
                     }
                 }
 
-                if (SecurityEvent != null)
-                {
-                    SecurityEvent(securities);
-                }
+                SecurityEvent?.Invoke(securities);
             }
             catch (Exception e)
             {
@@ -635,10 +632,28 @@ namespace OsEngine.Market.Servers.Polygon
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Polygon";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

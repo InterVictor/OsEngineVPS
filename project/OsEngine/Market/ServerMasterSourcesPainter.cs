@@ -153,6 +153,7 @@ namespace OsEngine.Market
 
                 if (_gridSources != null)
                 {
+                    _gridSources.HandleCreated -= GridSources_HandleCreated;
                     _gridSources.DoubleClick -= _gridSources_DoubleClick;
                     _gridSources.DataError -= _gridSources_DataError;
                     _gridSources.CellMouseClick -= _gridSources_CellMouseClick;
@@ -195,6 +196,8 @@ namespace OsEngine.Market
             DataGridView newGrid = DataGridFactory.GetDataGridServers();
             newGrid.ScrollBars = ScrollBars.Vertical;
             _gridSources = newGrid;
+            // bug-0798: сброс pending-репейна, накопленного статус-ивентами до создания хэндла
+            _gridSources.HandleCreated += GridSources_HandleCreated;
             _gridSources.DoubleClick += _gridSources_DoubleClick;
             _gridSources.Click += _gridSources_Click;
             _gridSources.CellMouseClick += _gridSources_CellMouseClick;
@@ -206,6 +209,30 @@ namespace OsEngine.Market
         private void _gridSources_DataError(object sender, DataGridViewDataErrorEventArgs e)
         {
             ServerMaster.Log?.ProcessMessage(e.ToString(), Logging.LogMessageType.Error);
+        }
+
+        // shortcut: кэш иконки пина на век процесса: грузится один раз, никогда не диспозится.
+        // Явный диспоуз (Rows.Clear/Dispose) дал бы ObjectDisposedException на следующем репейнте.
+        // Полный размер pinBar.png сохраняется (вид не меняем). Коллеры только на UI-потоке
+        // (RePaintSourceGrid маршалится через Invoke), ленивая инициализация без локов безопасна — как 0098.
+        private static Bitmap _pinBar;
+        private static bool _pinBarLoadFailed;
+
+        private static Bitmap GetPinBarImage()
+        {
+            if (_pinBar == null && _pinBarLoadFailed == false)
+            {
+                try
+                {
+                    _pinBar = new Bitmap(System.Windows.Forms.Application.StartupPath + "\\Images\\pinBar.png");
+                }
+                catch (Exception)
+                {
+                    _pinBarLoadFailed = true; // неудача кэшируется, повторного file I/O нет
+                }
+            }
+
+            return _pinBar;
         }
 
         private void RePaintSourceGrid()
@@ -277,7 +304,7 @@ namespace OsEngine.Market
                     if (isAttached == true)
                     {
                         DataGridViewImageCell imageCell = new DataGridViewImageCell();
-                        Bitmap bmp = new Bitmap(System.Windows.Forms.Application.StartupPath + "\\Images\\pinBar.png");
+                        Bitmap bmp = GetPinBarImage();
                         imageCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
                         imageCell.Value = bmp;
                         row1.Cells.Add(imageCell);
@@ -349,7 +376,7 @@ namespace OsEngine.Market
                     else if (isAttached == true)
                     {
                         DataGridViewImageCell imageCell = new DataGridViewImageCell();
-                        Bitmap bmp = new Bitmap(System.Windows.Forms.Application.StartupPath + "\\Images\\pinBar.png");
+                        Bitmap bmp = GetPinBarImage();
                         imageCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
                         imageCell.Value = bmp;
                         row1.Cells.Add(imageCell);
@@ -444,7 +471,81 @@ namespace OsEngine.Market
 
         private void ServerStatusChangeEvent(string newState)
         {
-            RePaintSourceGrid();
+            // статус-ивенты пачками при reconnect-флейпинге схлопываются в один репейнт;
+            // newState игнорируется — репейнт идемпотентен, читает живые состояния (паттерн 0098)
+            RequestSourceRepaint();
+        }
+
+        private int _sourceRepaintScheduled;
+
+        private void RequestSourceRepaint()
+        {
+            if (Interlocked.CompareExchange(ref _sourceRepaintScheduled, 1, 0) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                // хэндл не создан (грид ещё не рендерился) — штатный пропуск без броска.
+                // bug-0798: флаг НЕ сбрасывается — репейнт остаётся pending и будет исполнен
+                // один раз на GridSources_HandleCreated (первая отрисовка вкладки). Иначе
+                // статус-ивенты до первого показа вкладки теряются и грид зависает на снапшоте.
+                // Внутри try: гонка обнуления поля дала бы NRE мимо try — поэтому гард под try, а не перед ним
+                if (_gridSources == null || !_gridSources.IsHandleCreated)
+                {
+                    return;
+                }
+
+                _gridSources.BeginInvoke(new Action(SourceRepaintIfScheduled));
+            }
+            catch (Exception ex)
+            {
+                // гонка Dispose/шейдаун между гардом и enqueue: сбросить флаг, иначе коалесинг залипнет
+                Interlocked.Exchange(ref _sourceRepaintScheduled, 0);
+                ServerMaster.Log?.ProcessMessage("ServerMasterSourcesPainter source repaint enqueue failed: " + ex, Logging.LogMessageType.System);
+            }
+        }
+
+        private void SourceRepaintIfScheduled()
+        {
+            try
+            {
+                // сброс до репейна: ивенты, пришедшие во время долгого репейна,
+                // поставят флаг заново и получат финальное состояние
+                Interlocked.Exchange(ref _sourceRepaintScheduled, 0);
+                RePaintSourceGrid();
+            }
+            catch (ObjectDisposedException)
+            {
+                // окно закрывается. no-op. Прочие исключения не достигают сюда:
+                // тело RePaintSourceGrid целиком в своём try/catch
+            }
+        }
+
+        private void GridSources_HandleCreated(object sender, EventArgs e)
+        {
+            try
+            {
+                // bug-0798: статус-ивенты, пришедшие до создания хэндла, оставили pending-флаг.
+                // Сбрасываем его ровно одним репейном на первой отрисовке вкладки; сброс флага
+                // делает SourceRepaintIfScheduled на UI-потоке перед репейном (U1): прямой вызов
+                // отсюда вошёл бы в layout-реэнтр, а сброс тут раньше времени открыл бы гонку
+                // «ивент успел между сбросом и репейном» с потерей финального состояния.
+                if (_sourceRepaintScheduled == 0)
+                {
+                    return;
+                }
+
+                _gridSources.BeginInvoke(new Action(SourceRepaintIfScheduled));
+            }
+            catch (Exception ex)
+            {
+                // хэндл умирает между созданием и enqueue: pending неисполним, снимаем флаг,
+                // иначе коалесинг заблокирует все будущие репейны живому уже контролу
+                Interlocked.Exchange(ref _sourceRepaintScheduled, 0);
+                ServerMaster.Log?.ProcessMessage("ServerMasterSourcesPainter handle-created flush failed: " + ex, Logging.LogMessageType.System);
+            }
         }
 
         private void ServerMaster_ServerDeleteEvent(IServer server)

@@ -74,6 +74,8 @@ namespace OsEngine.Robots.Sectors
 
         private Dictionary<string, DateTime> _lastLogicCandleBySecurity = new Dictionary<string, DateTime>();
 
+        private bool _serverTimeMissingLogged; // server time is server-global (BotTabSimple:1360 -> ConnectorCandles.MarketTime:1908 -> _myServer.ServerTime), deployment is single-server; do not port this sticky form to multi-server bots without per-server state
+
         #endregion
 
         #region Parameters
@@ -739,7 +741,33 @@ namespace OsEngine.Robots.Sectors
 
             _lastLogicCandleBySecurity[tab.Connector.SecurityName] = lastCandleTime;
 
-            if (_tradePeriodsSettings.CanTradeThisTime(tab.TimeServerCurrent) == false)
+            DateTime serverTime = tab.TimeServerCurrent;
+
+            if (serverTime == DateTime.MinValue)
+            {
+                if (_serverTimeMissingLogged == false)
+                {
+                    try
+                    {
+                        _serverTimeMissingLogged = true;
+                        SendNewLogMessage("Server time is not received yet. Sector set trading is suspended until first data from the server.", LogMessageType.System);
+                    }
+                    catch { }
+                }
+                return;
+            }
+
+            if (_serverTimeMissingLogged == true)
+            {
+                try
+                {
+                    _serverTimeMissingLogged = false;
+                    SendNewLogMessage("Server time is received. Sector set trading is resumed.", LogMessageType.System);
+                }
+                catch { }
+            }
+
+            if (_tradePeriodsSettings.CanTradeThisTime(serverTime) == false)
             {
                 // в неторговое время отменяем заявки на вход и деактивируем стопы позиций
                 tab.BuyAtStopCancel();
@@ -820,9 +848,9 @@ namespace OsEngine.Robots.Sectors
                         continue;
                     }
 
-                    decimal lastRsi = rsi.DataSeries[0].Last;
+                    decimal lastRsi = GetLastRsi(tab);
 
-                    if (lastRsi == 0)
+                    if (lastRsi < 0)
                     {
                         continue;
                     }
@@ -861,7 +889,7 @@ namespace OsEngine.Robots.Sectors
 
             decimal tabRsi = GetLastRsi(tab);
 
-            if (tabRsi == 0)
+            if (tabRsi < 0)
             {
                 return false;
             }
@@ -874,7 +902,7 @@ namespace OsEngine.Robots.Sectors
             {
                 decimal rsi = GetLastRsi(sector.Screener.Tabs[i]);
 
-                if (rsi == 0)
+                if (rsi < 0)
                 {
                     continue;
                 }
@@ -911,11 +939,13 @@ namespace OsEngine.Robots.Sectors
             return tabRsi <= minRsi;
         }
 
+        // -1 = «нет прогретых данных» (сентинел). First-write RSI — индекс length+21:
+        // в RSI.cs окно прогрева с константой 20, ниже порога Last = padding-0 серии — не отличить от настоящего 0 RSI
         private decimal GetLastRsi(BotTabSimple tab)
         {
             if (tab.Indicators == null || tab.Indicators.Count < 3)
             {
-                return 0;
+                return -1;
             }
 
             Aindicator rsi = (Aindicator)tab.Indicators[2];
@@ -923,9 +953,11 @@ namespace OsEngine.Robots.Sectors
             if (rsi.DataSeries == null
                 || rsi.DataSeries.Count == 0
                 || rsi.DataSeries[0].Values == null
-                || rsi.DataSeries[0].Values.Count == 0)
+                || rsi.DataSeries[0].Values.Count == 0
+                || tab.CandlesAll == null
+                || tab.CandlesAll.Count < _rsiLength.ValueInt + 22)
             {
-                return 0;
+                return -1;
             }
 
             return rsi.DataSeries[0].Last;
@@ -1078,6 +1110,12 @@ namespace OsEngine.Robots.Sectors
             else if (_volumeType.ValueString == "Contract currency")
             {
                 decimal contractPrice = tab.PriceBestAsk;
+
+                if (contractPrice == 0)
+                {
+                    return 0;
+                }
+
                 volume = _volume.ValueDecimal / contractPrice;
 
                 if (StartProgram == StartProgram.IsOsTrader)
@@ -1143,6 +1181,11 @@ namespace OsEngine.Robots.Sectors
                 }
 
                 decimal moneyOnPosition = portfolioPrimeAsset * (_volume.ValueDecimal / 100);
+
+                if (tab.PriceBestAsk == 0 || tab.Security.Lot <= 0)
+                {
+                    return 0;
+                }
 
                 decimal qty = moneyOnPosition / tab.PriceBestAsk / tab.Security.Lot;
 

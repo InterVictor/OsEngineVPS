@@ -57,6 +57,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
             LoadSettings();
             UpdateComputerKeyStatus();
+            EnsureKeyFile();
         }
 
         public string ProfileId => _profileId;
@@ -229,6 +230,24 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 : "SSH key of this computer: not registered — connect once with the root password";
         }
 
+        // the registered key as an OpenSSH key file + ssh config alias, so ssh/scp and the scripts of the repository log in
+        // without asking for a key (~\.ssh\osengine_vps_<host>, alias osengine-v<id>)
+        private void EnsureKeyFile()
+        {
+            if (_computerKey == null || string.IsNullOrWhiteSpace(TextBoxSshHost.Text) || string.IsNullOrWhiteSpace(TextBoxSshUser.Text)) return;
+
+            try
+            {
+                VpsSshCredentials credentials = VpsSshCredentials.Create(TextBoxSshHost.Text, TextBoxSshUser.Text, null, _computerKey, null, null);
+                string problem = VpsSshKeyFile.Ensure(_profileId, credentials, _computerKey);
+                if (problem != null) AppendLog(problem);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("SSH key file for ssh/scp was not written: " + ex.Message);
+            }
+        }
+
         private async Task RegisterComputerKeyAsync(VpsSshCredentials credentials)
         {
             try
@@ -241,6 +260,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 PasswordBoxSshPassword.Password = "";
                 SaveSettings();
                 UpdateComputerKeyStatus();
+                EnsureKeyFile();
                 AppendLog("From now on this computer logs in with its own key; the root password was removed from the settings");
             }
             catch (Exception ex)
@@ -437,6 +457,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 }
 
                 _instances = instances;
+                UpdatePackageText();   // the package line also says when the terminals run a newer build
                 VpsRemoteSession.SetSsh(_profileId, CreateCredentials(), tunnel.RunCommandAsync, instances);
 
                 await SampleMetricsAsync(tunnel, instances).ConfigureAwait(true);
@@ -450,6 +471,36 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
                 int localBase = int.Parse(TextBoxSshLocalPort.Text, CultureInfo.InvariantCulture);
                 bool changed = false;
+
+                // A terminal that keeps reconnecting may have got another MCP key on the server (a migration or a restore
+                // brings the key of the source terminal along, while this window connected to the new empty terminal with
+                // the key it had before): read the key again; if it differs, drop the connection — the loop below connects
+                // again with the new key and the .mcp.json entry is rewritten.
+                foreach (TerminalConnection stuck in _terminals.Values.Where(t => t.Reconnecting).ToList())
+                {
+                    VpsInstance stuckInstance = instances.FirstOrDefault(i => i.IsActive && string.Equals(i.Name, stuck.Name, StringComparison.OrdinalIgnoreCase));
+
+                    if (stuckInstance == null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        string currentKey = await VpsInstances.ReadKeyAsync(tunnel.RunCommandAsync, stuckInstance).ConfigureAwait(true);
+
+                        if (!string.IsNullOrEmpty(currentKey) && currentKey != stuck.ApiKey)
+                        {
+                            DropTerminal(stuck);
+                            AppendLog($"Terminal \"{stuckInstance.Title}\": its MCP key on the server has changed — connecting again with the new key");
+                            changed = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog($"Terminal \"{stuckInstance.Title}\": could not re-read its key: {ex.Message}");
+                    }
+                }
 
                 foreach (VpsInstance instance in instances.Where(i => i.IsActive && !_terminals.ContainsKey(i.Name)))
                 {
@@ -1003,18 +1054,21 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
         #endregion
 
-        #region Maintenance: update build, upload robots, clean logs, reboot VPS
+        #region Maintenance: update build, upload robots, clean logs, system updates, reboot VPS
 
         private void UpdatePackageText()
         {
             try
             {
                 string version = VpsProvisioner.LocalPackageVersion();
-                string path = VpsProvisioner.LocalPath(VpsProvisioner.PackageFileName);
+                string path = VpsProvisioner.PackagePath();
+                DateTime? time = VpsProvisioner.LocalPackageTimeUtc();
+                int newer = _instances.Count(i => VpsProvisioner.RunsNewerBuild(i, version, time));
 
                 TextBlockPackage.Text = version == null
                     ? "No build package in the VpsServer folder — \"Update build\" is not available"
-                    : $"Build package on this computer: {version} ({File.GetLastWriteTime(path):dd.MM.yyyy HH:mm})";
+                    : $"Build package on this computer: {version} ({File.GetLastWriteTime(path):dd.MM.yyyy HH:mm})"
+                      + (newer > 0 ? $". OLDER than the build of {newer} terminal(s) — they are not updated with it" : "");
             }
             catch (Exception ex)
             {
@@ -1074,12 +1128,24 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 return (VpsUpdateOutcome.Failed, "no build package on this computer");
             }
 
-            // a stopped terminal stays stopped: the update restarts the service, so only running ones are updated
+            // a stopped terminal stays stopped: the update restarts the service, so only running ones are updated;
+            // a terminal on a newer build than this package is left alone (the update would roll it back)
             List<VpsInstance> running = _instances.Where(i => i.IsActive).ToList();
-            List<VpsInstance> toUpdate = running.Where(i => i.Build != version).ToList();
+            DateTime? packageTime = VpsProvisioner.LocalPackageTimeUtc();
+            List<VpsInstance> newer = running.Where(i => VpsProvisioner.RunsNewerBuild(i, version, packageTime)).ToList();
+            List<VpsInstance> toUpdate = running.Where(i => i.Build != version && !newer.Contains(i)).ToList();
+            string newerText = newer.Count == 0 ? "" :
+                $"Not updated — they run a build installed after this package was made ({packageTime?.ToLocalTime():dd.MM.yyyy HH:mm}), "
+                + "the update would roll them back:\n" + string.Join("\n", newer.Select(i => $"  {i.Title}: {i.Build} (installed {i.BuildTimeUtc?.ToLocalTime():dd.MM.yyyy HH:mm})"));
 
             if (toUpdate.Count == 0)
             {
+                if (newer.Count > 0)
+                {
+                    AppendLog(newerText);
+                    return (VpsUpdateOutcome.NothingToDo, $"package {version} is older than the build of {newer.Count} terminal(s), not installed");
+                }
+
                 return (VpsUpdateOutcome.NothingToDo, running.Count == 0 ? "no terminal is running" : $"already on build {version}");
             }
 
@@ -1087,7 +1153,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             string positions = await DescribeOpenPositionsAsync(running).ConfigureAwait(true);
 
             AcceptDialogUi confirm = new AcceptDialogUi(
-                $"Update VPS \"{vpsName}\" ({number} of {total})?\n\n{list}\n\nOpen positions now:\n{positions}\n\n"
+                $"Update VPS \"{vpsName}\" ({number} of {total})?\n\n{list}\n\n{(newerText.Length > 0 ? newerText + "\n\n" : "")}Open positions now:\n{positions}\n\n"
                 + "Terminals are updated one by one; each one's robots stop for about 10–30 s and do not manage their positions meanwhile. "
                 + "If a terminal does not start with the new build, its previous build is put back automatically. "
                 + "Robots, settings, journals and keys are not touched.");
@@ -1172,23 +1238,32 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             if (version == null)
             {
                 MessageBox.Show("Put the server build package into the VpsServer folder first:\n"
-                    + VpsProvisioner.LocalPath(VpsProvisioner.PackageFileName));
+                    + VpsProvisioner.LocalPath(VpsProvisioner.PackageFileName) + "\nor into\n" + VpsProvisioner.SharedPackageFolder);
                 return;
             }
 
-            // a stopped terminal stays stopped: the update restarts the service, so only running ones are updated
+            // a stopped terminal stays stopped: the update restarts the service, so only running ones are updated;
+            // a terminal on a newer build than this package is left alone (the update would roll it back)
             List<VpsInstance> running = _instances.Where(i => i.IsActive).ToList();
-            List<VpsInstance> toUpdate = running.Where(i => i.Build != version).ToList();
+            DateTime? packageTime = VpsProvisioner.LocalPackageTimeUtc();
+            List<VpsInstance> newer = running.Where(i => VpsProvisioner.RunsNewerBuild(i, version, packageTime)).ToList();
+            List<VpsInstance> toUpdate = running.Where(i => i.Build != version && !newer.Contains(i)).ToList();
+            string newerText = newer.Count == 0 ? "" :
+                $"Not updated — they run a build installed after this package was made ({packageTime?.ToLocalTime():dd.MM.yyyy HH:mm}), "
+                + "the update would roll them back:\n" + string.Join("\n", newer.Select(i => $"  {i.Title}: {i.Build} (installed {i.BuildTimeUtc?.ToLocalTime():dd.MM.yyyy HH:mm})"));
 
             if (toUpdate.Count == 0)
             {
-                MessageBox.Show(running.Count == 0 ? "No terminal is running" : $"All running terminals already run build {version}");
+                MessageBox.Show(newer.Count > 0
+                    ? $"The build package of this computer ({version}) is older than what the terminals run.\n\n{newerText}\n\n"
+                      + "Build a new package (headless/build-package.sh) or put the newer one into:\n" + VpsProvisioner.SharedPackageFolder
+                    : running.Count == 0 ? "No terminal is running" : $"All running terminals already run build {version}");
                 return;
             }
 
             string list = string.Join("\n", toUpdate.Select(i => $"  {i.Name}: {(string.IsNullOrEmpty(i.Build) ? "unknown" : i.Build)} -> {version}"));
             AcceptDialogUi confirm = new AcceptDialogUi(
-                $"Update the OsEngine build?\n\n{list}\n\nTerminals are updated one by one; each one's robots stop for about "
+                $"Update the OsEngine build?\n\n{list}\n\n{(newerText.Length > 0 ? newerText + "\n\n" : "")}Terminals are updated one by one; each one's robots stop for about "
                 + "10–30 s. If a terminal does not start with the new build, its previous build is put back automatically. "
                 + "Robots, settings, journals and keys are not touched.");
             confirm.ShowDialog();
@@ -1350,23 +1425,89 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             }).ConfigureAwait(true);
         }
 
+        // Updates of the VPS itself (Ubuntu packages and kernel): shows what is waiting, installs it after a confirmation while the
+        // terminals keep running, then offers the reboot if the server needs one.
+        private async void ButtonSystemUpdates_Click(object sender, RoutedEventArgs e)
+        {
+            if (!EnsureSshCommands()) return;
+
+            VpsSshCredentials credentials = CreateCredentials();
+            string host = TextBoxSshHost.Text.Trim();
+
+            await RunMaintenanceAsync(async () =>
+            {
+                AppendLog("=== System updates: checking the VPS ===");
+                VpsProvisioner provisioner = new VpsProvisioner(credentials, LogFromAnyThread);
+                VpsSystemState state = await Task.Run(() => provisioner.CheckSystemAsync(CancellationToken.None)).ConfigureAwait(true);
+                string warnings = state.Warnings.Count == 0 ? "" : "\n\nPay attention:\n" + string.Join("\n", state.Warnings.Select(w => "  " + w));
+
+                if (state.Updates > 0)
+                {
+                    const int shown = 20;
+                    string list = string.Join("\n", state.Packages.Take(shown).Select(p => "  " + p))
+                        + (state.Packages.Count > shown ? $"\n  ... and {state.Packages.Count - shown} more (all of them are in the log)" : "");
+
+                    if (!Confirm($"Install {state.Updates} Ubuntu updates on {host} ({state.Security} of them security updates)?\n\n{list}\n\n"
+                        + "The terminals keep running, the server is not rebooted. Versions of all packages and /etc are saved before that. "
+                        + "If the connection is lost, the installation goes on by itself." + warnings))
+                    {
+                        return;
+                    }
+
+                    AppendLog("=== System updates: installing ===");
+                    await Task.Run(() => provisioner.ApplySystemUpdatesAsync(CancellationToken.None)).ConfigureAwait(true);
+                    AppendLog("System updates installed");
+                    state = await Task.Run(() => provisioner.CheckSystemAsync(CancellationToken.None)).ConfigureAwait(true);
+                }
+
+                if (state.RebootRequired)
+                {
+                    await RebootVpsAsync(provisioner, host, "The server needs a reboot to finish the updates"
+                        + (state.Kernel != state.NewestKernel ? $" (kernel {state.Kernel} -> {state.NewestKernel})" : "") + ".\n\n", state).ConfigureAwait(true);
+                }
+                else if (state.Updates == 0)
+                {
+                    MessageBox.Show($"All Ubuntu packages of {host} are up to date, no reboot is needed." + warnings);
+                }
+            }).ConfigureAwait(true);
+        }
+
         private async void ButtonRebootVps_Click(object sender, RoutedEventArgs e)
         {
             if (!EnsureSshCommands()) return;
 
-            AcceptDialogUi confirm = new AcceptDialogUi(
-                $"Reboot the whole VPS {TextBoxSshHost.Text.Trim()}?\n\nAll terminals and their robots stop and start again with the "
-                + "server, usually within 1–2 minutes. The connection comes back by itself.");
-            confirm.ShowDialog();
-            if (!confirm.UserAcceptAction) return;
-
             VpsSshCredentials credentials = CreateCredentials();
+            string host = TextBoxSshHost.Text.Trim();
 
-            await RunMaintenanceAsync(async () =>
+            await RunMaintenanceAsync(() => RebootVpsAsync(new VpsProvisioner(credentials, LogFromAnyThread), host, "", null)).ConfigureAwait(true);
+        }
+
+        private static bool Confirm(string text)
+        {
+            AcceptDialogUi confirm = new AcceptDialogUi(text);
+            confirm.ShowDialog();
+            return confirm.UserAcceptAction;
+        }
+
+        private async Task RebootVpsAsync(VpsProvisioner provisioner, string host, string reason, VpsSystemState state)
+        {
+            List<VpsInstance> running = _instances.Where(i => i.IsActive).ToList();
+            string positions = await DescribeOpenPositionsAsync(running).ConfigureAwait(true);
+            string stopped = state == null || state.StartAfterReboot.Count == 0 ? ""
+                : "\n\nStopped now, but the reboot will start them: " + string.Join(", ", state.StartAfterReboot);
+
+            if (!Confirm($"{reason}Reboot the whole VPS {host}?\n\nOpen positions now:\n{positions}\n\n"
+                + "The reboot starts in the first minutes of a 15-minute candle, so it may wait up to 15 minutes. All terminals stop; after the boot "
+                + "they start one by one with a pause (Binance limits the requests of one IP), the last of "
+                + $"{running.Count} is back in about {2 + Math.Max(0, running.Count - 1) * 4 / 3 + 1} minutes. Meanwhile the robots do not manage their positions; "
+                + "orders already placed on the exchange stay there. The result of the check appears in the log." + stopped))
             {
-                await Task.Run(() => new VpsProvisioner(credentials, LogFromAnyThread).RebootAsync(CancellationToken.None)).ConfigureAwait(true);
-                AppendLog("VPS is rebooting — the connection comes back by itself in 1–2 minutes");
-            }).ConfigureAwait(true);
+                return;
+            }
+
+            AppendLog("=== Reboot of the VPS ===");
+            await Task.Run(() => provisioner.RebootAsync(CancellationToken.None)).ConfigureAwait(true);
+            AppendLog("The VPS was rebooted, the terminals work as before");
         }
 
         #endregion

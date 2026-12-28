@@ -42,6 +42,12 @@
 - На последующих запросах — заголовок `MCP-Protocol-Version: 2024-11-05` (неверный → `400`).
 - Запрос без `Mcp-Session-Id` (кроме `initialize`) → `400`; неизвестная сессия → `404`.
 - Поддерживается capability `logging` (сервер шлёт `notifications/message` только тем клиентам, кто заявил её в `initialize`).
+- Кадры SSE (`GET`) пишутся по одному через `TryWriteStreamable`: потолок одной записи — `StreamableSendTimeoutMs` (10 с, ниже keep-alive цикла 15 с).
+- Запись, не влезшая за потолок, убивает стрим: коннект рвётся, в лог идёт ровно одна строка уровня `Connect` вида `client stream killed (session=..., <Тип>: <сообщение>)`, строк уровня `Error` нет. Сессия остаётся жива — клиент может переоткрыть `GET` или послать `POST`.
+- Разрыв v2-стрима — только через `CloseStreamableStream`, внутри `Response.Abort()` (не `Close()`: у Close flush-семантика, и он сам зависает на клиенте, зависшем в записи). Один и тот же путь на `DELETE`, на выходе `GET`-цикла и в `Stop()`.
+- Регистрация `GET`-стрима закрыта пост-регистрационным re-check (BUG-0374): если `DELETE` прошёл между проверкой сессии и регистрацией, `GET` сам снимает регистрацию и отвечает `404` — сиротский стрим не остаётся.
+- Поток-писатель, покинутый после разрыва, наблюдается через `ContinueWith` — `UnobservedTaskException` не всплывает (`TaskCreationOptions.LongRunning` не ставится: пофреймно это был бы отдельный поток на каждый кадр).
+- Одиночные POST-ответы (`SendJson`/`SendError`, обе версии API) пишутся через `TryWriteResponse` с тем потолком `StreamableSendTimeoutMs`; при любом сбое записи — зависании или отказе клиента — ровно одна строка `Connect` вида `POST response write killed (context=..., <Тип>: <сообщение>)` и вызов `Response.Abort()`, без `Error`. Разрыв провода может быть отложенным: `Abort()` при незавершённой записи внутри http.sys — no-op, очередь ответа дотекает при открытии окна.
 
 ---
 
@@ -63,6 +69,7 @@
 - `tools/list` → ключ `tools`; `tools/call` → ключи `content` / `type` / `text` / `isError`.
 - Полезная нагрузка инструмента — в `result.content[0].text` (вложенная JSON-строка).
 - Ошибка инструмента: `isError: true`, текст ошибки в `content[0].text`.
+- Инструменты `*_set_config` (11 шт.) сверяют payload с InputSchema: неизвестные поля, объект/массив вместо скаляра, несовпадение типа и `null` (разрешён только в `tester_execution_set_config.order_execution_type`) отклоняются целиком, до применения любого поля.
 
 ---
 
@@ -82,16 +89,16 @@
 | `log_get_mcp_log` | Последние записи лога MCP |
 | `prime_settings_get` | Общие настройки терминала |
 | `prime_settings_set` | Изменить общие настройки терминала |
-| `mcp_settings_get` | Настройки хоста MCP |
-| `mcp_settings_set` | Изменить настройки хоста MCP |
+| `mcp_settings_get` | Настройки хоста MCP (`apiKey` маскируется) |
+| `mcp_settings_set` | Изменить настройки хоста MCP (в эхе `settings` `apiKey` маскируется; замаскированный `apiKey` из ответа не подставлять обратно в `apiKey`) |
 | `server_management_get_list` | Список развёрнутых биржевых коннекторов (имя, тип, статус) |
 | `server_management_activate` | Активация сервера указанного типа: загрузка сохранённых экземпляров и создание основного |
 | `server_management_get_trade_connectors` | Список типов коннекторов, доступных для торговли |
 | `server_management_get_data_connectors` | Полный список типов коннекторов для загрузки рыночных данных |
 | `server_management_get_connector_permissions` | Разрешения коннектора (`IServerPermission`): таймфреймы, торговые права, плечо, время жизни ордеров |
 | `server_management_get_data_timeframes` | Список таймфреймов, доступных для скачивания с коннектора (`type`). `"MarketDepthHistory"` — история стакана |
-| `server_instance_get_params` | Параметры экземпляра сервера (пароли маскируются) |
-| `server_instance_set_params` | Установить параметры экземпляра сервера |
+| `server_instance_get_params` | Параметры экземпляра сервера (пароли и Public key маскируются) |
+| `server_instance_set_params` | Установить параметры экземпляра сервера (в эхе `updated` пароли и Public key маскируются по канону `server_instance_get_params`) |
 | `server_instance_create` | Создать новый экземпляр коннектора указанного типа |
 | `server_instance_delete` | Удалить экземпляр коннектора (номер 0 защищён) |
 | `server_instance_connect` | Подключить экземпляр сервера |
@@ -99,7 +106,7 @@
 | `server_instance_get_status` | Статус подключения экземпляра сервера |
 | `server_instance_get_securities` | Список бумаг экземпляра сервера (фильтры по классу/коду) |
 | `server_instance_get_portfolios` | Список портфелей и позиций экземпляра сервера |
-| `server_instance_get_log` | Журнал экземпляра сервера |
+| `server_instance_get_log` | Журнал экземпляра сервера (значения Password-параметров и Public key маскируются, файл лога на диске не меняется) |
 | `wiki_robots_list` | Список доступных роботов: имя класса, описание, источники, индикаторы |
 | `wiki_robot_info` | Подробная информация по одному роботу (live): описание, источники, индикаторы, параметры |
 | `bot_screener_get_tabs` | Таблица бумаг скринера: имя дочерней вкладки, класс, код, last/bid/ask, позиции (открытые/всего), вкл/выкл. Имя дочерней вкладки («5 Regimetab0») принимают `bot_chart_*` и другие команды, ищущие Simple-вкладку |
@@ -135,12 +142,15 @@
 | `bot_set_params` | Установить параметры робота |
 | `bot_click_param_button` | Нажать на Button-параметр робота (`bot_id`, `param_name`) |
 | `bot_get_sources` | Список источников (вкладок) робота |
+| `bot_get_data_freshness` | Свежесть данных вкладок `BotTabSimple` (последний тик/свеча, возраст от времени сервера) |
 | `bot_get_config_tab_simple` | Конфигурация вкладки `BotTabSimple` |
 | `bot_set_config_tab_simple` | Настроить вкладку `BotTabSimple` (сервер, портфель, эмулятор, комиссия, инструмент, свечи) |
 | `bot_get_config_tab_screener` | Конфигурация вкладки `BotTabScreener` |
 | `bot_set_config_tab_screener` | Настроить вкладку `BotTabScreener` |
 | `bot_get_config_tab_index` | Конфигурация вкладки `BotTabIndex` (формула, глубина расчёта, авто-формула) |
 | `bot_set_config_tab_index` | Настроить вкладку `BotTabIndex` |
+| `bot_get_config_tab_pair` | Конфигурация вкладки `BotTabPair`: стандарт вкладки и все пары (`pair_num`, `pair_name`, `security_key`, флаги `events_is_on`/`emulator_is_on`, поля ног с префиксами `sec1_`/`sec2_`) |
+| `bot_set_config_tab_pair` | Настроить пару `BotTabPair` (частичное обновление). Адресат — `pair_num` или `create_pair=true`; без адреса поля идут в стандарт вкладки и каскадируются на пары. Ограничения: на оптимизаторе настройки не сохраняются, `events_is_on=false` запрещён для Tester, смена полей данных перезапускает подписку только вне reconnect-троттла; прогон пары требует `Regime=On` робота, заданного периода Tester и конфигурации до `tester_start`; разрыв подписки плечей — движковый, воспроизведён и в `-testerlight` (прогоны v7–v14), и в UI `-tester` (эксперимент B, 26.11.2026) |
 | `bot_get_position_support` | Настройки сопровождения позиции (`BotManualControl`) для вкладки |
 | `bot_set_position_support` | Установить сопровождение позиции |
 | `bot_grid_get` | Сетки вкладки `Simple` |
@@ -155,7 +165,7 @@
 | `bot_journal_set_settings` | Установить настройки журнала |
 | `bot_journal_get_summary` | Сводка журнала (прибыль, диапазон дат, сделки) |
 | `bot_journal_get_equity` | Кривая эквити |
-| `bot_journal_get_statistics` | Статистика журнала |
+| `bot_journal_get_statistics` | Статистика журнала (в т.ч. `capital_utilization_percent` — среднее по времени использование капитала, %) |
 | `bot_journal_get_drawdown` | Кривая просадки |
 | `bot_journal_get_volume` | Объёмы торговли по бумагам/плечу |
 | `bot_journal_get_open_positions` | Открытые позиции |
@@ -166,8 +176,8 @@
 | `tester_execution_get_config` / `tester_execution_set_config` | Настройки исполнения ордеров (проскальзывания, тип исполнения, неторговые периоды) |
 | `tester_portfolio_get_config` / `tester_portfolio_set_config` | Стартовый портфель и расчёт портфеля |
 | `tester_start` / `tester_pause` / `tester_fast_forward` / `tester_step_forward` / `tester_stop` | Управление прогоном тестера |
-| `tester_get_status` | Статус тестера: режим, текущее время, начало/конец, fast-forward, прогресс |
-| `tester_get_report` | Полный отчёт прогона: `date`, `robots` (имя + параметры + источники с бумагой/ТФ/портфелем/комиссией/сопровождением), `data_set`, `tester_settings`, `statistics_full`, `robot_results`, `positions`, `cash_flows` (налоги/маржа/дивиденды) |
+| `tester_get_status` | Статус тестера: режим, текущее время, начало/конец, fast-forward, прогресс, флаг data_exhausted (true on any pause at data EOF) |
+| `tester_get_report` | Полный отчёт прогона: `date`, `robots` (имя + параметры + источники с бумагой/ТФ/портфелем/комиссией/сопровождением), `data_set`, `tester_settings`, `statistics_full` (в т.ч. `capital_utilization_percent`), `robot_results`, `positions`, `cash_flows` (налоги/маржа/дивиденды) |
 | `system_load_get_current` | Последние точки загруженности системы (RAM, CPU, очереди) |
 | `system_load_get_history` | История точек загруженности по типу (`Ram`, `Cpu`, `Ecq`, `Moq`) |
 | `system_load_get_settings` | Настройки сбора загруженности |
@@ -189,13 +199,14 @@
 | `optimizer_data_get_status` | Статус хранилища данных оптимизатора |
 | `optimizer_dividends_get_config` / `optimizer_dividends_set_config` | Дивиденды/маржа/налоги оптимизатора |
 | `optimizer_bot_get` / `optimizer_bot_set` | Текущий робот оптимизации / выбор робота |
-| `optimizer_trade_settings_get` / `optimizer_trade_settings_set` | Комиссия, тип исполнения, проскальзывания, депозит |
+| `optimizer_trade_settings_get` / `optimizer_trade_settings_set` | Комиссия, тип исполнения, проскальзывания, депозит, отзыв ордеров внутри дня (`clearing`), неторговые периоды (`non_trade_periods`) |
+| `optimizer_cache_get` / `optimizer_cache_set` | Кеширование индикаторов оптимизатора (`cache_indicators_is_on`) |
 | `optimizer_position_support_get` / `optimizer_position_support_set` | Сопровождение позиций для прогонов |
 | `optimizer_phases_get` / `optimizer_phases_set` | Фазы walk-forward |
 | `optimizer_filters_get` / `optimizer_filters_set` | Фильтры отсева между фазами |
-| `optimizer_params_get` / `optimizer_params_set` / `optimizer_params_reset` | Пространство параметров. Для числовых параметров `value` эквивалентно колонке «По умолчанию» грида оптимизатора |
+| `optimizer_params_get` / `optimizer_params_set` / `optimizer_params_reset` | Пространство параметров. Для числовых параметров `value` эквивалентно колонке «По умолчанию» грида оптимизатора. `step_type` (`Absolute`/`Percent`) применим к `Int` и `Decimal` |
 | `optimizer_get_pass_count` | Предполагаемое число прогонов |
-| `optimizer_get_threads` / `optimizer_set_threads` | Число потоков оптимизации (1..50) |
+| `optimizer_get_threads` / `optimizer_set_threads` | Число потоков оптимизации (1..256) |
 | `optimizer_bot_tab_get_config` / `optimizer_bot_tab_set_config` | Вкладки робота оптимизации (Simple: бумага+ТФ; Screener: `securities`+ТФ) |
 | `optimizer_start` / `optimizer_stop` | Запуск (ошибки готовности списком) / остановка |
 | `optimizer_get_status` | `is_running`, прогресс, оценка времени |
@@ -205,8 +216,18 @@
 | `encryption_unlock` | Разблокировать шифрователь мастер-паролем |
 | `encryption_enable` | Включить шифрование с новым паролем (мин. 8 символов) |
 | `encryption_disable` | Выключить шифрование и расшифровать ключи (деструктивно) |
+| `update_check` | Проверка сервера обновлений: статус (`Available`/`NoNeed`/`Disconnected`), `missed_commits` через `missedCommitsCount`, счётчики файлов (`newFiles`/`obsoleteFiles`/`removedFiles`), `updaterUpdateRequired`, до 20 коммитов |
+| `update_apply` | Скачать и применить обновление: бэкап в `Engine\Updater\Builds`, скачивание в `Engine\Updater\Temp`, запуск `Updater.exe` и остановка терминала (опц. `restart`, по умолчанию `true`). Терминал завершается — ответ приходит до остановки |
+| `risk_parity_calculate` → заменён на набор `allocation_*` | Аллокация капитала: открыть режим через `terminal_open_mode { mode: "allocation" }` |
+| `allocation_get_status` | Статус режима аллокации капитала: открыт ли, алгоритм, период, число ботов |
+| `allocation_bots_set` / `allocation_bots_add` / `allocation_bots_get` / `allocation_bots_clear` | Файлы позиций ботов (заменить список/добавить/прочитать/очистить) |
+| `allocation_settings_get` / `allocation_settings_set` | Общие настройки: `period` (week/month), `date_from`, `date_to` |
+| `allocation_clustering_settings_get` / `allocation_clustering_settings_set` / `allocation_clustering_calculate` / `allocation_clustering_result_get` | Кластеризация по корреляции: `min_correlation`, расчёт, кластеры + веса |
+| `allocation_hrp_settings_get` / `allocation_hrp_settings_set` / `allocation_hrp_calculate` / `allocation_hrp_result_get` | Иерархический риск-паритет (HRP): `linkage` (single/complete/average/ward), `covariance` (sample/shrinkage), `correlation` (pearson/spearman); расчёт, веса + дендрограмма |
 
 **Важно про имена бумаг в тестере и оптимизаторе.** Хранилище хранит бумаги как имена файлов **с расширением**: `SBER.txt`, а не `SBER`. Во вкладки робота через `optimizer_bot_tab_set_config` передавать имя с `.txt`.
+
+**Важно про отзыв ордеров и неторговые периоды в оптимизаторе.** Поля `clearing` и `non_trade_periods` в `optimizer_trade_settings_set` **заменяют список целиком** (не merge) — как `non_trade_periods` в `tester_execution_set_config`. Чтобы изменить один элемент, нужно прочитать весь список (`optimizer_trade_settings_get`), изменить массив и отправить его целиком. `clearing` — массив `{ time: "HH:mm", is_on }`; `non_trade_periods` — массив `{ date_start, date_end, is_on }` (ISO). `is_on` опционален, по умолчанию `false` (выключено).
 
 **Важно про историю стакана (`MarketDepthHistory`).** В движке «история стакана» — это не отдельный timeframe, а режим `MarketDepth`. Через MCP он задаётся значением `"MarketDepthHistory"` в списке `timeframes` (в `data_create_set` / `data_set_settings_set`, и принимается в `data_get_security_status`). Поддерживает только коннектор `QscalpMarketDepth` (у него `DataFeedTfMarketDepthHistoryCanLoad = true`, а живой `MarketDepth` — `false`). Значения `"MarketDepth"` (живой) и `"MarketDepthHistory"` взаимоисключающие: на сервере без поддержки нужного режима MCP вернёт ошибку.
 
@@ -299,10 +320,12 @@ curl -N -H "X-Api-Key: osengine-mcp-default-key" -H "Accept: text/event-stream" 
 | `data_set_load_completed_event` / `data_set_security_load_completed_event` | `notifications/message` |
 | `optimizer.test.finished` | `notifications/message` |
 | `optimizer.test.progress` | `notifications/progress` (при `progressToken`) + `notifications/message` |
-| `tester.test.started` / `.finished` / `.paused` / `.resumed` / `.progress` | `notifications/message` |
+| `tester.test.started` / `.finished` / `.paused` / `.resumed` / `.stopped` / `.progress` | `notifications/message` (`.stopped` при переходе Play/Pause в NotActive, включая `tester_stop`) |
 | `heartbeat` | `notifications/message` (уровень `debug`) |
 
 Формат `notifications/message`: `params.level` (из `LogMessageType`), `params.logger = "osengine"`, `params.data = { event, payload }`.
+
+`server_instance.log` и `server_instance_get_log` маскируют точные совпадения значений Password-параметров и параметра `Public key` (String, BUG-0421; канон `MaskSecret`, BUG-1089: любое непустое значение — константа `****`, пустое остаётся пустым; концы секрета и его точная длина не раскрываются). Значения короче 5 символов в тексте не подменяются (неотличимы от обычных слов), прочие String-параметры с кустарными токенами и экранированные вхождения не покрываются.
 
 Пример кадра:
 

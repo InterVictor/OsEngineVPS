@@ -1,5 +1,5 @@
 #!/bin/bash
-# OsEngine VPS setup — run as root on a fresh Ubuntu 22.04/24.04 server.
+# OsEngine VPS setup — run as root on a fresh Ubuntu 22.04/24.04/26.04 server.
 # Automates the manual procedure in D:\ff-research\docs\SERVER_SETUP.md (2026-09-22).
 # Idempotent: every step checks the current state first and prints SKIP when already done, so the
 # script is safe to run again on a working server ("repair" mode) — it never overwrites the MCP key,
@@ -27,6 +27,21 @@ UNIT="/etc/systemd/system/$SERVICE.service"
 
 fail() { echo "FAIL $*"; exit 1; }
 
+# Every port the SSH server is reached on, one per line. All sources are joined, because each of them misses something:
+# the port of this very login (SSH_CONNECTION), sshd_config with its includes (sshd -T: Port and ListenAddress),
+# socket activation of Ubuntu 22.10+ (ssh.socket), where the port may be set in the socket and not in sshd_config.
+ssh_ports() {
+    {
+        set -- ${SSH_CONNECTION:-}
+        echo "${4:-}"
+        mkdir -p /run/sshd   # sshd -T refuses to work without it while no login has been made through the socket
+        sshd -T 2>/dev/null | awk '$1 == "port" {print $2} $1 == "listenaddress" {n = split($2, a, ":"); print a[n]}'
+        if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+            systemctl show ssh.socket -p Listen --value 2>/dev/null | awk '/\(Stream\)/ {n = split($1, a, ":"); print a[n]}'
+        fi
+    } | grep -E '^[0-9]{1,5}$' | awk '$1 >= 1 && $1 <= 65535' | sort -nu
+}
+
 echo "STEP 1/12 checking the system"
 [ "$(id -u)" = "0" ] || fail "must run as root"
 command -v apt-get >/dev/null || fail "apt-get not found: only Ubuntu/Debian is supported"
@@ -39,15 +54,26 @@ if [ "$(timedatectl show -p Timezone --value)" != "UTC" ]; then
 else
     echo "SKIP timezone is already UTC"
 fi
-mkdir -p /etc/systemd/timesyncd.conf.d
-if [ ! -f /etc/systemd/timesyncd.conf.d/osengine.conf ]; then
-    # the hosting of the first VPS blocked ntp.ubuntu.com (UDP 123) — cloudflare answered
-    printf '[Time]\nNTP=time.cloudflare.com\nFallbackNTP=time.google.com pool.ntp.org ntp.ubuntu.com\n' \
-        > /etc/systemd/timesyncd.conf.d/osengine.conf
-    systemctl restart systemd-timesyncd
-    echo "OK NTP servers configured"
+if systemctl cat chrony.service >/dev/null 2>&1; then
+    # Ubuntu 26.04: chrony instead of systemd-timesyncd; its own servers need one more port (NTS, 4460/tcp), so plain NTP is added
+    if [ ! -f /etc/chrony/sources.d/osengine.sources ]; then
+        printf 'server time.cloudflare.com iburst\nserver time.google.com iburst\n' > /etc/chrony/sources.d/osengine.sources
+        chronyc reload sources >/dev/null 2>&1 || systemctl restart chrony
+        echo "OK NTP servers added (chrony)"
+    else
+        echo "SKIP NTP already configured (chrony)"
+    fi
 else
-    echo "SKIP NTP already configured"
+    mkdir -p /etc/systemd/timesyncd.conf.d
+    if [ ! -f /etc/systemd/timesyncd.conf.d/osengine.conf ]; then
+        # the hosting of the first VPS blocked ntp.ubuntu.com (UDP 123) — cloudflare answered
+        printf '[Time]\nNTP=time.cloudflare.com\nFallbackNTP=time.google.com pool.ntp.org ntp.ubuntu.com\n' \
+            > /etc/systemd/timesyncd.conf.d/osengine.conf
+        systemctl restart systemd-timesyncd
+        echo "OK NTP servers configured"
+    else
+        echo "SKIP NTP already configured"
+    fi
 fi
 timedatectl set-ntp true
 
@@ -64,7 +90,17 @@ else
 fi
 
 echo "STEP 4/12 firewall: only SSH is open"
-ufw allow OpenSSH >/dev/null
+SSH_PORTS=$(ssh_ports)
+# without the port the firewall would cut off this server, so it is better to stop here
+[ -n "$SSH_PORTS" ] || fail "could not find the port of the SSH server, the firewall was not changed"
+for port in $SSH_PORTS; do
+    if [ "$port" = "22" ]; then
+        ufw allow OpenSSH >/dev/null 2>&1 || ufw allow 22/tcp >/dev/null || fail "ufw could not open the SSH port 22"
+    else
+        ufw allow "$port/tcp" comment 'SSH' >/dev/null || fail "ufw could not open the SSH port $port"
+    fi
+done
+echo "OK SSH port open:" $SSH_PORTS
 if ufw status | grep -q "Status: active"; then
     echo "SKIP ufw already active"
 else
@@ -73,14 +109,25 @@ fi
 
 echo "STEP 5/12 fail2ban for SSH password login"
 JAIL=/etc/fail2ban/jail.d/osengine-sshd.local
+# the default jail blocks an attacker on port 22 only
+JAIL_PORT=$(echo $SSH_PORTS | tr ' ' ',')
 if [ ! -f "$JAIL" ]; then
-    printf '[sshd]\nenabled  = true\nbackend  = systemd\nmaxretry = 5\nfindtime = 10m\nbantime  = 1h\n' > "$JAIL"
+    printf '[sshd]\nenabled  = true\nport     = %s\nbackend  = systemd\nmaxretry = 5\nfindtime = 10m\nbantime  = 1h\n' "$JAIL_PORT" > "$JAIL"
     systemctl enable fail2ban >/dev/null 2>&1
     systemctl restart fail2ban
     echo "OK fail2ban: 5 wrong passwords in 10 min -> 1 h ban"
 else
-    systemctl enable --now fail2ban >/dev/null 2>&1
-    echo "SKIP fail2ban already configured"
+    OLD_PORT=$(sed -n 's/^port *= *//p' "$JAIL" | tail -1)
+    if [ "${OLD_PORT:-22}" != "$JAIL_PORT" ]; then
+        sed -i '/^port *=/d' "$JAIL"
+        sed -i "s/^\[sshd\].*/&\nport     = $JAIL_PORT/" "$JAIL"
+        systemctl enable fail2ban >/dev/null 2>&1
+        systemctl restart fail2ban
+        echo "OK fail2ban now guards the SSH port $JAIL_PORT"
+    else
+        systemctl enable --now fail2ban >/dev/null 2>&1
+        echo "SKIP fail2ban already configured"
+    fi
 fi
 
 echo "STEP 6/12 service user osengine"

@@ -320,7 +320,7 @@ namespace OsEngine.Market.AutoFollow
         {
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\CopyTrader\" + NameUnique + ".txt", false))
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(@"CopyTrader\" + NameUnique + ".txt"), false))
                 {
                     writer.WriteLine(ServerName);
                     writer.WriteLine(PortfolioName);
@@ -348,13 +348,13 @@ namespace OsEngine.Market.AutoFollow
 
         public void Load()
         {
-            if (!File.Exists(@"Engine\CopyTrader\" + NameUnique + ".txt"))
+            if (!File.Exists(EnginePaths.Get(@"CopyTrader\" + NameUnique + ".txt")))
             {
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\CopyTrader\" + NameUnique + ".txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(@"CopyTrader\" + NameUnique + ".txt")))
                 {
                     ServerName = reader.ReadLine();
 
@@ -393,9 +393,9 @@ namespace OsEngine.Market.AutoFollow
                 IsOn = false;
                 _isDelete = true;
 
-                if (File.Exists(@"Engine\CopyTrader\" + NameUnique + ".txt"))
+                if (File.Exists(EnginePaths.Get(@"CopyTrader\" + NameUnique + ".txt")))
                 {
-                    File.Delete(@"Engine\CopyTrader\" + NameUnique + ".txt");
+                    File.Delete(EnginePaths.Get(@"CopyTrader\" + NameUnique + ".txt"));
                 }
 
                 if(MyCopyServer != null)
@@ -689,7 +689,11 @@ namespace OsEngine.Market.AutoFollow
             }
             catch (Exception ex)
             {
-                SendLogMessage(ex.ToString(),LogMessageType.Error);
+                // context in the log: without it a lost order update was invisible (BUG-0291)
+                SendLogMessage("Error in MyCopyServer_NewOrderIncomeEvent. NumberUser: "
+                    + (order == null ? "null" : order.NumberUser.ToString())
+                    + ". Sec name: " + (order == null ? "null" : order.SecurityNameCode)
+                    + ". " + ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1239,6 +1243,13 @@ namespace OsEngine.Market.AutoFollow
 
             for (int i = 0; i < Robots.Count; i++)
             {
+                if (allRobots != null && allRobots.Contains(Robots[i]) == false)
+                {
+                    Robots.RemoveAt(i);
+                    i--;
+                    continue;
+                }
+
                 bool isInArray = false;
 
                 for (int j = 0; j < robotsNames.Count; j++)

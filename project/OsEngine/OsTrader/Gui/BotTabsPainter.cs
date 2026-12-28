@@ -19,6 +19,7 @@ using OsEngine.Market;
 using System.Drawing;
 using System.IO;
 using OsEngine.Instructions;
+using OsEngine.OsCapitalAllocation;
 
 namespace OsEngine.OsTrader.Gui
 {
@@ -346,6 +347,12 @@ namespace OsEngine.OsTrader.Gui
                         }
                     }
 
+                    if (coluIndex == 2)
+                    {
+                        ShowLoadAllocationDialog();
+                        return;
+                    }
+
                     if ((_master._startProgram == StartProgram.IsOsTrader
                         || _master._startProgram == StartProgram.IsTester)
                        && coluIndex == 4)
@@ -411,6 +418,34 @@ namespace OsEngine.OsTrader.Gui
         {
             _migrationUi.Closed -= _migrationUi_Closed;
             _migrationUi = null;
+        }
+
+        private void ShowLoadAllocationDialog()
+        {
+            try
+            {
+                if (_loadAllocationUi != null)
+                {
+                    _loadAllocationUi.Activate();
+                    return;
+                }
+
+                _loadAllocationUi = new CapitalAllocationLoadUi();
+                _loadAllocationUi.Closed += _loadAllocationUi_Closed;
+                _loadAllocationUi.Show();
+            }
+            catch (Exception ex)
+            {
+                _master.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
+            }
+        }
+
+        private CapitalAllocationLoadUi _loadAllocationUi;
+
+        private void _loadAllocationUi_Closed(object sender, EventArgs e)
+        {
+            _loadAllocationUi.Closed -= _loadAllocationUi_Closed;
+            _loadAllocationUi = null;
         }
 
         #region Pop-up menu
@@ -693,9 +728,7 @@ namespace OsEngine.OsTrader.Gui
                             break;
                         }
 
-                        BotPanel panel = _master.PanelsArray[i];
-                        _master.PanelsArray[i] = _master.PanelsArray[swapIndex];
-                        _master.PanelsArray[swapIndex] = panel;
+                        _master.SwapPanels(i, swapIndex);
                         _master.Save();
                         RePaintTable();
                         break;
@@ -732,9 +765,7 @@ namespace OsEngine.OsTrader.Gui
                             break;
                         }
 
-                        BotPanel panel = _master.PanelsArray[i];
-                        _master.PanelsArray[i] = _master.PanelsArray[swapIndex];
-                        _master.PanelsArray[swapIndex] = panel;
+                        _master.SwapPanels(i, swapIndex);
                         _master.Save();
                         RePaintTable();
                         break;
@@ -1132,6 +1163,50 @@ namespace OsEngine.OsTrader.Gui
             return row;
         }
 
+        private static int GetPositionsCountForDisplay(BotPanel bot, bool onlyOpen)
+        {
+            int count = 0;
+
+            if (bot == null)
+            {
+                return count;
+            }
+
+            List<Journal.Journal> journals = bot.GetJournals();
+
+            if (journals == null)
+            {
+                return count;
+            }
+
+            for (int i = 0; i < journals.Count; i++)
+            {
+                if (journals[i] == null)
+                {
+                    continue;
+                }
+
+                List<Position> positions = onlyOpen
+                    ? journals[i].OpenPositions
+                    : journals[i].AllPosition;
+
+                if (positions == null)
+                {
+                    continue;
+                }
+
+                for (int j = 0; j < positions.Count; j++)
+                {
+                    if (BotPanel.IsTradingPositionForDisplay(positions[j]))
+                    {
+                        count++;
+                    }
+                }
+            }
+
+            return count;
+        }
+
         private DataGridViewRow GetRow(BotPanel bot, int num)
         {
             /*
@@ -1170,14 +1245,17 @@ colum10.HeaderText = "Action";
 
             row.Cells.Add(new DataGridViewTextBoxCell());
 
-            if (bot.TabsSimple.Count != 0 &&
-                bot.TabsSimple[0].Security != null)
+            // Each getter call returns a NEW snapshot: Count/[0] from separate calls tear (BUG-0359)
+            List<BotTabSimple> simpleTabs = bot.TabsSimple;
+
+            if (simpleTabs.Count != 0 &&
+                simpleTabs[0].Security != null)
             {
-                row.Cells[3].Value = bot.TabsSimple[0].Security.Name;
+                row.Cells[3].Value = simpleTabs[0].Security.Name;
             }
 
             row.Cells.Add(new DataGridViewTextBoxCell());
-            row.Cells[4].Value = bot.PositionsCount.ToString() + "/" + bot.AllPositionsCount.ToString();
+            row.Cells[4].Value = GetPositionsCountForDisplay(bot, true) + "/" + GetPositionsCountForDisplay(bot, false);
 
             row.Cells.Add(new DataGridViewCheckBoxCell());
             row.Cells[5].Value = bot.OnOffEventsInTabs;
@@ -1276,7 +1354,8 @@ colum9.HeaderText = "Journal";
                 }
             }
 
-            row.Cells.Add(new DataGridViewTextBoxCell());
+            row.Cells.Add(new DataGridViewButtonCell());
+            row.Cells[2].Value = OsLocalization.CapitalAllocation.ButtonLoadAllocation;
             row.Cells.Add(new DataGridViewTextBoxCell());
             row.Cells.Add(new DataGridViewTextBoxCell());
 
@@ -1313,17 +1392,7 @@ colum9.HeaderText = "Journal";
                 row.Cells.Add(imageCell);
                 imageCell.Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
 
-                string altPath = Path.Combine(Application.StartupPath, @"Images\InstructionPosts\GreenPostCollection.png");
-
-                if (File.Exists(altPath))
-                {
-                    using (FileStream fs = new FileStream(altPath, FileMode.Open, FileAccess.Read))
-                    {
-                        Image originalImage = Image.FromStream(fs);
-                        Image resizedImage = new Bitmap(originalImage, new Size(25, 20));
-                        row.Cells[1].Value = resizedImage;
-                    }
-                }
+                row.Cells[1].Value = DataGridFactory.GetInstructionPostImage(); // общий кэш; null -> пустая ячейка, как при отсутствии файла
             }
             catch (Exception ex)
             {
@@ -1360,9 +1429,13 @@ colum9.HeaderText = "Journal";
         {
             try
             {
-                if (_grid.InvokeRequired)
+                if (_host == null)
                 {
-                    _grid.Invoke(new Action(UpdateTable));
+                    return;
+                }
+                if (!_host.Dispatcher.CheckAccess())
+                {
+                    _host.Dispatcher.Invoke(new Action(UpdateTable));
                     return;
                 }
 
@@ -1392,21 +1465,26 @@ colum9.HeaderText = "Journal";
                         continue;
                     }
 
-                    if (bot.TabsSimple.Count != 0 &&
-                        bot.TabsSimple[0].Security != null)
+                    // One snapshot per bot: re-invoking the getter on Count/[0] is a refetch race (BUG-0359)
+                    List<BotTabSimple> simpleTabs = bot.TabsSimple;
+
+                    if (simpleTabs.Count != 0 &&
+                        simpleTabs[0].Security != null)
                     {
                         if (row.Cells[3].Value == null
                             ||
                             (row.Cells[3].Value != null
-                            && row.Cells[3].Value.ToString() != bot.TabsSimple[0].Security.Name))
+                            && row.Cells[3].Value.ToString() != simpleTabs[0].Security.Name))
                         {
-                            row.Cells[3].Value = bot.TabsSimple[0].Security.Name;
+                            row.Cells[3].Value = simpleTabs[0].Security.Name;
                         }
                     }
 
-                    if (row.Cells[4].Value == null || (row.Cells[4].Value != null && row.Cells[4].Value.ToString() != bot.PositionsCount.ToString() + "/" + bot.AllPositionsCount.ToString()))
+                    string positionsCount = GetPositionsCountForDisplay(bot, true) + "/" + GetPositionsCountForDisplay(bot, false);
+
+                    if (row.Cells[4].Value == null || (row.Cells[4].Value != null && row.Cells[4].Value.ToString() != positionsCount))
                     {
-                        row.Cells[4].Value = bot.PositionsCount.ToString() + "/" + bot.AllPositionsCount.ToString();
+                        row.Cells[4].Value = positionsCount;
                     }
 
                     if (row.Cells[5].Value == null ||
@@ -1450,11 +1528,14 @@ colum9.HeaderText = "Journal";
                 {
                     BotPanel curRobot = _master.PanelsArray[i];
 
-                    if (curRobot.TabsSimple != null)
+                    // One snapshot per bot: re-invoking the getter on Count/[i] is a refetch race (BUG-0359)
+                    List<BotTabSimple> simpleTabs = curRobot.TabsSimple;
+
+                    if (simpleTabs != null)
                     {
-                        for (int i2 = 0; i2 < curRobot.TabsSimple.Count; i2++)
+                        for (int i2 = 0; i2 < simpleTabs.Count; i2++)
                         {
-                            if (curRobot.TabsSimple[i2].TabName == botTabName)
+                            if (simpleTabs[i2].TabName == botTabName)
                             {
                                 foundBot = curRobot;
                                 findTheBot = true;
@@ -1463,15 +1544,21 @@ colum9.HeaderText = "Journal";
                         }
                     }
 
-                    if (curRobot.TabsScreener != null)
-                    {
-                        for (int i2 = 0; i2 < curRobot.TabsScreener.Count; i2++)
-                        {
-                            BotTabScreener screener = curRobot.TabsScreener[i2];
+                    List<BotTabScreener> screenerTabs = curRobot.TabsScreener;
 
-                            for (int j = 0; j < screener.Tabs.Count; j++)
+                    if (screenerTabs != null)
+                    {
+                        for (int i2 = 0; i2 < screenerTabs.Count; i2++)
+                        {
+                            BotTabScreener screener = screenerTabs[i2];
+
+                            // screener .Tabs is a live list: snapshot via CopyTabsInto (2100 contract)
+                            List<BotTabSimple> screenerInnerTabs = new List<BotTabSimple>();
+                            screener.CopyTabsInto(screenerInnerTabs);
+
+                            for (int j = 0; j < screenerInnerTabs.Count; j++)
                             {
-                                if (screener.Tabs[j].TabName == botTabName)
+                                if (screenerInnerTabs[j].TabName == botTabName)
                                 {
                                     foundBot = curRobot;
                                     findTheBot = true;
@@ -1481,11 +1568,13 @@ colum9.HeaderText = "Journal";
                         }
                     }
 
-                    if (curRobot.TabsPair != null)
+                    List<BotTabPair> pairTabs = curRobot.TabsPair;
+
+                    if (pairTabs != null)
                     {
-                        for (int i2 = 0; i2 < curRobot.TabsPair.Count; i2++)
+                        for (int i2 = 0; i2 < pairTabs.Count; i2++)
                         {
-                            BotTabPair pair = curRobot.TabsPair[i2];
+                            BotTabPair pair = pairTabs[i2];
 
                             for (int j = 0; j < pair.Pairs.Count; j++)
                             {
@@ -1534,9 +1623,13 @@ colum9.HeaderText = "Journal";
 
         private int GetGridRowIndexByBot(BotPanel bot)
         {
-            if (_grid.InvokeRequired)
+            if (_host == null)
             {
-                return (int)_grid.Invoke(new Func<BotPanel, int>(GetGridRowIndexByBot), bot);
+                return -1;
+            }
+            if (!_host.Dispatcher.CheckAccess())
+            {
+                return _host.Dispatcher.Invoke(() => GetGridRowIndexByBot(bot));
             }
 
             for (int i = 0; i < _grid.Rows.Count; i++)
@@ -1572,9 +1665,13 @@ colum9.HeaderText = "Journal";
         {
             try
             {
-                if (_grid.InvokeRequired)
+                if (_host == null)
                 {
-                    _grid.Invoke(new Action<System.Drawing.Color>(ColoredRow), color);
+                    return;
+                }
+                if (!_host.Dispatcher.CheckAccess())
+                {
+                    _host.Dispatcher.Invoke(new Action<System.Drawing.Color>(ColoredRow), color);
                     return;
                 }
 

@@ -78,11 +78,22 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                     return;
                 }
 
+                _lastSplitAttemptUtc = default;
+
                 try
                 {
                     RestClient client = new RestClient(_baseUrl);
                     RestRequest request = new RestRequest("/v4/public/time", Method.GET);
                     IRestResponse responseMessage = client.Execute(request);
+
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                    {
+                        SendLogMessage("Connect error. Url: " + request.Resource + ". ResponseStatus: "
+                            + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                            + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                            LogMessageType.Error);
+                    }
 
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
@@ -147,7 +158,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
 
@@ -204,6 +215,15 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                     RestRequest request = new RestRequest("/v4/public/symbol", Method.GET);
                     IRestResponse responseMessage = client.Execute(request);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                    {
+                        SendLogMessage("GetSecurities error. Url: " + request.Resource + ". ResponseStatus: "
+                            + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                            + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     ResponseMessageRest<object> stateResponse =
                         JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseMessageRest<object>());
 
@@ -241,13 +261,11 @@ namespace OsEngine.Market.Servers.XT.XTSpot
             {
                 try
                 {
-                    if (_securities == null)
-                    {
-                        _securities = new List<Security>();
-                    }
-
                     ResponseMessageRest<ResponseSymbols> symbols =
                     JsonConvert.DeserializeAnonymousType(json, new ResponseMessageRest<ResponseSymbols>());
+
+                    // symbol/list — полный снимок API: каждый приём заменяет список целиком, накопления между приёмами нет
+                    List<Security> newSecurities = new List<Security>();
 
                     for (int i = 0; i < symbols.result.symbols.Count; i++)
                     {
@@ -271,18 +289,29 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                         newSecurity.NameId = item.id;
                         newSecurity.SecurityType = SecurityType.CurrencyPair;
 
-                        if (string.IsNullOrEmpty(item.pricePrecision) == false)
+                        if (!int.TryParse(item.pricePrecision, out int pricePrecision))
                         {
-                            newSecurity.Decimals = Convert.ToInt32(item.pricePrecision);
+                            // XT отдаёт невалидную pricePrecision: одна битая запись не должна рвать весь список
+                            SendLogMessage(("GetSecurities: skip " + item.symbol + ", bad pricePrecision: " + item.pricePrecision).Replace("\r", "\\r").Replace("\n", "\\n"), LogMessageType.System);
+                            continue;
                         }
+
+                        newSecurity.Decimals = pricePrecision;
 
                         if (string.IsNullOrEmpty(item.quantityPrecision) == false)
                         {
-                            newSecurity.DecimalsVolume = Convert.ToInt32(item.quantityPrecision);
-                            newSecurity.VolumeStep = Convert.ToInt32(item.quantityPrecision).GetValueByDecimals();
+                            // XT sometimes returns garbage in quantityPrecision: bad value skips only this symbol, not the whole list
+                            if (!int.TryParse(item.quantityPrecision, out int quantityPrecision))
+                            {
+                                SendLogMessage("GetSecurities: skip " + item.symbol + ", bad quantityPrecision: " + item.quantityPrecision, LogMessageType.System);
+                                continue;
+                            }
+
+                            newSecurity.DecimalsVolume = quantityPrecision;
+                            newSecurity.VolumeStep = quantityPrecision.GetValueByDecimals();
                         }
 
-                        newSecurity.PriceStep = Convert.ToInt32(item.pricePrecision).GetValueByDecimals();
+                        newSecurity.PriceStep = pricePrecision.GetValueByDecimals();
                         newSecurity.PriceStepCost = newSecurity.PriceStep;
                         newSecurity.State = SecurityStateType.Activ;
 
@@ -309,10 +338,20 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                             newSecurity.MinTradeAmountType = MinTradeAmountType.C_Currency;
                         }
 
-                        _securities.Add(newSecurity);
+                        newSecurities.Add(newSecurity);
                     }
 
-                    SecurityEvent(_securities);
+                    if (newSecurities.Count > 0)
+                    {
+                        _securities = newSecurities;
+
+                        SecurityEvent?.Invoke(_securities);
+                    }
+                    else
+                    {
+                        // гейт вырожденного снимка (прецедент BUG-0573, review-20261121-012): пустой после фильтра успех не обнуляет список
+                        SendLogMessage("XTSpot WARNING FIX0574 Securities response empty after filter. Previous list kept", LogMessageType.System);
+                    }
                 }
                 catch (Exception exception)
                 {
@@ -350,7 +389,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
                 _portfolios.Add(portfolioInitial);
 
-                PortfolioEvent(_portfolios);
+                PortfolioEvent?.Invoke(_portfolios);
             }
 
             private void UpdatePortfolios()
@@ -490,7 +529,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                         alreadySendPositions.Add(pos);
                     }
 
-                    PortfolioEvent(_portfolios);
+                    PortfolioEvent?.Invoke(_portfolios);
                 }
                 catch (Exception exception)
                 {
@@ -606,6 +645,15 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                     RestRequest request = new RestRequest(uriCandles, Method.GET);
                     IRestResponse responseMessage = client.Execute(request);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                    {
+                        SendLogMessage("CreateQueryCandles error. Url: " + request.Resource + ". ResponseStatus: "
+                            + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                            + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
                         ResponseMessageRest<List<ResponseCandle>> symbols = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseMessageRest<List<ResponseCandle>>());
@@ -714,8 +762,21 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
             #region 6 WebSocket creation
 
-            private List<WebSocket> _webSocketPublic = new List<WebSocket>();
+            private List<WebSocketDeflate> _webSocketPublic = new List<WebSocketDeflate>();
 
+            // bug-0686: политика по эндпоинтам XT. /public эхит permessage-deflate С ФЛАГАМИ
+            // (server_no_context_takeover) — мигрирован на WebSocketDeflate (:736 и ниже).
+            // /private эхит ГОЛЫЙ "permessage-deflate" без флагов (RUN_FACTS tr432) — под
+            // current-компонент не годится: без server_no_context_takeover он fail-closed
+            // бросает (WebSocketDeflate.cs:355), а принимать context-takeover ему нечем
+            // (пословный inflate). Поэтому приват остаётся на wrapper WebSocketOsEngine:
+            // оффер Sec-WebSocket-Extensions не шлёт вовсе → 101 без ext (= поведение базы,
+            // рабочее сегодня; принуждение deflate с 2026-12-10 08:00 UTC подтверждено
+            // документацией XT только для /public).
+            // ТРИГГЕР пересмотра: 426 / guard-лог «WebSocket Private error while Disconnect»
+            // с отказом handshake на /private после 10.12 → follow-up-баг: stateful inflate
+            // (вариант A) с live-характеризацией flush-режима XT + проба A-lite (оффер с
+            // явными флагами server_no_context_takeover;client_no_context_takeover).
             private WebSocket _webSocketPrivate;
 
             private string _webSocketPrivateUrl = "wss://stream.xt.com/private";
@@ -733,7 +794,15 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                         FIFOListWebSocketPublicMessage = new ConcurrentQueue<string>();
                     }
 
-                    _webSocketPublic.Add(CreateNewPublicSocket());
+                    WebSocketDeflate webSocket = CreateNewPublicSocket();
+
+                    // null = creation failed (already logged); must not enter the list: teardown and subscribers NRE on it (bug-0723)
+                    if (webSocket == null)
+                    {
+                        return;
+                    }
+
+                    _webSocketPublic.Add(webSocket);
                 }
                 catch (Exception ex)
                 {
@@ -741,11 +810,11 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                 }
             }
 
-            private WebSocket CreateNewPublicSocket()
+            private WebSocketDeflate CreateNewPublicSocket()
             {
                 try
                 {
-                    WebSocket webSocketPublicNew = new WebSocket(_webSocketPublicUrl);
+                    WebSocketDeflate webSocketPublicNew = new WebSocketDeflate(_webSocketPublicUrl);
 
                     //if (_myProxy != null)
                     //{
@@ -757,7 +826,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                     webSocketPublicNew.OnMessage += WebSocketPublicNew_OnMessage;
                     webSocketPublicNew.OnError += WebSocketPublicNew_OnError;
                     webSocketPublicNew.OnClose += WebSocketPublicNew_OnClose;
-                    webSocketPublicNew.ConnectAsync();
+                    webSocketPublicNew.ConnectAsync(TimeSpan.FromSeconds(30));
 
                     return webSocketPublicNew;
                 }
@@ -777,6 +846,8 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                         return;
                     }
 
+                    // bug-0686: wrapper, не WebSocketDeflate — см. why-коммент у поля
+                    // _webSocketPrivate (bare-эхо XT /private без no_context → fail-closed :355)
                     _webSocketPrivate = new WebSocket(_webSocketPrivateUrl);
 
                     //if (_myProxy != null)
@@ -789,7 +860,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                     _webSocketPrivate.OnClose += _webSocketPrivate_OnClose;
                     _webSocketPrivate.OnMessage += _webSocketPrivate_OnMessage;
                     _webSocketPrivate.OnError += _webSocketPrivate_OnError;
-                    _webSocketPrivate.ConnectAsync();
+                    _webSocketPrivate.ConnectAsync(TimeSpan.FromSeconds(30));
                 }
                 catch (Exception exception)
                 {
@@ -805,7 +876,13 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                     {
                         for (int i = 0; i < _webSocketPublic.Count; i++)
                         {
-                            WebSocket webSocketPublic = _webSocketPublic[i];
+                            WebSocketDeflate webSocketPublic = _webSocketPublic[i];
+
+                            // defensive: a null element must not abort unsubscribe of the remaining sockets (bug-0723)
+                            if (webSocketPublic == null)
+                            {
+                                continue;
+                            }
 
                             webSocketPublic.OnOpen -= WebSocketPublicNew_OnOpen;
                             webSocketPublic.OnClose -= WebSocketPublicNew_OnClose;
@@ -847,7 +924,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                 }
             }
 
-            private string _socketActivateLocker = "socketAcvateLocker";
+            private readonly object _socketActivateLocker = new object();
 
             private void CheckSocketsActivate()
             {
@@ -867,7 +944,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                         return;
                     }
 
-                    WebSocket webSocketPublic = _webSocketPublic[0];
+                    WebSocketDeflate webSocketPublic = _webSocketPublic[0];
 
                     if (webSocketPublic == null
                         || webSocketPublic?.ReadyState != WebSocketState.Open)
@@ -898,12 +975,33 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                 {
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
+                        // A close from a socket outside the active list comes from an abandoned split socket, not from the live link.
+                        bool activeSocket;
+                        try
+                        {
+                            activeSocket = sender is WebSocketDeflate closingSocket && _webSocketPublic.Contains(closingSocket);
+                        }
+                        catch
+                        {
+                            // Fail open: a list read racing a mutation must not silence a real disconnect.
+                            activeSocket = true;
+                        }
+                        if (!activeSocket)
+                        {
+                            SendLogMessage($"{this.GetType().Name} WebSocket Public closed but not in list. Ignored. ReadyState: {(sender as WebSocketDeflate)?.ReadyState}", LogMessageType.System);
+                            return;
+                        }
                         string message = this.GetType().Name + OsLocalization.Market.Message101 + "\n";
                         message += OsLocalization.Market.Message102;
 
                         SendLogMessage(message, LogMessageType.Error);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
+                    }
+                    else
+                    {
+                        // 0680: закрытие при уже Disconnect раньше молчало — так же молчал и отказ сервера в handshake
+                        SendLogMessage($"{this.GetType().Name} WebSocket Public closed while Disconnect. Code: {e?.Code} Reason: {e?.Reason}", LogMessageType.System);
                     }
                 }
                 catch (Exception ex)
@@ -918,6 +1016,8 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                 {
                     if (ServerStatus == ServerConnectStatus.Disconnect)
                     {
+                        // 0680: ошибка при Disconnect не терялась только на бумаге — отказ в handshake пропадал совсем
+                        SendLogMessage($"{this.GetType().Name} WebSocket Public error while Disconnect. {e?.Exception?.ToString()}", LogMessageType.Error);
                         return;
                     }
 
@@ -996,6 +1096,8 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                 {
                     if (ServerStatus == ServerConnectStatus.Disconnect)
                     {
+                        // 0680: здесь сутки не было видно 426 «permessage-deflate is required» от приватного канала
+                        SendLogMessage($"{this.GetType().Name} WebSocket Private error while Disconnect. {e?.Exception?.ToString()}", LogMessageType.Error);
                         return;
                     }
 
@@ -1063,12 +1165,23 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                 {
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
+                        // A close from a stale private socket arrives after reconnect replaced it; the live private socket is current.
+                        if (!ReferenceEquals(sender, _webSocketPrivate))
+                        {
+                            SendLogMessage($"{this.GetType().Name} WebSocket Private closed but not current. Ignored.", LogMessageType.System);
+                            return;
+                        }
                         string message = this.GetType().Name + OsLocalization.Market.Message101 + "\n";
                         message += OsLocalization.Market.Message102;
 
                         SendLogMessage(message, LogMessageType.Error);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
+                    }
+                    else
+                    {
+                        // 0680: то же, что для публичного: закрытие в состоянии Disconnect должно быть видно
+                        SendLogMessage($"{this.GetType().Name} WebSocket Private closed while Disconnect. Code: {e?.Code} Reason: {e?.Reason}", LogMessageType.System);
                     }
                 }
                 catch (Exception ex)
@@ -1112,7 +1225,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
                         for (int i = 0; i < _webSocketPublic.Count; i++)
                         {
-                            WebSocket webSocketPublic = _webSocketPublic[i];
+                            WebSocketDeflate webSocketPublic = _webSocketPublic[i];
 
                             if (webSocketPublic != null
                                 && webSocketPublic?.ReadyState == WebSocketState.Open)
@@ -1151,6 +1264,8 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
             private RateGate _rateGateSubscribed = new RateGate(1, TimeSpan.FromMilliseconds(200));
 
+            private DateTime _lastSplitAttemptUtc;
+
             public void Subscribe(Security security)
             {
                 try
@@ -1177,31 +1292,87 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                         return;
                     }
 
-                    WebSocket webSocketPublic = _webSocketPublic[_webSocketPublic.Count - 1];
+                    WebSocketDeflate webSocketPublic = _webSocketPublic[_webSocketPublic.Count - 1];
 
+                    // Back-off keeps a refused endpoint from paying the handshake timeout under the starter lock.
                     if (webSocketPublic.ReadyState == WebSocketState.Open
                         && _subscribedSecurities.Count != 0
-                        && _subscribedSecurities.Count % 50 == 0)
+                        && _subscribedSecurities.Count >= 50 * _webSocketPublic.Count
+                        && (DateTime.UtcNow - _lastSplitAttemptUtc).TotalSeconds >= 60)
                     {
                         // creating a new socket
-                        WebSocket newSocket = CreateNewPublicSocket();
+                        WebSocketDeflate newSocket = CreateNewPublicSocket();
 
-                        DateTime timeEnd = DateTime.Now.AddSeconds(10);
+                        _lastSplitAttemptUtc = DateTime.UtcNow;
 
-                        while (newSocket.ReadyState != WebSocketState.Open)
+                        // Creation failed and was already logged. Abort the rotation and keep the current socket.
+                        if (newSocket == null)
                         {
-                            Thread.Sleep(1000);
-
-                            if (timeEnd < DateTime.Now)
-                            {
-                                break;
-                            }
+                            SendLogMessage($"{this.GetType().Name} Public socket creation failed during subscription split. Rotation aborted.", LogMessageType.Error);
                         }
-
-                        if (newSocket.ReadyState == WebSocketState.Open)
+                        else
                         {
-                            _webSocketPublic.Add(newSocket);
-                            webSocketPublic = newSocket;
+                            DateTime timeStart = DateTime.Now;
+                            DateTime timeEnd = timeStart.AddSeconds(3);
+                            int polls = 0;
+
+                            // Refused and fresh sockets both read Closed. The deadline is the only failure signal.
+                            while (newSocket.ReadyState != WebSocketState.Open
+                                && DateTime.Now < timeEnd)
+                            {
+                                Thread.Sleep(50);
+                                polls++;
+                            }
+
+                            long wallMs = (long)(DateTime.Now - timeStart).TotalMilliseconds;
+
+                            if (newSocket.ReadyState == WebSocketState.Open)
+                            {
+                                _webSocketPublic.Add(newSocket);
+                                webSocketPublic = newSocket;
+                                _lastSplitAttemptUtc = default;
+
+                                try
+                                {
+                                    SendLogMessage($"XTSpot public socket split done. Wall ms = {wallMs}, polls = {polls}, sockets = {_webSocketPublic.Count}", LogMessageType.System);
+                                }
+                                catch (Exception)
+                                {
+                                    // A throwing log channel must not break the subscription send below.
+                                }
+                            }
+                            else
+                            {
+                                // Detach handlers before disposal so a late close of the unopened socket cannot reach connector events.
+                                try
+                                {
+                                    newSocket.OnOpen -= WebSocketPublicNew_OnOpen;
+                                    newSocket.OnMessage -= WebSocketPublicNew_OnMessage;
+                                    newSocket.OnError -= WebSocketPublicNew_OnError;
+                                    newSocket.OnClose -= WebSocketPublicNew_OnClose;
+                                    newSocket.Dispose();
+                                }
+                                catch (Exception ex)
+                                {
+                                    try
+                                    {
+                                        SendLogMessage($"{this.GetType().Name} split socket cleanup failed: {ex.GetType().Name}: {ex.Message}", LogMessageType.Error);
+                                    }
+                                    catch (Exception)
+                                    {
+                                        // A throwing log channel must not abort the completed cleanup path.
+                                    }
+                                }
+
+                                try
+                                {
+                                    SendLogMessage($"XTSpot public socket split failed. Subscription sent to previous socket. Wall ms = {wallMs}, polls = {polls}", LogMessageType.System);
+                                }
+                                catch (Exception)
+                                {
+                                    // A throwing log channel must not break the subscription send below.
+                                }
+                            }
                         }
                     }
 
@@ -1227,7 +1398,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
                     {
                         for (int i = 0; i < _webSocketPublic.Count; i++)
                         {
-                            WebSocket webSocketPublic = _webSocketPublic[i];
+                            WebSocketDeflate webSocketPublic = _webSocketPublic[i];
 
                             try
                             {
@@ -1727,11 +1898,19 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
             private int GetDecimalsVolume(string security)
             {
-                for (int i = 0; i < _securities.Count; i++)
+                // приём symbol/list заменяет список целиком в любой момент — читаем один снимок ссылки (прецедент bug-0257)
+                List<Security> securities = _securities;
+
+                if (securities == null)
                 {
-                    if (security == _securities[i].Name)
+                    return 0;
+                }
+
+                for (int i = 0; i < securities.Count; i++)
+                {
+                    if (security == securities[i].Name)
                     {
-                        return _securities[i].DecimalsVolume;
+                        return securities[i].DecimalsVolume;
                     }
                 }
 
@@ -1755,7 +1934,7 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
                     portfolio.SetNewPosition(pos);
 
-                    PortfolioEvent(_portfolios);
+                    PortfolioEvent?.Invoke(_portfolios);
                 }
                 catch (Exception exception)
                 {
@@ -2502,6 +2681,15 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
                     IRestResponse response = client.Execute(request);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                    {
+                        SendLogMessage("CreatePrivateQuery error. Url: " + path + ". ResponseStatus: "
+                            + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                            + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     return response;
                 }
                 catch (Exception exception)
@@ -2542,7 +2730,28 @@ namespace OsEngine.Market.Servers.XT.XTSpot
 
             private void SendLogMessage(string message, LogMessageType messageType)
             {
-                LogMessageEvent?.Invoke(message, messageType);
+                Action<string, LogMessageType> handler = LogMessageEvent;
+                if (handler == null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    handler(message, messageType);
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+                }
+            }
+
+            private const string LogParkConnectorName = "XTSpot";
+
+            private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+            {
+                string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+                return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
             }
 
             public event Action<string, LogMessageType> LogMessageEvent;

@@ -36,6 +36,14 @@ namespace OsEngine.OsOptimizer
 
         private AsyncBotFactory _asyncBotFactory;
 
+        /// <summary>
+        /// Источники, уже пропущенные с предупреждением в этом прогоне (ключ = текст + имя источника).
+        /// Конфигурация табов за прогон не меняется, поэтому повторный пропуск того же источника
+        /// на следующей итерации — не событие, молчим. Сбрасывается в Start(); путь TestBot
+        /// (:1357, одиночные тесты) сброс не делает — после первого теста молчит, принято осознанно.
+        /// </summary>
+        private HashSet<string> _skippedSourceWarnings = new HashSet<string>();
+
         public bool Start(List<bool> parametersOn, List<IIStrategyParameter> parameters)
         {
             if (parameters == null || parametersOn == null)
@@ -63,6 +71,9 @@ namespace OsEngine.OsOptimizer
             _countAllServersEndTest = 0;
             _serverNum = 1;
             _testBotsTime.Clear();
+            // сброс до старта прайм-потона: доступ к набору закрыт гейтом _primeThreadWorker
+            // (:47 от повторного Start, TestBot :1345 от одновременной работы) — потоки тут ещё не гонят
+            _skippedSourceWarnings.Clear();
 
             _primeThreadWorker = new Thread(PrimeThreadWorkerPlace);
             _primeThreadWorker.Name = "OptimizerExecutorThread";
@@ -86,70 +97,92 @@ namespace OsEngine.OsOptimizer
 
         private void PrimeThreadWorkerPlace()
         {
-            ReportsToFazes = new List<OptimizerFazeReport>();
+            // readyFired=true строго перед каждым invoke — иначе бросок хендлера на штатном
+            // invoke утонет в этом catch и даст второй invoke
+            bool readyFired = false;
 
-            int countBots = BotCountOneFaze(_parameters, _parametersOn);
-
-            _countAllServersMax = countBots * (_master.IterationCount * 2);
-
-            if (_master.LastInSample)
+            try
             {
-                _countAllServersMax = _countAllServersMax - countBots;
+                ReportsToFazes = new List<OptimizerFazeReport>();
+
+                int countBots = BotCountOneFaze(_parameters, _parametersOn);
+
+                _countAllServersMax = countBots * (_master.IterationCount * 2);
+
+                if (_master.LastInSample)
+                {
+                    _countAllServersMax = _countAllServersMax - countBots;
+                }
+
+                SendLogMessage(OsLocalization.Optimizer.Message4 + _countAllServersMax, LogMessageType.System);
+
+                DateTime timeStart = DateTime.Now;
+
+                for (int i = 0; i < _master.Fazes.Count; i++)
+                {
+                    if (_needToStop)
+                    {
+                        _primeThreadWorker = null;
+                        readyFired = true;
+                        TestReadyEvent?.Invoke(ReportsToFazes);
+                        return;
+                    }
+
+                    if (_master.Fazes[i].TypeFaze == OptimizerFazeType.InSample)
+                    {
+                        OptimizerFazeReport report = new OptimizerFazeReport();
+                        report.Faze = _master.Fazes[i];
+
+                        ReportsToFazes.Add(report);
+
+                        StartAsuncBotFactoryInSample(countBots, _master.StrategyName, _master.IsScript, "InSample");
+
+                        StartOptimizeFazeInSample(_master.Fazes[i], report, _parameters, _parametersOn);
+
+                        EndOfFazeFiltration(ReportsToFazes[ReportsToFazes.Count - 1]);
+                    }
+                    else
+                    {
+
+                        SendLogMessage("ReportsCount " + ReportsToFazes[ReportsToFazes.Count - 1].Reports.Count.ToString(), LogMessageType.System);
+
+                        OptimizerFazeReport report = new OptimizerFazeReport();
+                        report.Faze = _master.Fazes[i];
+
+                        ReportsToFazes.Add(report);
+
+                        StartAsuncBotFactoryOutOfSample(ReportsToFazes[ReportsToFazes.Count - 2], _master.StrategyName, _master.IsScript, "OutOfSample");
+
+                        StartOptimizeFazeOutOfSample(report, ReportsToFazes[ReportsToFazes.Count - 2]);
+                    }
+                }
+
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+
+                TimeSpan time = DateTime.Now - timeStart;
+
+                SendLogMessage(OsLocalization.Optimizer.Message7, LogMessageType.System);
+                SendLogMessage("Total test time = " + time.ToString(), LogMessageType.System);
+
+                readyFired = true;
+                TestReadyEvent?.Invoke(ReportsToFazes);
+                _primeThreadWorker = null;
             }
-
-            SendLogMessage(OsLocalization.Optimizer.Message4 + _countAllServersMax, LogMessageType.System);
-
-            DateTime timeStart = DateTime.Now;
-
-            for (int i = 0; i < _master.Fazes.Count; i++)
+            catch (Exception ex)
             {
-                if (_needToStop)
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+                _primeThreadWorker = null;
+                if (!readyFired)
                 {
-                    _primeThreadWorker = null;
-                    TestReadyEvent?.Invoke(ReportsToFazes);
-                    return;
-                }
-
-                if (_master.Fazes[i].TypeFaze == OptimizerFazeType.InSample)
-                {
-                    OptimizerFazeReport report = new OptimizerFazeReport();
-                    report.Faze = _master.Fazes[i];
-
-                    ReportsToFazes.Add(report);
-
-                    StartAsuncBotFactoryInSample(countBots, _master.StrategyName, _master.IsScript, "InSample");
-
-                    StartOptimizeFazeInSample(_master.Fazes[i], report, _parameters, _parametersOn);
-
-                    EndOfFazeFiltration(ReportsToFazes[ReportsToFazes.Count - 1]);
-                }
-                else
-                {
-
-                    SendLogMessage("ReportsCount " + ReportsToFazes[ReportsToFazes.Count - 1].Reports.Count.ToString(), LogMessageType.System);
-
-                    OptimizerFazeReport report = new OptimizerFazeReport();
-                    report.Faze = _master.Fazes[i];
-
-                    ReportsToFazes.Add(report);
-
-                    StartAsuncBotFactoryOutOfSample(ReportsToFazes[ReportsToFazes.Count - 2], _master.StrategyName, _master.IsScript, "OutOfSample");
-
-                    StartOptimizeFazeOutOfSample(report, ReportsToFazes[ReportsToFazes.Count - 2]);
+                    // доставка частичных результатов по образцу выхода по Stop(); бросок хендлера
+                    // из catch наружу не выпускаем
+                    readyFired = true;
+                    try { TestReadyEvent?.Invoke(ReportsToFazes); }
+                    catch { }
                 }
             }
-
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-
-            TimeSpan time = DateTime.Now - timeStart;
-
-            SendLogMessage(OsLocalization.Optimizer.Message7, LogMessageType.System);
-            SendLogMessage("Total test time = " + time.ToString(), LogMessageType.System);
-
-            TestReadyEvent?.Invoke(ReportsToFazes);
-            _primeThreadWorker = null;
 
             return;
         }
@@ -202,6 +235,16 @@ namespace OsEngine.OsOptimizer
         }
 
         public int BotCountOneFaze(List<IIStrategyParameter> parameters, List<bool> parametersOn)
+        {
+            // Пересчёт мутирует живые параметры (сброс в Start, ReloadParam) — под локом мастера,
+            // чтобы не перемешиваться с геттерами и вторым параллельным подсчётом (BUG-0341)
+            lock (_master.ParametersLock)
+            {
+                return BotCountOneFazeLocked(parameters, parametersOn);
+            }
+        }
+
+        private int BotCountOneFazeLocked(List<IIStrategyParameter> parameters, List<bool> parametersOn)
         {
             List<IIStrategyParameter> allParam = parameters;
 
@@ -284,11 +327,11 @@ namespace OsEngine.OsOptimizer
                         {
                             // the current index can increment the value
                             // по текущему индексу можно приращивать значение
-                            if(parameter.StepType == StrategyParameterStepType.Absolute)
+                            if (parameter.StepType == StrategyParameterStepType.Absolute)
                             {
                                 parameter.ValueInt = parameter.ValueInt + parameter.ValueIntStep;
                             }
-                            else if(parameter.StepType == StrategyParameterStepType.Percent)
+                            else if (parameter.StepType == StrategyParameterStepType.Percent)
                             {
                                 int newValue = parameter.ValueInt + Math.Abs(Convert.ToInt32(parameter.ValueInt * Convert.ToDecimal(parameter.ValueIntStep) / 100));
 
@@ -297,7 +340,7 @@ namespace OsEngine.OsOptimizer
                                     newValue = parameter.ValueInt + 1;
                                 }
 
-                                if(newValue > parameter.ValueIntStop)
+                                if (newValue > parameter.ValueIntStop)
                                 {
                                     newValue = parameter.ValueIntStop;
                                 }
@@ -331,7 +374,7 @@ namespace OsEngine.OsOptimizer
                             {
                                 parameter.ValueDecimal = parameter.ValueDecimal + parameter.ValueDecimalStep;
                             }
-                            else if(parameter.StepType == StrategyParameterStepType.Percent)
+                            else if (parameter.StepType == StrategyParameterStepType.Percent)
                             {
                                 decimal newValue = parameter.ValueDecimal + Math.Abs(parameter.ValueDecimal * (parameter.ValueDecimalStep / 100));
 
@@ -607,7 +650,6 @@ namespace OsEngine.OsOptimizer
                         }
                     }
 
-                    TestReadyEvent?.Invoke(ReportsToFazes);
                     _primeThreadWorker = null;
                     return;
                 }
@@ -656,10 +698,6 @@ namespace OsEngine.OsOptimizer
                         }
                     }
 
-                    if (TestReadyEvent != null)
-                    {
-                        TestReadyEvent(ReportsToFazes);
-                    }
                     _primeThreadWorker = null;
                     return;
                 }
@@ -732,34 +770,40 @@ namespace OsEngine.OsOptimizer
                 }
                 else if (parametersToCopy[i].Type == StrategyParameterType.Int)
                 {
-                    newParam = new StrategyParameterInt(parametersToCopy[i].Name,
-                        ((StrategyParameterInt)parametersToCopy[i]).ValueIntDefolt,
-                        ((StrategyParameterInt)parametersToCopy[i]).ValueIntStart,
-                        ((StrategyParameterInt)parametersToCopy[i]).ValueIntStop,
-                        ((StrategyParameterInt)parametersToCopy[i]).ValueIntStep);
-                    ((StrategyParameterInt)newParam).ValueInt = ((StrategyParameterInt)parametersToCopy[i]).ValueIntStart;
-                    ((StrategyParameterInt)newParam).StepType = ((StrategyParameterInt)parametersToCopy[i]).StepType;
+                    StrategyParameterInt source = (StrategyParameterInt)parametersToCopy[i];
+
+                    // the constructor throws on start > stop, so clamp the stop up to the start
+                    int stop = source.ValueIntStart > source.ValueIntStop ? source.ValueIntStart : source.ValueIntStop;
+
+                    newParam = new StrategyParameterInt(source.Name, source.ValueIntDefolt,
+                        source.ValueIntStart, stop, source.ValueIntStep);
+                    ((StrategyParameterInt)newParam).ValueInt = source.ValueIntStart;
+                    ((StrategyParameterInt)newParam).StepType = source.StepType;
                 }
                 else if (parametersToCopy[i].Type == StrategyParameterType.Decimal)
                 {
-                    newParam = new StrategyParameterDecimal(parametersToCopy[i].Name,
-                        ((StrategyParameterDecimal)parametersToCopy[i]).ValueDecimalDefolt,
-                        ((StrategyParameterDecimal)parametersToCopy[i]).ValueDecimalStart,
-                        ((StrategyParameterDecimal)parametersToCopy[i]).ValueDecimalStop,
-                        ((StrategyParameterDecimal)parametersToCopy[i]).ValueDecimalStep);
-                    ((StrategyParameterDecimal)newParam).ValueDecimal = ((StrategyParameterDecimal)parametersToCopy[i]).ValueDecimalStart;
-                    ((StrategyParameterDecimal)newParam).StepType = ((StrategyParameterDecimal)parametersToCopy[i]).StepType;
+                    StrategyParameterDecimal source = (StrategyParameterDecimal)parametersToCopy[i];
+
+                    // the constructor throws on start > stop, so clamp the stop up to the start
+                    decimal stop = source.ValueDecimalStart > source.ValueDecimalStop ? source.ValueDecimalStart : source.ValueDecimalStop;
+
+                    newParam = new StrategyParameterDecimal(source.Name, source.ValueDecimalDefolt,
+                        source.ValueDecimalStart, stop, source.ValueDecimalStep);
+                    ((StrategyParameterDecimal)newParam).ValueDecimal = source.ValueDecimalStart;
+                    ((StrategyParameterDecimal)newParam).StepType = source.StepType;
                 }
                 else if (parametersToCopy[i].Type == StrategyParameterType.DecimalCheckBox)
                 {
-                    newParam = new StrategyParameterDecimalCheckBox(parametersToCopy[i].Name,
-                        ((StrategyParameterDecimalCheckBox)parametersToCopy[i]).ValueDecimalDefolt,
-                        ((StrategyParameterDecimalCheckBox)parametersToCopy[i]).ValueDecimalStart,
-                        ((StrategyParameterDecimalCheckBox)parametersToCopy[i]).ValueDecimalStop,
-                        ((StrategyParameterDecimalCheckBox)parametersToCopy[i]).ValueDecimalStep,
-                        Convert.ToBoolean(((StrategyParameterDecimalCheckBox)parametersToCopy[i]).CheckState));
-                    ((StrategyParameterDecimalCheckBox)newParam).ValueDecimal = ((StrategyParameterDecimalCheckBox)parametersToCopy[i]).ValueDecimalStart;
-                    ((StrategyParameterDecimalCheckBox)newParam).StepType = ((StrategyParameterDecimalCheckBox)parametersToCopy[i]).StepType;
+                    StrategyParameterDecimalCheckBox source = (StrategyParameterDecimalCheckBox)parametersToCopy[i];
+
+                    // the constructor throws on start > stop, so clamp the stop up to the start
+                    decimal stop = source.ValueDecimalStart > source.ValueDecimalStop ? source.ValueDecimalStart : source.ValueDecimalStop;
+
+                    newParam = new StrategyParameterDecimalCheckBox(source.Name, source.ValueDecimalDefolt,
+                        source.ValueDecimalStart, stop, source.ValueDecimalStep,
+                        Convert.ToBoolean(source.CheckState));
+                    ((StrategyParameterDecimalCheckBox)newParam).ValueDecimal = source.ValueDecimalStart;
+                    ((StrategyParameterDecimalCheckBox)newParam).StepType = source.StepType;
                 }
 
                 newParameters.Add(newParam);
@@ -828,6 +872,7 @@ namespace OsEngine.OsOptimizer
             if (bot == null)
             {
                 SendLogMessage("Critical Optimizer Error. Robot cannot be created", LogMessageType.Error);
+                RemoveFailedServer(server);
                 return;
             }
 
@@ -842,10 +887,20 @@ namespace OsEngine.OsOptimizer
 
                 if (timeStartWaiting.AddSeconds(2000) < DateTime.Now)
                 {
+                    string diag = "";
+
+                    if (bot.TabsScreener != null && bot.TabsScreener.Count > 0)
+                    {
+                        BotTabScreener scr = bot.TabsScreener[0];
+                        diag = $" Screener Tabs={scr.Tabs.Count}, NeedToReloadTabs={scr.NeedToReloadTabs}, Securities={scr.SecuritiesNames.Count}";
+                    }
 
                     SendLogMessage(
-                        OsLocalization.Optimizer.Message10,
+                        OsLocalization.Optimizer.Message10 +
+                        $" Robot {botName}. Server #{server.NumberServer}." + diag,
                         LogMessageType.Error);
+                    // без удаления сервера дренаж фазы (ожидание _servers.Count==0) не выйдет никогда
+                    RemoveFailedServer(server);
                     return;
                 }
             }
@@ -856,6 +911,21 @@ namespace OsEngine.OsOptimizer
             }
 
             server.TestingStart();
+        }
+
+        /// <summary>
+        /// Remove a server abandoned by StartNewBot/TestBot on failure (timeout or robot create error)
+        /// </summary>
+        private void RemoveFailedServer(OptimizerServer server)
+        {
+            lock (_serverRemoveLocker)
+            {
+                server.TestingEndEvent -= server_TestingEndEvent;
+                server.TestingProgressChangeEvent -= server_TestingProgressChangeEvent;
+                _servers.Remove(server);
+            }
+
+            ServerMaster.RemoveOptimizerServer(server);
         }
 
         private List<BotPanel> _botsInTest = new List<BotPanel>();
@@ -872,6 +942,9 @@ namespace OsEngine.OsOptimizer
             server.SlippageToStopOrder = _master.SlippageToStopOrder;
             server.ClearingTimes = _master.ClearingTimes;
             server.NonTradePeriods = _master.NonTradePeriods;
+            // FEATURE-0089: настройка принадлежит оптимизатору, поэтому проброска здесь,
+            // а не в конструкторе сервера (его создаёт ServerMaster без знания о мастере)
+            server.WatchdogTimeoutSeconds = _master.HangingTestTimeoutSeconds;
 
             lock (_serverRemoveLocker)
             {
@@ -907,7 +980,7 @@ namespace OsEngine.OsOptimizer
                 {
                     if (sources[i] == null)
                     {
-                        SendLogMessage("Optimizer. Bot tab is null. Source skipped", LogMessageType.Error);
+                        SendSkippedSourceOnce("Optimizer. Bot tab is null. Source skipped", "tab[" + i + "]");
                         continue;
                     }
 
@@ -917,7 +990,7 @@ namespace OsEngine.OsOptimizer
 
                         if (simple.Connector == null)
                         {
-                            SendLogMessage("Optimizer. Bot tab without connector. Source skipped", LogMessageType.Error);
+                            SendSkippedSourceOnce("Optimizer. Bot tab without connector. Source skipped", simple.TabName);
                             continue;
                         }
 
@@ -926,7 +999,8 @@ namespace OsEngine.OsOptimizer
 
                         if (secToStart == null)
                         {
-                            SendLogMessage("Optimizer. Security not found in storage. Source skipped", LogMessageType.Error);
+                            SendSkippedSourceOnce("Optimizer. Security not found in storage. Source skipped",
+                                string.IsNullOrEmpty(simple.Connector.SecurityName) ? simple.TabName : simple.Connector.SecurityName);
                             continue;
                         }
 
@@ -941,7 +1015,7 @@ namespace OsEngine.OsOptimizer
                         {
                             if (index.Tabs[i2] == null)
                             {
-                                SendLogMessage("Optimizer. Index tab is null. Source skipped", LogMessageType.Error);
+                                SendSkippedSourceOnce("Optimizer. Index tab is null. Source skipped", "Index:" + i2);
                                 continue;
                             }
 
@@ -950,7 +1024,8 @@ namespace OsEngine.OsOptimizer
 
                             if (secToStart == null)
                             {
-                                SendLogMessage("Optimizer. Security not found in storage. Source skipped", LogMessageType.Error);
+                                SendSkippedSourceOnce("Optimizer. Security not found in storage. Source skipped",
+                                    string.IsNullOrEmpty(index.Tabs[i2].SecurityName) ? "Index:" + i2 : index.Tabs[i2].SecurityName);
                                 continue;
                             }
 
@@ -966,13 +1041,13 @@ namespace OsEngine.OsOptimizer
                         {
                             if (screener.Tabs[i2] == null)
                             {
-                                SendLogMessage("Optimizer. Screener tab is null. Source skipped", LogMessageType.Error);
+                                SendSkippedSourceOnce("Optimizer. Screener tab is null. Source skipped", "Screener:" + i2);
                                 continue;
                             }
 
                             if (screener.Tabs[i2].Connector == null)
                             {
-                                SendLogMessage("Optimizer. Screener tab without connector. Source skipped", LogMessageType.Error);
+                                SendSkippedSourceOnce("Optimizer. Screener tab without connector. Source skipped", "Screener:" + i2);
                                 continue;
                             }
 
@@ -981,7 +1056,8 @@ namespace OsEngine.OsOptimizer
 
                             if (secToStart == null)
                             {
-                                SendLogMessage("Optimizer. Security not found in storage. Source skipped", LogMessageType.Error);
+                                SendSkippedSourceOnce("Optimizer. Security not found in storage. Source skipped",
+                                    string.IsNullOrEmpty(screener.Tabs[i2].Connector.SecurityName) ? "Screener:" + i2 : screener.Tabs[i2].Connector.SecurityName);
                                 continue;
                             }
 
@@ -997,6 +1073,23 @@ namespace OsEngine.OsOptimizer
             }
 
             return server;
+        }
+
+        /// <summary>
+        /// Пропуск источника — штатный путь, уже подтверждённый пользователем до старта
+        /// (CheckReadyData / CheckReadyDataHeadless). Озвучиваем однократно за прогон и уровнем
+        /// System: на каждой итерации конфигурация табов та же, повторный Error — только шум.
+        /// </summary>
+        private void SendSkippedSourceOnce(string message, string sourceKey)
+        {
+            string key = message + "|" + sourceKey;
+
+            if (_skippedSourceWarnings.Add(key) == false)
+            {
+                return;
+            }
+
+            SendLogMessage(message, LogMessageType.System);
         }
 
         private BotPanel CreateNewBot(string botName,
@@ -1155,6 +1248,14 @@ namespace OsEngine.OsOptimizer
                         screenerTo.TryReLoadTabs();
                         screenerTo.ReloadIndicatorsOnTabs();
 
+                        // в оптимизаторе перезагрузка вкладок скринера однократная: если вкладки не
+                        // создались при включённых бумагах — робот не подключится никогда, ждём 2000 с зря
+                        if (screenerTo.Tabs.Count == 0
+                            && screenerTo.SecuritiesNames.Exists(s => s.IsOn))
+                        {
+                            SendLogMessage($"Optimizer cannot create screener tabs. Robot {botName}. Tabs=0, active securities={screenerTo.SecuritiesNames.Count}", LogMessageType.Error);
+                            return null;
+                        }
 
                     }
                 }
@@ -1325,6 +1426,8 @@ namespace OsEngine.OsOptimizer
                     SendLogMessage(
                         OsLocalization.Optimizer.Message10,
                         LogMessageType.Error);
+                    awaitObj.Dispose();
+                    RemoveFailedServer(server);
                     return null;
                 }
             }

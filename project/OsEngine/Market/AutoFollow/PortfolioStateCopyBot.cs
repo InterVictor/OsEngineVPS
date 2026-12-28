@@ -34,6 +34,8 @@ namespace OsEngine.Market.AutoFollow
 
         private List<Tuple<Security, Side, decimal>> _notIgnoredSec = [];
 
+        private bool _timeNotReceivedLogged;
+
         public PortfolioStateCopyBot(string name, StartProgram startProgram) : base(name, startProgram)
         {
             // non trade periods
@@ -84,7 +86,7 @@ namespace OsEngine.Market.AutoFollow
         {
             try
             {
-                if (!File.Exists(@"Engine\" + NameStrategyUniq + "-IgnoredPos.txt"))
+                if (!File.Exists(EnginePaths.Get(NameStrategyUniq + "-IgnoredPos.txt")))
                 {
                     CreateTable();
 
@@ -97,12 +99,12 @@ namespace OsEngine.Market.AutoFollow
 
                     allPos = allPos.TrimEnd('%');
 
-                    File.WriteAllText(@"Engine\" + NameStrategyUniq + "-IgnoredPos.txt", allPos);
+                    File.WriteAllText(EnginePaths.Get(NameStrategyUniq + "-IgnoredPos.txt"), allPos);
 
                     return;
                 }
 
-                _defaultIgnoredSec = File.ReadAllText(@"Engine\" + NameStrategyUniq + @"-IgnoredPos.txt").Split('%').ToList();
+                _defaultIgnoredSec = File.ReadAllText(EnginePaths.Get(NameStrategyUniq + "-IgnoredPos.txt")).Split('%').ToList();
 
                 CreateTable();
             }
@@ -114,9 +116,9 @@ namespace OsEngine.Market.AutoFollow
 
         private void DeleteBotEvent()
         {
-            if (File.Exists(@"Engine\" + NameStrategyUniq + "-IgnoredPos.txt"))
+            if (File.Exists(EnginePaths.Get(NameStrategyUniq + "-IgnoredPos.txt")))
             {
-                File.Delete(@"Engine\" + NameStrategyUniq + "-IgnoredPos.txt");
+                File.Delete(EnginePaths.Get(NameStrategyUniq + "-IgnoredPos.txt"));
             }
 
             if (_grid != null)
@@ -308,7 +310,7 @@ namespace OsEngine.Market.AutoFollow
 
                     allPos = allPos.TrimEnd('%');
 
-                    File.WriteAllText(@"Engine\" + NameStrategyUniq + "-IgnoredPos.txt", allPos);
+                    File.WriteAllText(EnginePaths.Get(NameStrategyUniq + "-IgnoredPos.txt"), allPos);
                 }
             }
             catch (Exception ex)
@@ -414,7 +416,26 @@ namespace OsEngine.Market.AutoFollow
                         continue;
                     }
 
-                    if (_tradePeriodsSettings.CanTradeThisTime(_mainTab.TimeServerCurrent) == false)
+                    DateTime serverTime = _mainTab.TimeServerCurrent;
+
+                    if (serverTime == DateTime.MinValue)
+                    {
+                        // Серверное время ещё не получено. Без него неторговые периоды не работают, логику не запускаем.
+                        if (_timeNotReceivedLogged == false)
+                        {
+                            _timeNotReceivedLogged = true;
+                            SendNewLogMessage("Server time is not received yet. Copy trading is suspended until first data from the server.", Logging.LogMessageType.System);
+                        }
+                        continue;
+                    }
+
+                    if (_timeNotReceivedLogged == true)
+                    {
+                        _timeNotReceivedLogged = false;
+                        SendNewLogMessage("Server time is received. Copy trading is resumed.", Logging.LogMessageType.System);
+                    }
+
+                    if (_tradePeriodsSettings.CanTradeThisTime(serverTime) == false)
                     {
                         continue;
                     }

@@ -32,7 +32,7 @@ namespace OsEngine.Entity.WebSocketOsEngine
 
         private CancellationTokenSource _cts;
 
-        private string _ctsLocker = "_ctsLocker";
+        private readonly object _ctsLocker = new object();
 
         private Task _receiveTask;
 
@@ -41,6 +41,9 @@ namespace OsEngine.Entity.WebSocketOsEngine
         // public SslConfiguration
 
         public bool EmitOnPing = false;
+
+        // One-shot gate for async ping send-fault reporting: at most one OnError per connection
+        private int _pingFaultReported;
 
         public TimeSpan KeepAliveInterval
         {
@@ -110,6 +113,8 @@ namespace OsEngine.Entity.WebSocketOsEngine
 
                 ReadyState = WebSocketState.Open;
 
+                _pingFaultReported = 0;
+
                 if (OnOpen != null)
                 {
                     OnOpen(this, EventArgs.Empty);
@@ -117,6 +122,9 @@ namespace OsEngine.Entity.WebSocketOsEngine
 
                 if (token.IsCancellationRequested)
                 {
+                    ReadyState = WebSocketState.Closed;
+                    await CloseCancelledClient(_client);
+
                     return;
                 }
 
@@ -125,6 +133,9 @@ namespace OsEngine.Entity.WebSocketOsEngine
             }
             catch (Exception ex)
             {
+                // OnOpen may throw after the socket is established; close it before reporting the error.
+                await CloseCancelledClient(_client);
+
                 ErrorEventArgs eventArgs = new ErrorEventArgs();
                 eventArgs.Exception = ex;
 
@@ -133,6 +144,30 @@ namespace OsEngine.Entity.WebSocketOsEngine
                     OnError(this, eventArgs);
                 }
             }
+        }
+
+        // Own token and unconditional Abort: the connect token is cancelled and the peer may never answer.
+        private async Task CloseCancelledClient(ClientWebSocket client)
+        {
+            try
+            {
+                if (client.State == System.Net.WebSockets.WebSocketState.Open
+                    || client.State == System.Net.WebSockets.WebSocketState.CloseSent
+                    || client.State == System.Net.WebSockets.WebSocketState.CloseReceived)
+                {
+                    using (var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+                    {
+                        await client.CloseAsync(WebSocketCloseStatus.NormalClosure, "Connect cancelled", closeCts.Token);
+                    }
+                }
+            }
+            catch (Exception) { /* Ignore close errors, the close handshake might never complete */ }
+
+            try
+            {
+                client.Abort();
+            }
+            catch (Exception) { /* Ignore abort errors, the client might be disposed concurrently */ }
         }
 
         public void ConnectAsync(TimeSpan? timeout = null, HttpClient httpClient = null)
@@ -246,7 +281,8 @@ namespace OsEngine.Entity.WebSocketOsEngine
                         string message = "ping";
 
                         var messageBuffer = Encoding.UTF8.GetBytes(message);
-                        _client.SendAsync(new ArraySegment<byte>(messageBuffer), WebSocketMessageType.Text, true, _cts.Token);
+                        Task sendTask = _client.SendAsync(new ArraySegment<byte>(messageBuffer), WebSocketMessageType.Text, true, _cts.Token);
+                        sendTask.ContinueWith(ReportPingFailure, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
 
                         return true;
                     }
@@ -262,6 +298,63 @@ namespace OsEngine.Entity.WebSocketOsEngine
             }
 
             return false;
+        }
+
+        // Observes the fire-and-forget send started by Ping(). The fault of the returned task has
+        // to be read: otherwise the discarded task dies as an unobserved task exception and the
+        // keepalive failure stays silent. Teardown races (cancelled token, disposed socket) stay
+        // silent, matching the synchronous catch; only transport faults reach OnError, at most
+        // once per connection. The whole body is guarded on purpose: a consumer handler throwing
+        // here would resurface as a new unobserved exception inside this continuation.
+        private void ReportPingFailure(Task task)
+        {
+            try
+            {
+                AggregateException fault = task.Exception;
+                if (fault == null)
+                {
+                    return;
+                }
+
+                Exception inner = fault.Flatten().InnerException;
+                if (inner == null)
+                {
+                    return;
+                }
+
+                // Expected race with Close()/Dispose(): suppress before the raise list below.
+                // ObjectDisposedException derives from InvalidOperationException, so this check
+                // must stay ahead of the InvalidOperationException raise branch.
+                if (inner is OperationCanceledException
+                    || inner is ObjectDisposedException)
+                {
+                    return;
+                }
+
+                if (inner is WebSocketException
+                    || inner is IOException
+                    || inner is InvalidOperationException)
+                {
+                    if (Interlocked.Exchange(ref _pingFaultReported, 1) != 0)
+                    {
+                        return;
+                    }
+
+                    Action<object, ErrorEventArgs> handler = OnError;
+                    if (handler != null)
+                    {
+                        ErrorEventArgs eventArgs = new ErrorEventArgs();
+                        eventArgs.Exception = inner;
+
+                        handler(this, eventArgs);
+                    }
+                }
+            }
+            catch
+            {
+                // A throwing consumer handler is the consumer's error, not ours: rethrowing inside
+                // the continuation would only create a new unobserved task exception.
+            }
         }
 
         public void Dispose()
@@ -316,9 +409,7 @@ namespace OsEngine.Entity.WebSocketOsEngine
                             var message = Encoding.UTF8.GetString(receivedData);
 
                             if (EmitOnPing == true
-                                &&
-                                (message.Contains("ping")
-                                 || message.Contains("Ping")))
+                                && (message == "ping" || message == "Ping"))
                             {
                                 await Send("pong");
                             }

@@ -331,7 +331,7 @@ namespace OsEngine.Market.Servers.Atp
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -554,7 +554,7 @@ namespace OsEngine.Market.Servers.Atp
 
         public void GetSecurities()
         {
-            SecurityEvent(_securities);
+            SecurityEvent?.Invoke(_securities);
         }
 
         public List<Security> _securities = new List<Security>();
@@ -612,7 +612,7 @@ namespace OsEngine.Market.Servers.Atp
 
                     reader.Close();
                 }
-                SecurityEvent(_securities);
+                SecurityEvent?.Invoke(_securities);
             }
             catch (Exception)
             {
@@ -678,7 +678,7 @@ namespace OsEngine.Market.Servers.Atp
                 _portfolios.Add(portfolio);
             }
 
-            PortfolioEvent(_portfolios);
+            PortfolioEvent?.Invoke(_portfolios);
         }
 
         public event Action<List<Portfolio>> PortfolioEvent;
@@ -1005,7 +1005,7 @@ namespace OsEngine.Market.Servers.Atp
                     SendLogMessage("Last message to trade server: " + lastMessageToTradeServer, LogMessageType.Error);
                     CloseRouters();
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
 
                 if (_socketMarketData != null &&
@@ -1018,7 +1018,7 @@ namespace OsEngine.Market.Servers.Atp
 
                     CloseRouters();
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -1524,10 +1524,7 @@ namespace OsEngine.Market.Servers.Atp
                 return;
             }
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         private void LoadMyFailOrder(string strMyOrder)
@@ -1551,10 +1548,7 @@ namespace OsEngine.Market.Servers.Atp
 
             order.State = OrderStateType.Cancel;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
 
             SendLogMessage(strMyOrder, LogMessageType.Error);
         }
@@ -1606,10 +1600,7 @@ namespace OsEngine.Market.Servers.Atp
 
             trade.NumberTrade = mtArr[9];
 
-            if (MyTradeEvent != null)
-            {
-                MyTradeEvent(trade);
-            }
+            MyTradeEvent?.Invoke(trade);
 
             /*
             /////////////////////////////////////////////////////////////////////////
@@ -1658,7 +1649,8 @@ namespace OsEngine.Market.Servers.Atp
             newTrade.Price = str[4].ToDecimal();
             newTrade.Volume = str[5].ToDecimal();
 
-            if (NewTradesEvent != null)
+            Action<Trade> handler = NewTradesEvent;
+            if (handler != null)
             {
                 bool isSameTimeInArray = false;
                 bool isInArray = false;
@@ -1686,7 +1678,7 @@ namespace OsEngine.Market.Servers.Atp
 
                 if (isSameTimeInArray == false)
                 {
-                    NewTradesEvent(newTrade);
+                    handler(newTrade);
                 }
             }
 
@@ -1904,7 +1896,28 @@ namespace OsEngine.Market.Servers.Atp
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Atp";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         private void HandlerException(Exception exception)

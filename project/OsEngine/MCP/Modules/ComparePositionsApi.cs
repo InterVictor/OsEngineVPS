@@ -132,7 +132,8 @@ namespace OsEngine.MCP.Modules
                             number = new { type = "integer" },
                             verification_period = new { type = "string", description = "Min1, Min5, Min10, Min30" },
                             time_delay_seconds = new { type = "integer" },
-                            portfolios_to_watch = new { type = "array", items = new { type = "string" }, description = "Portfolios watched for mismatches (replaces the whole list)" }
+                            portfolios_to_watch = new { type = "array", items = new { type = "string" }, description = "Portfolios watched for mismatches (replaces the whole list)" },
+                            align_robots_to_portfolio = new { type = "boolean", description = "In watched portfolios, when a confirmed mismatch shows the exchange position SMALLER than robots (same side), reduce robot positions in the journal to the exchange volume (virtual close at best price, no orders sent). For vault redemptions that close part of positions. Off by default. Works only for watched portfolios: enabling it with an empty watch list (and no portfolios_to_watch in the same call) puts all portfolios of the connection under watch" }
                         },
                         required = new[] { "server_type" }
                     }
@@ -181,7 +182,8 @@ namespace OsEngine.MCP.Modules
                             server_type = new { type = "string" },
                             number = new { type = "integer" },
                             portfolio_name = new { type = "string" },
-                            security_name = new { type = "string" }
+                            security_name = new { type = "string" },
+                            close_only = new { type = "boolean", description = "Send only orders that reduce the exchange position (never more than the exchange has); missing positions are not opened. Default false" }
                         },
                         required = new[] { "server_type", "portfolio_name", "security_name" }
                     }
@@ -267,11 +269,36 @@ namespace OsEngine.MCP.Modules
             return BuildSettingsResponse(module);
         }
 
+        /// <summary>
+        /// bug-0679 (BUG-0677): одиночное имя enum на MCP-границе. Enum.TryParse сворачивает списки
+        /// через запятую побитово и принимает числовые строки независимо от [Flags] — отвергаем;
+        /// остаётся только определённое имя. Обрамляющие пробелы допустимы. Копии хелпера по MCP-
+        /// модулям текстово идентичны (R2).
+        /// </summary>
+        private static bool TryParseSingleEnumName<T>(string s, bool ignoreCase, out T value) where T : struct, Enum
+        {
+            value = default(T);
+
+            if (string.IsNullOrWhiteSpace(s))
+            {
+                return false;
+            }
+
+            string name = s.Trim();
+
+            if (!char.IsLetter(name[0]) || name.Contains(','))
+            {
+                return false;
+            }
+
+            return Enum.TryParse(name, ignoreCase, out value) && Enum.IsDefined(typeof(T), value);
+        }
+
         private void ApplySettings(ComparePositionsModule module, JsonElement parameters)
         {
             if (parameters.TryGetProperty("verification_period", out JsonElement periodElement)
                 && periodElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<ComparePositionsVerificationPeriod>(periodElement.GetString(), true, out ComparePositionsVerificationPeriod period))
+                && TryParseSingleEnumName<ComparePositionsVerificationPeriod>(periodElement.GetString(), true, out ComparePositionsVerificationPeriod period))
             {
                 module.VerificationPeriod = period;
             }
@@ -284,9 +311,21 @@ namespace OsEngine.MCP.Modules
                 module.TimeDelaySeconds = delay;
             }
 
+            bool alignEnabled = false;
+
+            if (parameters.TryGetProperty("align_robots_to_portfolio", out JsonElement alignElement)
+                && (alignElement.ValueKind == JsonValueKind.True || alignElement.ValueKind == JsonValueKind.False))
+            {
+                module.AlignRobotsToPortfolio = alignElement.GetBoolean();
+                alignEnabled = module.AlignRobotsToPortfolio;
+            }
+
+            bool watchProvided = false;
+
             if (parameters.TryGetProperty("portfolios_to_watch", out JsonElement watchElement)
                 && watchElement.ValueKind == JsonValueKind.Array)
             {
+                watchProvided = true;
                 module.PortfoliosToWatch.Clear();
 
                 foreach (JsonElement item in watchElement.EnumerateArray())
@@ -294,6 +333,22 @@ namespace OsEngine.MCP.Modules
                     if (item.ValueKind == JsonValueKind.String)
                     {
                         module.PortfoliosToWatch.Add(item.GetString());
+                    }
+                }
+            }
+
+            // Проверка и выравнивание идут только по отслеживаемым портфелям (при пустом списке модуль ничего не делает).
+            // Если выравнивание включили, а список не задан и пуст - отслеживаются все портфели соединения.
+            if (alignEnabled && !watchProvided && module.PortfoliosToWatch.Count == 0)
+            {
+                List<ComparePositionsPortfolio> portfolios = module.UpdateCompareData();
+
+                for (int i = 0; portfolios != null && i < portfolios.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(portfolios[i].PortfolioName)
+                        && !module.PortfoliosToWatch.Contains(portfolios[i].PortfolioName))
+                    {
+                        module.PortfoliosToWatch.Add(portfolios[i].PortfolioName);
                     }
                 }
             }
@@ -382,9 +437,12 @@ namespace OsEngine.MCP.Modules
             CheckServerConnected(module);
             CheckPortfolioExists(module, portfolioName);
 
-            bool sent = module.SynchronizeSecurity(portfolioName, securityName);
+            bool closeOnly = parameters.TryGetProperty("close_only", out JsonElement closeOnlyElement)
+                && closeOnlyElement.ValueKind == JsonValueKind.True;
 
-            return new { security = securityName, sent = sent };
+            bool sent = module.SynchronizeSecurity(portfolioName, securityName, closeOnly);
+
+            return new { security = securityName, sent = sent, close_only = closeOnly };
         }
 
         private object BuildSettingsResponse(ComparePositionsModule module)
@@ -400,6 +458,7 @@ namespace OsEngine.MCP.Modules
             {
                 verification_period = module.VerificationPeriod.ToString(),
                 time_delay_seconds = module.TimeDelaySeconds,
+                align_robots_to_portfolio = module.AlignRobotsToPortfolio,
                 portfolios_to_watch = module.PortfoliosToWatch,
                 ignored_securities = ignored
             };
@@ -433,8 +492,19 @@ namespace OsEngine.MCP.Modules
             }
 
             if (!parameters.TryGetProperty("server_type", out JsonElement typeElement)
-                || typeElement.ValueKind != JsonValueKind.String
-                || !Enum.TryParse<ServerType>(typeElement.GetString(), true, out ServerType serverType))
+                || typeElement.ValueKind != JsonValueKind.String)
+            {
+                throw new ArgumentException("server_type is required and must be a valid server type");
+            }
+
+            // одиночное определённое имя: Enum.TryParse молча сворачивает списки через запятую и числовые строки
+            string serverTypeName = typeElement.GetString().Trim();
+
+            if (string.IsNullOrEmpty(serverTypeName)
+                || !(char.IsLetter(serverTypeName[0]) || serverTypeName[0] == '_')
+                || serverTypeName.Contains(',')
+                || !Enum.TryParse<ServerType>(serverTypeName, true, out ServerType serverType)
+                || !Enum.IsDefined(typeof(ServerType), serverType))
             {
                 throw new ArgumentException("server_type is required and must be a valid server type");
             }

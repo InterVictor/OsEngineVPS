@@ -167,6 +167,9 @@ namespace OsEngine.Market.Connectors
         /// </summary>
         public void Delete()
         {
+            // late Save() after Delete() must not recreate ConnectorPrime.txt
+            _canSave = false;
+
             if (_ui != null)
             {
                 _ui.Close();
@@ -488,6 +491,9 @@ namespace OsEngine.Market.Connectors
             }
         }
         private string _securityName;
+
+        // The tester-branch BidAsk drop marker is logged once per instance; this flag is never reset.
+        private bool _bidAskFormsMismatchLogged;
 
         /// <summary>
         /// connector's security class
@@ -903,25 +909,35 @@ namespace OsEngine.Market.Connectors
 
             _lastHardReconnectOver = false;
 
-            DateTime timestart = DateTime.Now;
-
-            if (_mySeries != null)
+            try
             {
-                _mySeries.Stop();
-                _mySeries.Clear();
-                _mySeries.CandleUpdateEvent -= MySeries_CandleUpdateEvent;
-                _mySeries.CandleFinishedEvent -= MySeries_CandleFinishedEvent;
-
-                if (_myServer != null)
+                if (_mySeries != null)
                 {
-                    _myServer.StopThisSecurity(_mySeries);
+                    _mySeries.Stop();
+                    _mySeries.Clear();
+                    _mySeries.CandleUpdateEvent -= MySeries_CandleUpdateEvent;
+                    _mySeries.CandleFinishedEvent -= MySeries_CandleFinishedEvent;
+
+                    if (_myServer != null)
+                    {
+                        _myServer.StopThisSecurity(_mySeries);
+                    }
+                    _mySeries = null;
                 }
-                _mySeries = null;
+
+                // A hard reconnect must mean "now": a soft Reconnect is swallowed inside its 1s throttle window.
+                lock (_reconnectLocker)
+                {
+                    _lastReconnectTime = DateTime.MinValue;
+                }
+
+                Reconnect();
             }
-
-            Reconnect();
-
-            _lastHardReconnectOver = true;
+            finally
+            {
+                // A stop-block failure must not wedge the reentrancy gate for all later hard reconnects.
+                _lastHardReconnectOver = true;
+            }
         }
 
         private bool _taskIsDead;
@@ -932,22 +948,20 @@ namespace OsEngine.Market.Connectors
 
         private static int _aliveTasks = 0;
 
-        private static string _aliveTasksArrayLocker = "aliveTasksArrayLocker";
-
-        private bool _alreadyCheckedInAliveTasksArray = false;
+        private static readonly object _aliveTasksArrayLocker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         private static int _tasksCountOnSubscribe = 0;
 
-        private static string _tasksCountLocker = "_tasksCountOnLocker";
+        private static readonly object _tasksCountLocker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         private bool _isFirstTimeSubscribeInOptimizer = true;
 
         private async void Subscribe()
         {
+            // Per-run ownership token: the finally of this stack frame releases only the slot this run incremented.
+            bool slotHeld = false;
             try
             {
-                _alreadyCheckedInAliveTasksArray = false;
-
                 while (true)
                 {
                     if (ServerType == ServerType.Optimizer)
@@ -981,10 +995,10 @@ namespace OsEngine.Market.Connectors
 
                         lock (_aliveTasksArrayLocker)
                         {
-                            if (_alreadyCheckedInAliveTasksArray == false)
+                            if (slotHeld == false)
                             {
                                 _aliveTasks++;
-                                _alreadyCheckedInAliveTasksArray = true;
+                                slotHeld = true;
                             }
 
                             if (millisecondsToDelay < 500)
@@ -998,13 +1012,6 @@ namespace OsEngine.Market.Connectors
 
                     if (_needToStopThread)
                     {
-                        lock (_aliveTasksArrayLocker)
-                        {
-                            if (_aliveTasks > 0)
-                            {
-                                _aliveTasks--;
-                            }
-                        }
                         return;
                     }
 
@@ -1109,13 +1116,6 @@ namespace OsEngine.Market.Connectors
                         {
                             if (_needToStopThread)
                             {
-                                lock (_aliveTasksArrayLocker)
-                                {
-                                    if (_aliveTasks > 0)
-                                    {
-                                        _aliveTasks--;
-                                    }
-                                }
                                 return;
                             }
                             if (_myServer == null)
@@ -1159,17 +1159,23 @@ namespace OsEngine.Market.Connectors
                                 _tasksCountOnSubscribe++;
                             }
 
-                            lock (_myServerLocker)
+                            try
                             {
-                                if (_myServer != null)
+                                lock (_myServerLocker)
                                 {
-                                    _mySeries = _myServer.StartThisSecurity(_securityName, TimeFrameBuilder, _securityClass);
+                                    if (_myServer != null)
+                                    {
+                                        _mySeries = _myServer.StartThisSecurity(_securityName, TimeFrameBuilder, _securityClass);
+                                    }
                                 }
                             }
-
-                            lock (_tasksCountLocker)
+                            finally
                             {
-                                _tasksCountOnSubscribe--;
+                                // A throwing subscription must not leave the slot count inflated and jam the gate above.
+                                lock (_tasksCountLocker)
+                                {
+                                    _tasksCountOnSubscribe--;
+                                }
                             }
 
                             if (ServerType == ServerType.Optimizer)
@@ -1209,6 +1215,20 @@ namespace OsEngine.Market.Connectors
                         SecuritySubscribeEvent(Security);
                     }
 
+                    return;
+                }
+            }
+            catch (Exception error)
+            {
+                // Exception exit is not a planned stop: the next Reconnect must be allowed to restart the task.
+                _taskIsDead = true;
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+            finally
+            {
+                // The live branch incremented once per task run; every exit path including the exception one releases it.
+                if (slotHeld)
+                {
                     lock (_aliveTasksArrayLocker)
                     {
                         if (_aliveTasks > 0)
@@ -1216,13 +1236,7 @@ namespace OsEngine.Market.Connectors
                             _aliveTasks--;
                         }
                     }
-
-                    return;
                 }
-            }
-            catch (Exception error)
-            {
-                SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1279,7 +1293,16 @@ namespace OsEngine.Market.Connectors
 
         private void _myServer_NeedToReconnectEvent()
         {
-            Reconnect();
+            // Only the hard path survives the throttle window right behind a config apply burst.
+            try
+            {
+                ReconnectHard();
+            }
+            catch (Exception error)
+            {
+                // A throw escaping this callback kills the raise site and every other subscriber of the event.
+                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
         }
 
         #endregion
@@ -1411,7 +1434,11 @@ namespace OsEngine.Market.Connectors
             }
             catch (Exception error)
             {
-                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                // context in the log: without it a lost order update was invisible (BUG-0291)
+                SendNewLogMessage("Error in ConnectorBot_NewOrderIncomeEvent. NumberUser "
+                    + (order == null ? "null" : order.NumberUser.ToString())
+                    + ", Sec name " + (order == null ? "null" : order.SecurityNameCode)
+                    + ". " + error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1427,14 +1454,14 @@ namespace OsEngine.Market.Connectors
                     }
                 }
 
-                if (CancelOrderFailEvent != null)
-                {
-                    CancelOrderFailEvent(order);
-                }
+                CancelOrderFailEvent?.Invoke(order);
             }
             catch (Exception error)
             {
-                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                SendNewLogMessage("Error in _myServer_CancelOrderFailEvent. NumberUser "
+                    + (order == null ? "null" : order.NumberUser.ToString())
+                    + ", Sec name " + (order == null ? "null" : order.SecurityNameCode)
+                    + ". " + error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1458,15 +1485,33 @@ namespace OsEngine.Market.Connectors
 
             try
             {
-                if (MyTradeEvent != null)
-                {
-                    MyTradeEvent(trade);
-                }
+                MyTradeEvent?.Invoke(trade);
             }
             catch (Exception error)
             {
                 SendNewLogMessage(error.ToString(), LogMessageType.Error);
             }
+        }
+
+        // Registrations may carry the OsData .txt tail while configs omit it; match exact first, then cut one literal tail on both sides.
+        private static bool SecurityNamesMatch(string configName, string registeredName)
+        {
+            if (configName == registeredName)
+            {
+                return true;
+            }
+
+            return TrimTxtSuffix(configName) == TrimTxtSuffix(registeredName);
+        }
+
+        private static string TrimTxtSuffix(string name)
+        {
+            if (name != null && name.Length > 4 && name.EndsWith(".txt", StringComparison.Ordinal))
+            {
+                return name.Substring(0, name.Length - 4);
+            }
+
+            return name;
         }
 
         /// <summary>
@@ -1476,13 +1521,40 @@ namespace OsEngine.Market.Connectors
         {
             try
             {
-                if (security.Name != _securityName)
+                string configName = _securityName;
+
+                if (StartProgram == StartProgram.IsOsTrader)
                 {
-                    return;
+                    if (security.Name != _securityName)
+                    {
+                        return;
+                    }
+                }
+                else
+                {// Tester or Optimizer
+                    Security eventSecurity = security;
+
+                    if (eventSecurity == null || !SecurityNamesMatch(configName, eventSecurity.Name))
+                    {
+                        if (!_bidAskFormsMismatchLogged)
+                        {
+                            _bidAskFormsMismatchLogged = true;
+                            SendNewLogMessage("ConnectorCandles: BidAsk event dropped. Config security name '"
+                                + configName + "' does not match event security name '"
+                                + (eventSecurity == null ? "null" : eventSecurity.Name)
+                                + "'. This warning is logged once.", LogMessageType.Warning);
+                        }
+
+                        return;
+                    }
                 }
 
-                _bestBid = bestBid;
-                _bestAsk = bestAsk;
+                // one-sided bid/ask is a partial observation (one-sided depth, auction): keep last complete best pair (bug-0023, T5b)
+                if (bestBid != 0 && bestAsk != 0)
+                {
+                    _bestBid = bestBid;
+                    _bestAsk = bestAsk;
+                }
 
                 if (StartProgram == StartProgram.IsOsTrader)
                 {
@@ -1610,9 +1682,10 @@ namespace OsEngine.Market.Connectors
 
                 _lastTimeFromServer = time;
 
-                if (TimeChangeEvent != null && EventsIsOn == true)
+                Action<DateTime> handler = TimeChangeEvent;
+                if (handler != null && EventsIsOn == true)
                 {
-                    TimeChangeEvent(time);
+                    handler(time);
                 }
                 if (EmulatorIsOn == true)
                 {
@@ -2013,6 +2086,49 @@ namespace OsEngine.Market.Connectors
         }
 
         /// <summary>
+        /// OsEngineCS (2026-12-09): вернуть эмулятору активные заявки позиций, восстановленных после перезапуска
+        /// (см. OrderExecutionEmulator.RestoreOrder). Только при включённом эмуляторе и только заявки эмулятора
+        /// (имя бумаги с " TestPaper"). Возвращает число возвращённых заявок
+        /// </summary>
+        public int EmulatorRestoreOrders(List<Order> orders)
+        {
+            if (orders == null
+                || _emulator == null
+                || EmulatorIsOn == false
+                || StartProgram != StartProgram.IsOsTrader)
+            {
+                return 0;
+            }
+
+            int count = 0;
+
+            for (int i = 0; i < orders.Count; i++)
+            {
+                Order order = orders[i];
+
+                if (order == null
+                    || string.IsNullOrEmpty(order.SecurityNameCode)
+                    || order.SecurityNameCode.EndsWith("TestPaper") == false)
+                {
+                    continue;
+                }
+
+                if (order.State != OrderStateType.Active
+                    && order.State != OrderStateType.Pending)
+                {
+                    continue;
+                }
+
+                if (_emulator.RestoreOrder(order))
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        /// <summary>
         /// cancel order
         /// </summary>
         public void OrderCancel(Order order)
@@ -2256,13 +2372,14 @@ namespace OsEngine.Market.Connectors
         /// </summary>
         public void SendNewLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler != null)
             {
-                LogMessageEvent(message, type);
+                handler(message, type);
             }
             else if (type == LogMessageType.Error)
             { // if nobody is subscribed to us and there is an error in the log / если на нас никто не подписан и в логе ошибка
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 
