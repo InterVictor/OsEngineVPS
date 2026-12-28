@@ -141,7 +141,21 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage("Connection can be open. TwelveData. Error request", LogMessageType.Error);
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе нет причины отказа
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    if (string.IsNullOrWhiteSpace(err))
+                    {
+                        // HTTP-отказ: ответ получен, RestSharp 105 при 4xx/5xx не заполняет ErrorMessage
+                        string body = response.Content ?? string.Empty;
+                        if (!string.IsNullOrEmpty(_apiKey)) body = body.Replace(_apiKey, "***");
+                        body = body.Replace("\r", " ").Replace("\n", " ");
+                        if (body.Length > 300) body = body.Substring(0, 300) + "...";
+                        err = $"HTTP {(int)response.StatusCode} ({response.StatusCode}). Body: {body}";
+                    }
+                    SendLogMessage($"Connection can be open. TwelveData. Error request. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                     Disconnect();
                 }
             }
@@ -176,7 +190,7 @@ namespace OsEngine.Market.Servers.TwelveData
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -340,7 +354,11 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage($"EtfsSecurities request error: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"EtfsSecurities request error: {response.StatusCode} || msg: {response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -404,7 +422,11 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage($"EtfsSecurities request error: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"EtfsSecurities request error: {response.StatusCode} || msg: {response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -463,7 +485,11 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage($"EtfsSecurities request error: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"EtfsSecurities request error: {response.StatusCode} || msg: {response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -522,7 +548,11 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage($"StockIndiaSecurities request error: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"StockIndiaSecurities request error: {response.StatusCode} || msg: {response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -581,7 +611,11 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage($"ForexSecurities request error: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"ForexSecurities request error: {response.StatusCode} || msg: {response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -640,7 +674,11 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage($"StockUsaSecurities request error: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"StockUsaSecurities request error: {response.StatusCode} || msg: {response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -721,7 +759,11 @@ namespace OsEngine.Market.Servers.TwelveData
                 }
                 else
                 {
-                    SendLogMessage($"Candle error. Code: {response.StatusCode} || msg: {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Candle error. Code: {response.StatusCode} || msg: {response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                     return null;
                 }
 
@@ -880,6 +922,16 @@ namespace OsEngine.Market.Servers.TwelveData
 
                 RestRequest requestRest = new RestRequest(requestStr, Method.GET);
                 IRestResponse response = client.Execute(requestRest);
+
+                // bug-0663: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; до разбора Content, иначе отказ уходит в ветку «Candle history error» без причины
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("RequestCandleHistory error. Url: " + _baseUrl + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                    return null;
+                }
 
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
@@ -1317,7 +1369,7 @@ namespace OsEngine.Market.Servers.TwelveData
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1531,6 +1583,8 @@ namespace OsEngine.Market.Servers.TwelveData
                         _webSocketPublic.Add(newSocket);
                         webSocketPublic = newSocket;
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
 
                 if (webSocketPublic != null)
@@ -1541,6 +1595,33 @@ namespace OsEngine.Market.Servers.TwelveData
             catch (Exception ex)
             {
                 SendLogMessage("TwelveData subscribe error: " + ex.Message + " " + ex.StackTrace, LogMessageType.Error);
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= WebSocketPublic_Opened;
+                socket.OnClose -= WebSocketPublic_Closed;
+                socket.OnMessage -= WebSocketPublic_MessageReceived;
+                socket.OnError -= WebSocketPublic_Error;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1869,10 +1950,28 @@ namespace OsEngine.Market.Servers.TwelveData
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, messageType);
+                return;
             }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "TwelveData";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

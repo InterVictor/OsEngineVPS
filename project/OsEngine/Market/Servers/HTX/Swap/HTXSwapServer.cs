@@ -171,6 +171,15 @@ namespace OsEngine.Market.Servers.HTX.Swap
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("Connect error. Url: " + "https://" + _baseUrl + "/api/v1/timestamp" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseRestMessage<string> response = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseRestMessage<string>());
@@ -409,6 +418,15 @@ namespace OsEngine.Market.Servers.HTX.Swap
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetSecurities error. Url: " + "https://" + _baseUrl + _pathRest + "/v1/swap_contract_info" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseRestMessage<List<SecuritiesInfo>> response = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseRestMessage<List<SecuritiesInfo>>());
@@ -466,7 +484,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
                             _securitiesDict[sec.Name] = sec;
                         }
 
-                        SecurityEvent(securities);
+                        SecurityEvent?.Invoke(securities);
                     }
                     else
                     {
@@ -569,7 +587,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
             Portfolios.Add(portfolioInitial);
 
-            PortfolioEvent(Portfolios);
+            PortfolioEvent?.Invoke(Portfolios);
         }
 
         private void GetAccountInfo()
@@ -590,8 +608,10 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                     if (response.code != "200")
                     {
-                        if (response.msg.Contains("Incorrect Access key [Access key错误]")
-                            || response.msg.Contains("Verification failure [校验失败]"))
+                        // HTX может не прислать msg при ошибке, Contains по null кидает NRE вместо чистой ошибки
+                        if (!string.IsNullOrEmpty(response.msg)
+                            && (response.msg.Contains("Incorrect Access key [Access key错误]")
+                                || response.msg.Contains("Verification failure [校验失败]")))
                         {
                             Disconnect();
                         }
@@ -710,8 +730,10 @@ namespace OsEngine.Market.Servers.HTX.Swap
                     }
                     else
                     {
-                        if (response.msg.Contains("Incorrect Access key [Access key错误]")
-                            || response.msg.Contains("Verification failure [校验失败]"))
+                        // тот же null msg hazard, что в GetAccountInfo
+                        if (!string.IsNullOrEmpty(response.msg)
+                            && (response.msg.Contains("Incorrect Access key [Access key错误]")
+                                || response.msg.Contains("Verification failure [校验失败]")))
                         {
                             Disconnect();
                         }
@@ -794,10 +816,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
                 portfolio.ValueCurrent = 1;
             }
 
-            if (PortfolioEvent != null)
-            {
-                PortfolioEvent(Portfolios);
-            }
+            PortfolioEvent?.Invoke(Portfolios);
         }
 
         private decimal GetPriceSecurity(string security)
@@ -818,6 +837,15 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetPriceSecurity error. Url: " + "https://" + _baseUrl + "/market/trade" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -1031,6 +1059,15 @@ namespace OsEngine.Market.Servers.HTX.Swap
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("RequestCandleHistory error. Url: " + "https://" + _baseUrl + _pathCandles + "/market/history/kline" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseRestMessage<List<ResponseCandles>> response = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseRestMessage<List<ResponseCandles>>());
@@ -1117,7 +1154,13 @@ namespace OsEngine.Market.Servers.HTX.Swap
                     _FIFOListWebSocketPublicMessage = new ConcurrentQueue<string>();
                 }
 
-                _webSocketPublic.Add(CreateNewPublicSocket());
+                WebSocket webSocketPublic = CreateNewPublicSocket();
+
+                // The factory logs its own failure and returns null; null must not enter the live sockets list.
+                if (webSocketPublic != null)
+                {
+                    _webSocketPublic.Add(webSocketPublic);
+                }
             }
             catch (Exception ex)
             {
@@ -1191,6 +1234,12 @@ namespace OsEngine.Market.Servers.HTX.Swap
                     {
                         WebSocket webSocketPublic = _webSocketPublic[i];
 
+                        // Null must not abort unsubscribe and close of the remaining sockets.
+                        if (webSocketPublic == null)
+                        {
+                            continue;
+                        }
+
                         webSocketPublic.OnOpen -= webSocketPublic_OnOpen;
                         webSocketPublic.OnClose -= webSocketPublic_OnClose;
                         webSocketPublic.OnMessage -= webSocketPublic_OnMessage;
@@ -1231,7 +1280,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
             }
         }
 
-        private string _lockerCheckActivateionSockets = "lockerCheckActivateionSocketsHtxSwap";
+        private readonly object _lockerCheckActivateionSockets = new object();
 
         private void CheckActivationSockets()
         {
@@ -1349,7 +1398,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1448,7 +1497,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1591,22 +1640,32 @@ namespace OsEngine.Market.Servers.HTX.Swap
                 // creating a new socket
                 WebSocket newSocket = CreateNewPublicSocket();
 
-                DateTime timeEnd = DateTime.Now.AddSeconds(10);
-
-                while (newSocket.ReadyState != WebSocketState.Open)
+                // A null new socket aborts the rotation; the current socket keeps serving subscriptions.
+                if (newSocket == null)
                 {
-                    Thread.Sleep(1000);
-
-                    if (timeEnd < DateTime.Now)
-                    {
-                        break;
-                    }
+                    SendLogMessage($"{this.GetType().Name} Public socket creation failed during subscription split. Rotation aborted.", LogMessageType.Error);
                 }
-
-                if (newSocket.ReadyState == WebSocketState.Open)
+                else
                 {
-                    _webSocketPublic.Add(newSocket);
-                    webSocketPublic = newSocket;
+                    DateTime timeEnd = DateTime.Now.AddSeconds(10);
+
+                    while (newSocket.ReadyState != WebSocketState.Open)
+                    {
+                        Thread.Sleep(1000);
+
+                        if (timeEnd < DateTime.Now)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (newSocket.ReadyState == WebSocketState.Open)
+                    {
+                        _webSocketPublic.Add(newSocket);
+                        webSocketPublic = newSocket;
+                    }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
             }
 
@@ -1632,6 +1691,33 @@ namespace OsEngine.Market.Servers.HTX.Swap
             }
         }
 
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= webSocketPublic_OnOpen;
+                socket.OnClose -= webSocketPublic_OnClose;
+                socket.OnMessage -= webSocketPublic_OnMessage;
+                socket.OnError -= webSocketPublic_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+        }
+
         private void GetFundingHistory(string securityName)
         {
             try
@@ -1648,6 +1734,15 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetFundingHistory error. Url: " + "https://" + _baseUrl + _pathRest + "/v1/swap_historical_funding_rate" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
@@ -1829,6 +1924,9 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
         private List<OpenInterestData> _openInterest = new List<OpenInterestData>();
 
+        // Guards _openInterest: written by ThreadExtendedData, read per trade by UpdateTrade
+        private readonly object _openInterestLocker = new object();
+
         private DateTime _timeLastUpdateExtendedData = DateTime.Now;
 
         private RateGate _rateGateOpenInterest = new RateGate(240, TimeSpan.FromMilliseconds(3000));
@@ -1895,16 +1993,25 @@ namespace OsEngine.Market.Servers.HTX.Swap
                     RestRequest request = new RestRequest(Method.GET);
                     IRestResponse responseMessage = client.Execute(request);
 
+                    // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                    if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                    {
+                        SendLogMessage("GetOpenInterest error. Url: " + "https://" + _baseUrl + _pathRest + "/v1/swap_open_interest" + ". ResponseStatus: "
+                            + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                            + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                            LogMessageType.Error);
+                    }
+
                     if (responseMessage.StatusCode == HttpStatusCode.OK)
                     {
                         ResponseRestMessage<List<OpenInterestInfo>> response = JsonConvert.DeserializeAnonymousType(responseMessage.Content, new ResponseRestMessage<List<OpenInterestInfo>>());
 
                         if (response.status == "ok")
                         {
-                            OpenInterestData openInterestData = new OpenInterestData();
-
                             for (int j = 0; j < response.data.Count; j++)
                             {
+                                OpenInterestData openInterestData = new OpenInterestData();
+
                                 openInterestData.SecutityName = response.data[j].contract_code;
 
                                 if (response.data[j].amount != null)
@@ -1913,19 +2020,22 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                                     bool isInArray = false;
 
-                                    for (int k = 0; k < _openInterest.Count; k++)
+                                    lock (_openInterestLocker)
                                     {
-                                        if (_openInterest[k].SecutityName == openInterestData.SecutityName)
+                                        for (int k = 0; k < _openInterest.Count; k++)
                                         {
-                                            _openInterest[k].OpenInterestValue = openInterestData.OpenInterestValue;
-                                            isInArray = true;
-                                            break;
+                                            if (_openInterest[k].SecutityName == openInterestData.SecutityName)
+                                            {
+                                                _openInterest[k].OpenInterestValue = openInterestData.OpenInterestValue;
+                                                isInArray = true;
+                                                break;
+                                            }
                                         }
-                                    }
 
-                                    if (isInArray == false)
-                                    {
-                                        _openInterest.Add(openInterestData);
+                                        if (isInArray == false)
+                                        {
+                                            _openInterest.Add(openInterestData);
+                                        }
                                     }
                                 }
 
@@ -2265,21 +2375,24 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
         private decimal GetOpenInterestValue(string securityNameCode)
         {
-            if (_openInterest.Count == 0
-                  || _openInterest == null)
+            lock (_openInterestLocker)
             {
+                if (_openInterest == null
+                    || _openInterest.Count == 0)
+                {
+                    return 0;
+                }
+
+                for (int i = 0; i < _openInterest.Count; i++)
+                {
+                    if (_openInterest[i].SecutityName == securityNameCode)
+                    {
+                        return _openInterest[i].OpenInterestValue.ToDecimal();
+                    }
+                }
+
                 return 0;
             }
-
-            for (int i = 0; i < _openInterest.Count; i++)
-            {
-                if (_openInterest[i].SecutityName == securityNameCode)
-                {
-                    return _openInterest[i].OpenInterestValue.ToDecimal();
-                }
-            }
-
-            return 0;
         }
 
         private void UpdateDepth(string message)
@@ -2413,7 +2526,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
                 myTrade.Side = response.direction.Equals("buy") ? Side.Buy : Side.Sell;
                 myTrade.Volume = response.trade[i].trade_volume.ToDecimal() * GetVolume(myTrade.SecurityNameCode);
 
-                MyTradeEvent(myTrade);
+                MyTradeEvent?.Invoke(myTrade);
             }
         }
 
@@ -3008,10 +3121,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                 orders[i].TimeCreate = orders[i].TimeCallBack;
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -3202,7 +3312,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
             if (orderOnMarket != null &&
                 MyOrderEvent != null)
             {
-                MyOrderEvent(orderOnMarket);
+                MyOrderEvent?.Invoke(orderOnMarket);
             }
 
             if (orderOnMarket.State == OrderStateType.Done
@@ -3228,10 +3338,7 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
                 for (int i = 0; i < tradesByMyOrder.Count; i++)
                 {
-                    if (MyTradeEvent != null)
-                    {
-                        MyTradeEvent(tradesByMyOrder[i]);
-                    }
+                    MyTradeEvent?.Invoke(tradesByMyOrder[i]);
                 }
             }
 
@@ -3502,6 +3609,15 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
             IRestResponse response = client.Execute(request);
 
+            // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+            if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+            {
+                SendLogMessage("CreatePrivateQuery error. Url: " + "https://" + _baseUrl + path + ". ResponseStatus: "
+                    + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                    + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                    LogMessageType.Error);
+            }
+
             return response;
         }
 
@@ -3584,7 +3700,28 @@ namespace OsEngine.Market.Servers.HTX.Swap
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "HTXSwap";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

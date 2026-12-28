@@ -121,7 +121,7 @@ public final class RobotsActivity extends Activity {
             (ScrollView) findViewById(R.id.scroll_root), tablet, () -> {
                 handler.removeCallbacks(journalPolling);
                 handler.post(journalPolling);
-            });
+            }, this::showJournalPositionActions);
         primeLogPage = new PrimeLogPage(this, pageContent,
             (ScrollView) findViewById(R.id.scroll_root), tablet, () -> {
                 page = "Ещё";
@@ -239,6 +239,7 @@ public final class RobotsActivity extends Activity {
                 if (finalError == null) {
                     bots = finalBots;
                     servers = finalServers;
+                    AlertCenter.setEmulatorBots(terminal, OpenPositionCount.emulatorBots(finalBots));
                     available = true;
                     status.setText(RemoteSsh.host() + " · SSH · "
                         + new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date()));
@@ -768,6 +769,41 @@ public final class RobotsActivity extends Activity {
             }).show();
     }
 
+    /** Long press on a journal card: same actions as the main terminal journal menu (details, close, add, delete). */
+    private void showJournalPositionActions(int section, JSONObject row) {
+        if (!available || !RemoteSsh.isConnected() || !journalPage.canAct()) {
+            Toast.makeText(this, "Нет связи с VPS", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (positionActionRunning) return;
+        int number = row.optInt("number", -1);
+        if (number < 0) return;
+        String botId = row.optString("bot_name");
+        String[] actions = section == 0
+            ? new String[]{"Детализация", "Закрыть выбранную", "Докупить в выбранную",
+                "Переставить стоп", "Переставить профит", "Удалить позицию"}
+            : new String[]{"Детализация", "Удалить позицию"};
+        new AlertDialog.Builder(this).setTitle("Номер " + number + " · " + row.optString("security_name"))
+            .setItems(actions, (dialog, which) -> {
+                if (which == 0) { showPositionDetails(row); return; }
+                // entries 1..5 of the open menu match items 1..5 of the Positions menu (item 0 there is "close all")
+                selectPositionAction(section, section == 0 ? which : 0, botId, number, row);
+            }).show();
+    }
+
+    private void showPositionDetails(JSONObject row) {
+        StringBuilder text = new StringBuilder();
+        java.util.Iterator<String> keys = row.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object value = row.opt(key);
+            if (value == null || JSONObject.NULL.equals(value) || String.valueOf(value).isEmpty()) continue;
+            text.append(key).append(": ").append(value).append('\n');
+        }
+        new AlertDialog.Builder(this).setTitle("Номер " + row.optInt("number") + " · детализация")
+            .setMessage(text.toString().trim()).setPositiveButton("ОК", null).show();
+    }
+
     private void showPositionActions(int section, JSONObject row) {
         if (!available || !RemoteSsh.isConnected() || !positionsPage.canAct()) {
             Toast.makeText(this, "Нет связи с VPS", Toast.LENGTH_SHORT).show();
@@ -828,9 +864,10 @@ public final class RobotsActivity extends Activity {
     }
 
     private void executePositionAction(int section, int action, String botId, int number) {
-        if (positionActionRunning || !"Позиции".equals(page)
+        boolean onJournal = "Журнал".equals(page);
+        if (positionActionRunning || !("Позиции".equals(page) || onJournal)
             || !available || !RemoteSsh.isConnected()
-            || !positionsPage.canAct()) return;
+            || !(onJournal ? journalPage.canAct() : positionsPage.canAct())) return;
         positionActionRunning = true;
         worker.execute(() -> {
             String error = null;
@@ -885,6 +922,9 @@ public final class RobotsActivity extends Activity {
                 if ("Позиции".equals(page)) {
                     handler.removeCallbacks(positionsPolling);
                     handler.post(positionsPolling);
+                } else if ("Журнал".equals(page)) {
+                    handler.removeCallbacks(journalPolling);
+                    handler.post(journalPolling);
                 }
             });
         });

@@ -641,11 +641,14 @@ namespace OsEngine.MCP.Modules
             {
                 IServerParameter parameter = parameters[i];
 
+                // buttons are kept (the VPS client opens its dialogs by button_action), the upstream skips them
                 object value = parameter.Type == ServerParameterType.Button ? null : GetParameterValue(parameter);
                 List<string> enumValues = parameter.Type == ServerParameterType.Enum
                     ? ((ServerParameterEnum)parameter).EnumValues ?? new List<string>()
                     : new List<string>();
-                bool isSecret = parameter.Type == ServerParameterType.Password
+                // the upstream rule (exact names) plus ours (any name with "key" / "secret"): the connectors of Aster,
+                // Hyperliquid, Lighter keep keys in String parameters with other names — masking more is the safe side
+                bool isSecret = IsSecretParameter(parameter)
                     || parameter.Name.IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0
                     || parameter.Name.IndexOf("secret", StringComparison.OrdinalIgnoreCase) >= 0;
 
@@ -718,7 +721,7 @@ namespace OsEngine.MCP.Modules
             }
         }
 
-        private static string MaskSecret(object value)
+        internal static string MaskSecret(object value)
         {
             string text = value?.ToString() ?? string.Empty;
 
@@ -727,12 +730,118 @@ namespace OsEngine.MCP.Modules
                 return string.Empty;
             }
 
-            if (text.Length <= 4)
+            // A constant mask: keeping head, tail or exact length of a secret feeds offline recovery of it.
+            return "****";
+        }
+
+        /// <summary>
+        /// Secret-parameter policy (BUG-0421, BUG-0424): Password plus String parameters named exactly
+        /// "Public key", "Api key" (Polygon), "Client Secret" (Deribit), "Request Token" (KiteConnect)
+        /// — credential values echoed and logged like Password. Names compared exactly (the last three
+        /// are hardcoded literals in the connectors, identical in Eng and Ru); no substring matching:
+        /// other String parameters keep the raw echo (BUG-0137 guard).
+        /// </summary>
+        internal static bool IsSecretParameter(IServerParameter parameter)
+        {
+            if (parameter == null)
             {
-                return "****";
+                return false;
             }
 
-            return text.Substring(0, 2) + new string('*', text.Length - 4) + text.Substring(text.Length - 2);
+            if (parameter.Type == ServerParameterType.Password)
+            {
+                return true;
+            }
+
+            return parameter.Type == ServerParameterType.String
+                && (parameter.Name == OsEngine.Language.OsLocalization.Market.ServerParamPublicKey
+                    || parameter.Name == "Api key"
+                    || parameter.Name == "Client Secret"
+                    || parameter.Name == "Request Token");
+        }
+
+        /// <summary>
+        /// Masking of secret values inside a log line before it leaves MCP (BUG-0139).
+        /// Only exact matches of secret-parameter (BUG-0421/0424: Password, Public key, Api key, Client Secret, Request Token) values are masked, longest value first,
+        /// with the MaskSecret canon. Values shorter than 5 symbols are skipped: they are
+        /// indistinguishable from ordinary words. Escaped or transformed occurrences are not covered,
+        /// and a common word or number of 5+ symbols equal to a secret value will be masked.
+        /// </summary>
+        internal static string MaskSecretsInText(string text, List<string> secretValues)
+        {
+            if (string.IsNullOrEmpty(text)
+                || secretValues == null
+                || secretValues.Count == 0)
+            {
+                return text;
+            }
+
+            List<string> ordered = new List<string>(secretValues);
+            ordered.Sort((first, second) => (second?.Length ?? 0).CompareTo(first?.Length ?? 0));
+
+            string result = text;
+
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                string secret = ordered[i];
+
+                if (string.IsNullOrEmpty(secret)
+                    || secret.Length < 5)
+                {
+                    continue;
+                }
+
+                if (result.IndexOf(secret, StringComparison.Ordinal) >= 0)
+                {
+                    result = result.Replace(secret, MaskSecret(secret));
+                }
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Secret values of the server instance to mask in logs: Password-type parameters and the
+        /// String secret parameters accepted by IsSecretParameter (BUG-0421, BUG-0424). Other String
+        /// parameters holding hand-made tokens cannot be told apart from non-secrets.
+        /// Empty values are dropped, duplicates removed, longest values first.
+        /// </summary>
+        private static List<string> CollectSecretValues(AServer server)
+        {
+            List<string> result = new List<string>();
+
+            if (server?.ServerParameters == null)
+            {
+                return result;
+            }
+
+            for (int i = 0; i < server.ServerParameters.Count; i++)
+            {
+                IServerParameter parameter = server.ServerParameters[i];
+
+                if (parameter == null
+                    || !IsSecretParameter(parameter))
+                {
+                    continue;
+                }
+
+                // BUG-0421: Public key is a String parameter, cast by type — Password cast alone would throw on it
+                string value = parameter.Type == ServerParameterType.String
+                    ? ((ServerParameterString)parameter).Value
+                    : ((ServerParameterPassword)parameter).Value;
+
+                if (string.IsNullOrEmpty(value)
+                    || result.Contains(value))
+                {
+                    continue;
+                }
+
+                result.Add(value);
+            }
+
+            result.Sort((first, second) => second.Length.CompareTo(first.Length));
+
+            return result;
         }
 
         private static object SetServerParams(JsonElement parameters)
@@ -793,7 +902,8 @@ namespace OsEngine.MCP.Modules
                 {
                     name = p.Item1.Name,
                     type = p.Item1.Type.ToString(),
-                    value = p.Item2
+                    // Password values masked with the same get_params canon (BUG-0137); Public key added by BUG-0421
+                    value = IsSecretParameter(p.Item1) ? MaskSecret(p.Item2) : p.Item2
                 })
             };
         }
@@ -985,7 +1095,7 @@ namespace OsEngine.MCP.Modules
                     {
                         type = serverType.ToString(),
                         number = serverNumber,
-                        message = message,
+                        message = MaskSecretsInText(message, CollectSecretValues(server)),
                         messageType = type.ToString()
                     });
                 };
@@ -1078,8 +1188,8 @@ namespace OsEngine.MCP.Modules
             AddOrdersByIdentity(uniqueOrders, cachedOrders);
             List<Order> orders = uniqueOrders.Values
                 .Where(order => historical
-                    ? order.State != OrderStateType.Active && order.State != OrderStateType.Pending && order.State != OrderStateType.None
-                    : order.State == OrderStateType.Active || order.State == OrderStateType.Pending || order.State == OrderStateType.None)
+                    ? order.State != OrderStateType.Active && order.State != OrderStateType.Pending && order.State != OrderStateType.None && order.State != OrderStateType.Partial
+                    : order.State == OrderStateType.Active || order.State == OrderStateType.Pending || order.State == OrderStateType.None || order.State == OrderStateType.Partial)
                 .OrderByDescending(order => order.TimeCreate)
                 .Skip(offset).Take(limit).ToList();
             List<object> result = new List<object>();
@@ -1100,6 +1210,7 @@ namespace OsEngine.MCP.Modules
                         price = order.Price,
                         price_real = order.PriceReal,
                         volume = order.Volume,
+                        volume_execute = order.VolumeExecute,
                         type = order.TypeOrder.ToString(),
                         round_trip = order.TimeRoundTrip.ToString()
                     });
@@ -1621,7 +1732,9 @@ namespace OsEngine.MCP.Modules
                 count = requestedCount;
             }
 
-            List<LogMessage> messages = server.Log?.LoadMessageFromLastDay() ?? new List<LogMessage>();
+            List<LogMessage> messages = server.Log?.GetLastMessagesFromFile(count) ?? new List<LogMessage>();
+
+            List<string> secretValues = CollectSecretValues(server);
 
             if (messages.Count > count)
             {
@@ -1638,7 +1751,7 @@ namespace OsEngine.MCP.Modules
                 {
                     time = message.Time,
                     type = message.Type.ToString(),
-                    message = message.Message
+                    message = MaskSecretsInText(message.Message, secretValues)
                 });
             }
 
@@ -1789,14 +1902,21 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameter 'type' cannot be empty");
             }
 
-            try
+            typeName = typeName.Trim(); // Enum.TryParse сам толерантен к обрамляющим пробелам — сохраняем
+
+            // Имена enum начинаются с буквы или '_'; цифра/знак = числовая строка, которую TryParse молча принимает
+            if (!(char.IsLetter(typeName[0]) || typeName[0] == '_') || typeName.Contains(','))
             {
-                return (ServerType)Enum.Parse(typeof(ServerType), typeName, true);
+                throw new ArgumentException($"Parameter 'type' must be a single server type, got '{typeName}'");
             }
-            catch
+
+            if (!Enum.TryParse<ServerType>(typeName, true, out ServerType serverType)
+                || !Enum.IsDefined(typeof(ServerType), serverType))
             {
                 throw new ArgumentException($"Unknown server type '{typeName}'");
             }
+
+            return serverType;
         }
 
         private void SendLog(string message, LogMessageType type)

@@ -52,6 +52,8 @@ public final class ComparePositionsActivity extends Activity {
     private TextView delayButton;
     private TextView syncButton;
     private CheckBox autoMessage;
+    private CheckBox alignCheck;
+    private boolean align;
     private LinearLayout table;
     private HorizontalScrollView horizontal;
     private ScrollView vertical;
@@ -135,13 +137,25 @@ public final class ComparePositionsActivity extends Activity {
         LinearLayout first = row();
         footer.addView(first);
         autoMessage = new CheckBox(this);
-        autoMessage.setText("Автоматическое сообщение об ошибке");
+        autoMessage.setText("Следить за портфелем (автоматическое сообщение об ошибке)");
         autoMessage.setTextSize(12);
         autoMessage.setTextColor(getColor(R.color.text_primary));
         autoMessage.setButtonTintList(getColorStateList(R.color.orange));
-        first.addView(autoMessage, new LinearLayout.LayoutParams(0, dp(48), 2));
+        first.addView(autoMessage, new LinearLayout.LayoutParams(0, -2, 2));
         syncButton = button("Синхронизировать");
         first.addView(syncButton, new LinearLayout.LayoutParams(0, dp(44), 1));
+        alignCheck = new CheckBox(this);
+        alignCheck.setText("Выравнивать роботов под биржу");
+        alignCheck.setTextSize(12);
+        alignCheck.setTextColor(getColor(R.color.text_primary));
+        alignCheck.setButtonTintList(getColorStateList(R.color.orange));
+        footer.addView(alignCheck, new LinearLayout.LayoutParams(-1, -2));
+        TextView alignHint = text("Если позиция на бирже меньше, чем у роботов (например, вывод из "
+            + "хранилища), позиции роботов уменьшаются в журнале. Ордера не отправляются. Работает "
+            + "для отслеживаемых портфелей; при включении портфель тоже ставится на отслеживание.",
+            11, R.color.text_secondary);
+        alignHint.setPadding(dp(32), 0, 0, dp(4));
+        footer.addView(alignHint);
         LinearLayout second = row();
         second.setGravity(Gravity.CENTER_VERTICAL);
         footer.addView(second);
@@ -157,6 +171,7 @@ public final class ComparePositionsActivity extends Activity {
         delayButton = button(String.valueOf(delay));
         third.addView(delayButton, new LinearLayout.LayoutParams(0, dp(42), 1));
         autoMessage.setOnCheckedChangeListener((button, checked) -> changeAutoMessage(checked));
+        alignCheck.setOnCheckedChangeListener((button, checked) -> changeAlign(checked));
         periodButton.setOnClickListener(view -> new AlertDialog.Builder(this, R.style.OsEngineDialog)
             .setTitle("Период проверки").setItems(PERIODS,
                 (dialog, which) -> setSetting("verification_period", PERIODS[which])).show());
@@ -218,6 +233,7 @@ public final class ComparePositionsActivity extends Activity {
                     if (ignored == null) ignored = new JSONArray();
                     period = settings.optString("verification_period", "Min1");
                     delay = settings.optInt("time_delay_seconds", 20);
+                    align = settings.optBoolean("align_robots_to_portfolio", false);
                     message.setText("");
                     render();
                 } else {
@@ -258,6 +274,9 @@ public final class ComparePositionsActivity extends Activity {
         autoMessage.setOnCheckedChangeListener(null);
         autoMessage.setChecked(contains(watched, portfolioName));
         autoMessage.setOnCheckedChangeListener((button, checked) -> changeAutoMessage(checked));
+        alignCheck.setOnCheckedChangeListener(null);
+        alignCheck.setChecked(align);
+        alignCheck.setOnCheckedChangeListener((button, checked) -> changeAlign(checked));
         periodButton.setText(period);
         delayButton.setText(String.valueOf(delay));
         updateControls();
@@ -303,6 +322,7 @@ public final class ComparePositionsActivity extends Activity {
     private void updateControls() {
         boolean enabled = loaded && !busy && RemoteSsh.isConnected();
         autoMessage.setEnabled(enabled);
+        alignCheck.setEnabled(enabled);
         periodButton.setEnabled(enabled);
         delayButton.setEnabled(enabled);
         syncButton.setEnabled(enabled);
@@ -310,9 +330,42 @@ public final class ComparePositionsActivity extends Activity {
     }
 
     private void changeAutoMessage(boolean enabled) {
+        if (!enabled && align) {
+            // выравнивание работает только для отслеживаемых портфелей
+            new AlertDialog.Builder(this, R.style.OsEngineDialog)
+                .setMessage("Выравнивание роботов под биржу включено и работает только для "
+                    + "отслеживаемых портфелей. Всё равно перестать следить за этим портфелем? "
+                    + "Выравнивание по нему остановится.")
+                .setNegativeButton("Отмена", (dialog, which) -> render())
+                .setOnCancelListener(dialog -> render())
+                .setPositiveButton("Принять", (dialog, which) -> {
+                    setSetting("portfolios_to_watch", without(watched, portfolioName));
+                }).show();
+            return;
+        }
         JSONArray next = without(watched, portfolioName);
         if (enabled) next.put(portfolioName);
         setSetting("portfolios_to_watch", next);
+    }
+
+    private void changeAlign(boolean enabled) {
+        if (!enabled) {
+            setSetting("align_robots_to_portfolio", false);
+            return;
+        }
+        new AlertDialog.Builder(this, R.style.OsEngineDialog)
+            .setMessage("Включить выравнивание роботов под биржу?\nЕсли в отслеживаемом портфеле "
+                + "позиция на бирже станет меньше, чем у роботов (та же сторона), позиции роботов "
+                + "будут уменьшены в журнале по лучшей цене. Ордера не отправляются. Для счетов-"
+                + "хранилищ (vault).\nЭтот портфель тоже будет поставлен на отслеживание (если ещё "
+                + "не стоит); существующее расхождение выровняется при ближайшей проверке.")
+            .setNegativeButton("Отмена", (dialog, which) -> render())
+            .setOnCancelListener(dialog -> render())
+            .setPositiveButton("Принять", (dialog, which) -> {
+                JSONArray next = without(watched, portfolioName);
+                next.put(portfolioName);
+                enableAlign(next);
+            }).show();
     }
 
     private void changeIgnored(String security, boolean enabled) {
@@ -342,6 +395,12 @@ public final class ComparePositionsActivity extends Activity {
 
     private void setSetting(String key, Object value) {
         command("compare_positions_set_settings", () -> args().put(key, value), null);
+    }
+
+    /** Включение выравнивания и постановка портфеля на отслеживание одним вызовом. */
+    private void enableAlign(JSONArray watchList) {
+        command("compare_positions_set_settings", () -> args()
+            .put("portfolios_to_watch", watchList).put("align_robots_to_portfolio", true), null);
     }
 
     private void synchronize(JSONObject one) {
@@ -419,19 +478,48 @@ public final class ComparePositionsActivity extends Activity {
         });
     }
 
+    /** Те же ордера, что строит сервер (GetSyncOrders): при хедж-режиме биржи стороны сравниваются раздельно. */
     private static String formatOrder(JSONObject item) {
-        BigDecimal robots = number(item, "robots_common");
-        BigDecimal portfolio = number(item, "portfolio_common");
-        BigDecimal difference = robots.subtract(portfolio);
-        String direction = difference.signum() > 0 ? "Купить" : "Продать";
-        String action = portfolio.signum() == 0
-            || difference.signum() > 0 && portfolio.signum() > 0
-            || difference.signum() < 0 && portfolio.signum() < 0
-                ? "Позиция будет открыта или увеличена" : "Позиция будет сокращена или закрыта";
-        return item.optString("security") + ": " + direction + " "
-            + difference.abs().stripTrailingZeros().toPlainString() + ". " + action
-            + " (robots " + robots.stripTrailingZeros().toPlainString()
-            + ", portfolio " + portfolio.stripTrailingZeros().toPlainString() + ")";
+        String name = item.optString("security");
+        BigDecimal robotsLong = number(item, "robots_long");
+        BigDecimal robotsShort = number(item, "robots_short");
+        BigDecimal robotsCommon = number(item, "robots_common");
+        BigDecimal portfolioLong = number(item, "portfolio_long");
+        BigDecimal portfolioShort = number(item, "portfolio_short");
+        BigDecimal portfolioCommon = number(item, "portfolio_common");
+        StringBuilder lines = new StringBuilder();
+        if (portfolioLong.signum() != 0 || portfolioShort.signum() != 0) {
+            BigDecimal longDiff = robotsLong.subtract(portfolioLong);
+            BigDecimal shortDiff = robotsShort.abs().subtract(portfolioShort.abs());
+            if (longDiff.signum() > 0) orderLine(lines, name, true, longDiff, true);
+            else if (longDiff.signum() < 0) orderLine(lines, name, false, longDiff.negate(), false);
+            if (shortDiff.signum() > 0) orderLine(lines, name, false, shortDiff, true);
+            else if (shortDiff.signum() < 0) orderLine(lines, name, true, shortDiff.negate(), false);
+        } else {
+            BigDecimal difference = robotsCommon.subtract(portfolioCommon);
+            if (difference.signum() != 0) {
+                boolean open = portfolioCommon.signum() == 0
+                    || difference.signum() > 0 && portfolioCommon.signum() > 0
+                    || difference.signum() < 0 && portfolioCommon.signum() < 0;
+                orderLine(lines, name, difference.signum() > 0, difference.abs(), open);
+            }
+        }
+        if (lines.length() == 0) lines.append(name).append(": Торговать нечего");
+        return lines + "\n(роботы long " + plain(robotsLong) + " short " + plain(robotsShort)
+            + ", портфель long " + plain(portfolioLong) + " short " + plain(portfolioShort)
+            + " common " + plain(portfolioCommon) + ")";
+    }
+
+    private static void orderLine(StringBuilder lines, String name, boolean buy,
+                                  BigDecimal volume, boolean open) {
+        if (lines.length() > 0) lines.append('\n');
+        lines.append(name).append(": ").append(buy ? "Купить " : "Продать ").append(plain(volume))
+            .append(". ").append(open ? "Позиция будет открыта или увеличена"
+                : "Позиция будет сокращена или закрыта");
+    }
+
+    private static String plain(BigDecimal value) {
+        return value.stripTrailingZeros().toPlainString();
     }
 
     private static BigDecimal number(JSONObject item, String name) {

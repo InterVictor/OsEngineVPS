@@ -42,14 +42,14 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (serverPermission.StopOrdersIsSupport == false)
             {
-                SetNewServiceInfo("No permission. StopOrdersIsSupport == false. Test over");
+                SetTestSkipped("No permission. StopOrdersIsSupport == false. Test over");
                 TestEnded();
                 return;
             }
 
             if (serverPermission.CanQueryOrdersAfterReconnect == false)
             {
-                SetNewServiceInfo("No permission. CanQueryOrdersAfterReconnect == false. Test over");
+                SetTestSkipped("No permission. CanQueryOrdersAfterReconnect == false. Test over");
                 TestEnded();
                 return;
             }
@@ -140,7 +140,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             // 1 выставляем стоп-лимит на покупку. Далеко от стакана, чтобы не исполнился
 
-            decimal midPrice = Math.Round((md.Asks[0].Price.ToDecimal() + md.Bids[0].Price.ToDecimal()) / 2, mySecurity.Decimals);
+            decimal midPrice = AlignPriceToStep((md.Asks[0].Price.ToDecimal() + md.Bids[0].Price.ToDecimal()) / 2, mySecurity);
             Order order = SendBuyStopLimitOrder(mySecurity, midPrice);
 
             if (order == null)
@@ -152,7 +152,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
             // 2 делаем реконнект
 
             Server.StopServer();
-            Thread.Sleep(10000);
+            WaitStatusChange(Server, ServerConnectStatus.Connect, StatusChangeTimeoutMs);
 
             ClearOrders(); // очищаем все массивы с входящими статусами ордеров. Пусто
 
@@ -175,7 +175,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
             // 3 дожидаемся прихода активного стоп-ордера от сервера после реконнекта
             // AServerOrdersHub запросит список активных ордеров и коннектор должен вернуть стоп-ордер
 
-            Thread.Sleep(20000);
+            WaitForActiveOrders(OrderDataTimeoutMs);
 
             Order orderAfterReconnect = null;
 
@@ -211,6 +211,30 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
             TestEnded();
         }
 
+        private const int StatusChangeTimeoutMs = 30000;
+
+        private const int OrderDataTimeoutMs = 20000;
+
+        private static void WaitStatusChange(AServer myServer, ServerConnectStatus previousStatus, int timeoutMs)
+        {
+            int waited = 0;
+            while (myServer.ServerStatus == previousStatus && waited < timeoutMs)
+            {
+                Thread.Sleep(250);
+                waited += 250;
+            }
+        }
+
+        private void WaitForActiveOrders(int timeoutMs)
+        {
+            int waited = 0;
+            while (_ordersActive.Count == 0 && waited < timeoutMs)
+            {
+                Thread.Sleep(250);
+                waited += 250;
+            }
+        }
+
         MarketDepth _md;
 
         private void Server_NewMarketDepthEvent(MarketDepth md)
@@ -228,8 +252,8 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private Order SendBuyStopLimitOrder(Security mySec, decimal midPrice)
         {
-            decimal priceActivate = Math.Round(midPrice + midPrice * 0.02m, mySec.Decimals); // активация на 2% выше рынка
-            decimal priceOrder = Math.Round(priceActivate + priceActivate * 0.005m, mySec.Decimals); // лимитная цена ещё выше
+            decimal priceActivate = AlignPriceToStep(midPrice + midPrice * 0.02m, mySec); // активация на 2% выше рынка
+            decimal priceOrder = AlignPriceToStep(priceActivate + priceActivate * 0.005m, mySec); // лимитная цена ещё выше
 
             Order newOrder = CreateStopOrder(mySec, priceOrder, priceActivate, VolumeToTrade, Side.Buy);
             _waitSide = Side.Buy;

@@ -51,6 +51,15 @@ final class DayProfit {
      * points whose time falls on today; server times carry no zone and are UTC.
      */
     static double today(JSONArray points) {
+        return sum(points, false);
+    }
+
+    /** the same for the calendar month of the phone (from the 1st of this month) */
+    static double thisMonth(JSONArray points) {
+        return sum(points, true);
+    }
+
+    private static double sum(JSONArray points, boolean month) {
         LocalDate today = LocalDate.now();
         ZoneId zone = ZoneId.systemDefault();
         double previous = 0, sum = 0;
@@ -66,7 +75,7 @@ final class DayProfit {
             try {
                 LocalDateTime utc = LocalDateTime.parse(point.optString("time").replaceAll("(\\.\\d{1,9}).*$", "$1"));
                 LocalDate day = Instant.ofEpochSecond(utc.toEpochSecond(ZoneOffset.UTC)).atZone(zone).toLocalDate();
-                if (day.equals(today)) sum += step;
+                if (month ? day.getYear() == today.getYear() && day.getMonth() == today.getMonth() : day.equals(today)) sum += step;
             } catch (Exception ignored) { /* a point without a valid time is not counted */ }
         }
         return sum;

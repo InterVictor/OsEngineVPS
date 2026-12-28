@@ -307,24 +307,28 @@ namespace OsEngine.Market.Servers.Plaza
 
                 if (_publisher != null)
                 {
-                    try
+                    //bug-0343: teardown under the usage locker, so in-flight readers finish first
+                    lock (_publisherLocker)
                     {
-                        if (_publisher.State == State.Active)
+                        try
                         {
-                            _publisher.Close();
-                            _publisher.Dispose();
+                            if (_publisher.State == State.Active)
+                            {
+                                _publisher.Close();
+                                _publisher.Dispose();
+                            }
+                            else
+                            {
+                                _publisher.Dispose();
+                            }
                         }
-                        else
+                        catch (Exception error)
                         {
-                            _publisher.Dispose();
+                            SendLogMessage(error.ToString(), LogMessageType.Error);
                         }
-                    }
-                    catch (Exception error)
-                    {
-                        SendLogMessage(error.ToString(), LogMessageType.Error);
-                    }
 
-                    _publisher = null;
+                        _publisher = null;
+                    }
                 }
 
                 _marketDepths = new List<MarketDepth>();
@@ -354,7 +358,7 @@ namespace OsEngine.Market.Servers.Plaza
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -1262,54 +1266,61 @@ namespace OsEngine.Market.Servers.Plaza
         {
             try
             {
-                if (_publisher == null)
+                //bug-0343: publisher lifecycle is serialized with publisher usage. Lock order: _ConnectionLocker -> _publisherLocker
+                lock (_publisherLocker)
                 {
-                    _publisher = new Publisher(Connection, PublisherOrdersString);
-                }
-
-                if (_publisher.State == State.Closed)
-                {
-                    if (_publisherDateTime.AddSeconds(1) > DateTime.Now)
+                    if (_publisher == null)
                     {
-                        return;
-                    }
-                    _publisherDateTime = DateTime.Now;
-
-                    _publisher.Open();
-                }
-
-                if (_publisher.State == State.Error)
-                {
-                    SendLogMessage("Publisher error. Subscribe again", LogMessageType.System);
-
-                    try
-                    {
-                        _publisher.Close();
-                        _publisher.Dispose();
-                    }
-                    catch (Exception error)
-                    {
-                        SendLogMessage(error.Message, LogMessageType.Error);
+                        _publisher = new Publisher(Connection, PublisherOrdersString);
                     }
 
-                    _publisher = null;
+                    if (_publisher.State == State.Closed)
+                    {
+                        if (_publisherDateTime.AddSeconds(1) > DateTime.Now)
+                        {
+                            return;
+                        }
+                        _publisherDateTime = DateTime.Now;
+
+                        _publisher.Open();
+                    }
+
+                    if (_publisher.State == State.Error)
+                    {
+                        SendLogMessage("Publisher error. Subscribe again", LogMessageType.System);
+
+                        try
+                        {
+                            _publisher.Close();
+                            _publisher.Dispose();
+                        }
+                        catch (Exception error)
+                        {
+                            SendLogMessage(error.Message, LogMessageType.Error);
+                        }
+
+                        _publisher = null;
+                    }
                 }
             }
             catch
             {
-                if (_publisher != null)
+                lock (_publisherLocker)
                 {
-                    try
+                    if (_publisher != null)
                     {
-                        _publisher.Dispose();
+                        try
+                        {
+                            _publisher.Dispose();
+                        }
+                        catch
+                        {
+                            // ignore
+                        }
                     }
-                    catch
-                    {
-                        // ignore
-                    }
-                }
 
-                _publisher = null;
+                    _publisher = null;
+                }
 
                 SendLogMessage($"Publisher error. Reconnect.", LogMessageType.System);
 
@@ -1450,10 +1461,7 @@ namespace OsEngine.Market.Servers.Plaza
 
                                     trade.SecurityNameCode = security.Name;
 
-                                    if (NewTradesEvent != null)
-                                    {
-                                        NewTradesEvent(trade);
-                                    }
+                                        NewTradesEvent?.Invoke(trade);
                                 }
                                 catch (Exception error)
                                 {
@@ -1550,10 +1558,7 @@ namespace OsEngine.Market.Servers.Plaza
                                     portfolio.ValueCurrent = Convert.ToDecimal(replmsg["money_amount"].asDecimal());
                                     portfolio.ValueBlocked = Convert.ToDecimal(replmsg["money_blocked"].asDecimal());
 
-                                    if (PortfolioEvent != null)
-                                    {
-                                        PortfolioEvent(_portfolios);
-                                    }
+                                    PortfolioEvent?.Invoke(_portfolios);
                                 }
                                 catch (Exception error)
                                 {
@@ -1687,10 +1692,7 @@ namespace OsEngine.Market.Servers.Plaza
 
                     myPortfolio.SetNewPosition(positionOnBoard);
 
-                    if (PortfolioEvent != null)
-                    {
-                        PortfolioEvent(_portfolios);
-                    }
+                    PortfolioEvent?.Invoke(_portfolios);
                 }
                 catch (Exception error)
                 {
@@ -1753,10 +1755,7 @@ namespace OsEngine.Market.Servers.Plaza
                                         _securities.Add(security);
                                     }
 
-                                    if (SecurityEvent != null)
-                                    {
-                                        SecurityEvent(_securities);
-                                    }
+                                    SecurityEvent?.Invoke(_securities);
 
                                 }
                                 catch (Exception error)
@@ -2412,10 +2411,7 @@ namespace OsEngine.Market.Servers.Plaza
                                     SendLogMessage($"Пришел трейд. NumberTrade: {trade.NumberTrade}, Sec: {trade.SecurityNameCode}, Price: {trade.Price}, Time: {trade.Time}, Volume: {trade.Volume}, " +
                                         $"Order: {trade.NumberOrderParent}", LogMessageType.System);
 
-                                    if (MyTradeEvent != null)
-                                    {
-                                        MyTradeEvent(trade);
-                                    }
+                                    MyTradeEvent?.Invoke(trade);
                                 }
                                 catch (Exception error)
                                 {
@@ -2554,10 +2550,7 @@ namespace OsEngine.Market.Servers.Plaza
                                     SendLogMessage($"Пришел ордер, orders_log. Number: {order.NumberMarket}, User: {order.NumberUser}, Volume: {order.Volume}, Execute: {order.VolumeExecute}, Price: {order.Price}, " +
                                         $"State: {order.State}, Time: {order.TimeCallBack}", LogMessageType.System);
 
-                                    if (MyOrderEvent != null)
-                                    {
-                                        MyOrderEvent(order);
-                                    }
+                                    MyOrderEvent?.Invoke(order);
                                 }
                                 catch (Exception error)
                                 {
@@ -2629,10 +2622,7 @@ namespace OsEngine.Market.Servers.Plaza
                                     SendLogMessage($"Пришел ордер, Msg179. Number: {order.NumberMarket}, User: {order.NumberUser}, Volume: {order.Volume}, Execute: {order.VolumeExecute}, Price: {order.Price}, " +
                                         $"State: {order.State}, Time: {order.TimeCallBack}", LogMessageType.System);
 
-                                    if (MyOrderEvent != null)
-                                    {
-                                        MyOrderEvent(order);
-                                    }
+                                    MyOrderEvent?.Invoke(order);
                                 }
                                 else if (msgData.MsgId == 177)
                                 {
@@ -2704,10 +2694,7 @@ namespace OsEngine.Market.Servers.Plaza
                                     SendLogMessage($"Пришел ордер, Msg177. Number: {order.NumberMarket}, User: {order.NumberUser}, Volume: {order.Volume}, Execute: {order.VolumeExecute}, Price: {order.Price}, " +
                                         $"State: {order.State}, Time: {order.TimeCallBack}", LogMessageType.System);
 
-                                    if (MyOrderEvent != null)
-                                    {
-                                        MyOrderEvent(order);
-                                    }
+                                    MyOrderEvent?.Invoke(order);
                                 }
                                 else if (msgData.MsgId == 176)
                                 {
@@ -2764,10 +2751,7 @@ namespace OsEngine.Market.Servers.Plaza
                                     SendLogMessage($"Пришел ордер, Msg176. Number: {order.NumberMarket}, User: {order.NumberUser}, Volume: {order.Volume}, Execute: {order.VolumeExecute}, Price: {order.Price}, " +
                                         $"State: {order.State}, Time: {order.TimeCallBack}", LogMessageType.System);
 
-                                    if (MyOrderEvent != null)
-                                    {
-                                        MyOrderEvent(order);
-                                    }
+                                    MyOrderEvent?.Invoke(order);
                                 }
                                 if (msgData.MsgId == 99)
                                 {
@@ -2932,10 +2916,7 @@ namespace OsEngine.Market.Servers.Plaza
                                     SendLogMessage($"Пришел ордер, orders. Number: {order.NumberMarket}, User: {order.NumberUser}, Volume: {order.Volume}, Execute: {order.VolumeExecute}, Price: {order.Price}, " +
                                         $"State: {order.State}, Time: {order.TimeCallBack}", LogMessageType.System);
 
-                                    if (MyOrderEvent != null)
-                                    {
-                                        MyOrderEvent(order);
-                                    }
+                                    MyOrderEvent?.Invoke(order);
                                 }
                                 catch (Exception error)
                                 {
@@ -2977,24 +2958,25 @@ namespace OsEngine.Market.Servers.Plaza
 
         public bool CancelOrder(Order order)
         {
+            // bug-0339: сон штрафа и ожидание слота — вне _publisherLocker (иначе снащий держит все пути заявок и heartbeat); порядок: сначала сон, слот — непосредственно перед локом.
+            lock (_penaltyRemainLock)
+            {
+                if (_penaltyRemain != 0)
+                {
+                    Thread.Sleep(_penaltyRemain);
+                    _penaltyRemain = 0;
+                }
+            }
+
+            _rateGate.WaitToProceed();
+
             lock (_publisherLocker)
             {
-                _rateGate.WaitToProceed();
-
                 try
                 {
                     if (_publisher == null)
                     {
                         return false;
-                    }
-
-                    if (_penaltyRemain != 0)
-                    {
-                        lock (_penaltyRemainLock)
-                        {
-                            Thread.Sleep(_penaltyRemain);
-                            _penaltyRemain = 0;
-                        }
                     }
 
                     Message sendMessage = _publisher.NewMessage(MessageKeyType.KeyName, "DelOrder");
@@ -3026,24 +3008,25 @@ namespace OsEngine.Market.Servers.Plaza
 
         public void ChangeOrderPrice(Order order, decimal newPrice)
         {
+            // bug-0339: сон штрафа и ожидание слота — вне _publisherLocker (конвой, см. CancelOrder)
+            lock (_penaltyRemainLock)
+            {
+                if (_penaltyRemain != 0)
+                {
+                    Thread.Sleep(_penaltyRemain);
+                    _penaltyRemain = 0;
+                }
+            }
+
+            _rateGate.WaitToProceed();
+
             lock (_publisherLocker)
             {
-                _rateGate.WaitToProceed();
-
                 try
                 {
                     if (_publisher == null)
                     {
                         return;
-                    }
-
-                    if (_penaltyRemain != 0)
-                    {
-                        lock (_penaltyRemainLock)
-                        {
-                            Thread.Sleep(_penaltyRemain);
-                            _penaltyRemain = 0;
-                        }
                     }
 
                     Message sendMessage = _publisher.NewMessage(MessageKeyType.KeyName, "MoveOrder");
@@ -3104,24 +3087,28 @@ namespace OsEngine.Market.Servers.Plaza
 
         public void SendOrder(Order order)
         {
+            // bug-0339: сон штрафа и ожидание слота — вне _publisherLocker, иначе сон держит все пути заявок и heartbeat (конвой).
+            // Порядок W-1: сначала сон штрафа, слот гейта — непосредственно перед локом, чтобы не сжигать слоты во время сна.
+            // Остаточный риск W-3: между слотом гейта и Post держится только _publisherLocker.
+            // При Post дольше окна гейта (33 мс @30/с) в одно окно может пройти два Post; ограничено длительностью Post и принято.
+            lock (_penaltyRemainLock)
+            {
+                if (_penaltyRemain != 0)
+                {
+                    Thread.Sleep(_penaltyRemain);
+                    _penaltyRemain = 0;
+                }
+            }
+
+            _rateGate.WaitToProceed();
+
             lock (_publisherLocker)
             {
-                _rateGate.WaitToProceed();
-
                 try
                 {
                     if (_publisher == null)
                     {
                         return;
-                    }
-
-                    if (_penaltyRemain != 0)
-                    {
-                        lock (_penaltyRemainLock)
-                        {
-                            Thread.Sleep(_penaltyRemain);
-                            _penaltyRemain = 0;
-                        }
                     }
 
                     Message sendMessage = _publisher.NewMessage(MessageKeyType.KeyName, "AddOrder");
@@ -3293,7 +3280,28 @@ namespace OsEngine.Market.Servers.Plaza
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent?.Invoke(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Plaza";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

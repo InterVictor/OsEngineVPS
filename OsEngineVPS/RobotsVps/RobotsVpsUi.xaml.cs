@@ -59,6 +59,9 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
             TextBlockMcpAccess.Text = VpsMcpAccess.Text();
             UpdatePackageText();
+
+            // a new package (headless/build-package.sh, another folder) shows up when the window is next activated
+            Activated += (sender, e) => UpdatePackageText();
             RefreshOverview();
 
             DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
@@ -282,7 +285,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
             if (version == null)
             {
-                MessageBox.Show(this, "Put the server build package into the VpsServer folder first:\n" + VpsProvisioner.LocalPath(VpsProvisioner.PackageFileName),
+                MessageBox.Show(this, "Put the server build package into the VpsServer folder first:\n" + VpsProvisioner.LocalPath(VpsProvisioner.PackageFileName) + "\nor into\n" + VpsProvisioner.SharedPackageFolder,
                     "VPS", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -355,7 +358,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             try
             {
                 string version = VpsProvisioner.LocalPackageVersion();
-                string path = VpsProvisioner.LocalPath(VpsProvisioner.PackageFileName);
+                string path = VpsProvisioner.PackagePath();
 
                 TextBlockPackage.Text = version == null
                     ? "No build package in the VpsServer folder: \"Update build\" is not available"

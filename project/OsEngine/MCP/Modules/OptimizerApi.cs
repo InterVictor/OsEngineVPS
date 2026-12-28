@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -43,6 +44,9 @@ namespace OsEngine.MCP.Modules
         private bool _lastFinishedPartial;
 
         private TimeSpan? _timeToEnd;
+
+        // UI-thread hop of the phase rebuild, replaceable for headless tests
+        private static Action<Action> UiRebuildDispatcher = action => MainWindow.GetDispatcher.Invoke(action);
 
         #endregion
 
@@ -119,6 +123,14 @@ namespace OsEngine.MCP.Modules
                         response.Result = SetTradeSettings(request.Params);
                         break;
 
+                    case "optimizer_cache_get":
+                        response.Result = GetCache();
+                        break;
+
+                    case "optimizer_cache_set":
+                        response.Result = SetCache(request.Params);
+                        break;
+
                     case "optimizer_position_support_get":
                         response.Result = GetPositionSupport();
                         break;
@@ -189,6 +201,30 @@ namespace OsEngine.MCP.Modules
 
                     case "optimizer_load_report":
                         response.Result = LoadReport(request.Params);
+                        break;
+
+                    case "optimizer_save_report_db":
+                        response.Result = SaveReportDb();
+                        break;
+
+                    case "optimizer_list_report_db":
+                        response.Result = ListReportDb(request.Params);
+                        break;
+
+                    case "optimizer_db_cleanup":
+                        response.Result = CleanupReportDb(request.Params);
+                        break;
+
+                    case "optimizer_load_report_db":
+                        response.Result = LoadReportDb(request.Params);
+                        break;
+
+                    case "optimizer_delete_report_db":
+                        response.Result = DeleteReportDb(request.Params);
+                        break;
+
+                    case "optimizer_query_report_db":
+                        response.Result = QueryReportDb(request.Params);
                         break;
 
                     default:
@@ -317,7 +353,8 @@ namespace OsEngine.MCP.Modules
                             security_name = new { type = "string", description = "Simple tab: security name as in the storage: file name WITH extension, e.g. 'SBER.txt'" },
                             security_class = new { type = "string" },
                             time_frame = new { type = "string", description = "TimeFrame enum value (Min30, Hour1 etc.)" },
-                            securities = new { type = "array", description = "Screener tab: securities to trade, e.g. [{\"name\":\"SBER.txt\"},{\"name\":\"GAZP.txt\"}]. Replaces the whole list" }
+                            securities = new { type = "array", description = "Screener tab: securities to trade, e.g. [{\"name\":\"SBER.txt\"},{\"name\":\"GAZP.txt\"}]. Replaces the whole list" },
+                            portfolio_name = new { type = "string", description = "Screener tab: portfolio name for the tab connectors" }
                         },
                         required = new[] { "tab_name" }
                     }
@@ -325,13 +362,13 @@ namespace OsEngine.MCP.Modules
                 new McpTool
                 {
                     Name = "optimizer_trade_settings_get",
-                    Description = "Get optimizer trade settings: commission, execution type, slippage, start deposit",
+                    Description = "Get optimizer trade settings: commission, execution type, slippage, start deposit, order clearing times and non-trade periods",
                     InputSchema = new { type = "object", properties = new { }, required = new string[0] }
                 },
                 new McpTool
                 {
                     Name = "optimizer_trade_settings_set",
-                    Description = "Set optimizer trade settings. All fields are optional",
+                    Description = "Set optimizer trade settings. All fields are optional. clearing and non_trade_periods replace the whole list",
                     InputSchema = new
                     {
                         type = "object",
@@ -342,7 +379,29 @@ namespace OsEngine.MCP.Modules
                             order_execution_type = new { type = "string", description = "Touch, Intersection, FiftyFifty" },
                             slippage_to_simple_order = new { type = "integer" },
                             slippage_to_stop_order = new { type = "integer" },
-                            start_deposit = new { type = "number" }
+                            start_deposit = new { type = "number" },
+                            clearing = new { type = "array", description = "Intraday order revocation times. Replaces the whole list. Items: { time: 'HH:mm', is_on: bool (default false) }" },
+                            non_trade_periods = new { type = "array", description = "Non-trading periods. Replaces the whole list. Items: { date_start: ISO, date_end: ISO, is_on: bool (default false) }" }
+                        },
+                        required = new string[0]
+                    }
+                },
+                new McpTool
+                {
+                    Name = "optimizer_cache_get",
+                    Description = "Get the indicator caching setting of the optimizer",
+                    InputSchema = new { type = "object", properties = new { }, required = new string[0] }
+                },
+                new McpTool
+                {
+                    Name = "optimizer_cache_set",
+                    Description = "Set the indicator caching setting of the optimizer. All fields are optional",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            cache_indicators_is_on = new { type = "boolean" }
                         },
                         required = new string[0]
                     }
@@ -375,6 +434,7 @@ namespace OsEngine.MCP.Modules
                                         start = new { type = "number" },
                                         stop = new { type = "number" },
                                         step = new { type = "number" },
+                                        step_type = new { type = "string", description = "Absolute, Percent (Int and Decimal parameters)" },
                                         on = new { type = "boolean" }
                                     }
                                 }
@@ -404,13 +464,13 @@ namespace OsEngine.MCP.Modules
                 new McpTool
                 {
                     Name = "optimizer_set_threads",
-                    Description = "Set the number of optimization threads (1..50)",
+                    Description = "Set the number of optimization threads (1..256)",
                     InputSchema = new
                     {
                         type = "object",
                         properties = new
                         {
-                            threads_count = new { type = "integer", description = "1..50" }
+                            threads_count = new { type = "integer", description = "1..256" }
                         },
                         required = new[] { "threads_count" }
                     }
@@ -478,6 +538,88 @@ namespace OsEngine.MCP.Modules
                 },
                 new McpTool
                 {
+                    Name = "optimizer_save_report_db",
+                    Description = "Save optimization results to the SQLite database (Engine\\OptimizerResults.db)",
+                    InputSchema = new { type = "object", properties = new { }, required = new string[0] }
+                },
+                new McpTool
+                {
+                    Name = "optimizer_list_report_db",
+                    Description = "List saved optimization runs from the SQLite database (metadata only, newest first). Optional filters: robot (exact), date_from/date_to (saved_at range)",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            robot = new { type = "string", description = "Exact robot name filter (optional)" },
+                            date_from = new { type = "string", description = "Saved after this date, yyyy-MM-dd (optional)" },
+                            date_to = new { type = "string", description = "Saved before this date, yyyy-MM-dd (optional)" }
+                        },
+                        required = new string[0]
+                    }
+                },
+                new McpTool
+                {
+                    Name = "optimizer_db_cleanup",
+                    Description = "Delete optimization runs saved before the given date (manual cleanup)",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            before_date = new { type = "string", description = "Delete runs saved before this date, yyyy-MM-dd" }
+                        },
+                        required = new[] { "before_date" }
+                    }
+                },
+                new McpTool
+                {
+                    Name = "optimizer_load_report_db",
+                    Description = "Load a saved optimization run from the SQLite database by run_id (replaces current results)",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            run_id = new { type = "integer" }
+                        },
+                        required = new[] { "run_id" }
+                    }
+                },
+                new McpTool
+                {
+                    Name = "optimizer_delete_report_db",
+                    Description = "Delete a saved optimization run from the SQLite database by run_id",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            run_id = new { type = "integer" }
+                        },
+                        required = new[] { "run_id" }
+                    }
+                },
+                new McpTool
+                {
+                    Name = "optimizer_query_report_db",
+                    Description = "Query optimization reports from the SQLite database: sort by a metric column, filter by faze, limit rows",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            run_id = new { type = "integer" },
+                            sort_by = new { type = "string", description = "Column: total_profit, profit_factor, max_draw_down, positions_count, recovery, sharp_ratio, pay_off_ratio, profit_position_percent, total_profit_percent, average_profit, average_profit_percent_one_contract, bot_name, faze_type, faze_index" },
+                            order = new { type = "string", description = "asc or desc (default desc)" },
+                            faze_type = new { type = "string", description = "InSample or OutOfSample (optional)" },
+                            limit = new { type = "integer", description = "Max rows to return (optional)" }
+                        },
+                        required = new[] { "run_id" }
+                    }
+                },
+                new McpTool
+                {
                     Name = "optimizer_phases_get",
                     Description = "Get optimization phases (walk-forward) settings and the current phase list",
                     InputSchema = new { type = "object", properties = new { }, required = new string[0] }
@@ -485,7 +627,7 @@ namespace OsEngine.MCP.Modules
                 new McpTool
                 {
                     Name = "optimizer_phases_set",
-                    Description = "Set optimization phases settings and rebuild the phase list. All fields are optional",
+                    Description = "Set optimization phases settings and rebuild the phase list. All fields are optional. Must not be called while the optimization is running",
                     InputSchema = new
                     {
                         type = "object",
@@ -509,7 +651,7 @@ namespace OsEngine.MCP.Modules
                 new McpTool
                 {
                     Name = "optimizer_filters_set",
-                    Description = "Set walk-forward filtration settings. All fields are optional",
+                    Description = "Set walk-forward filtration settings. All fields are optional. Must not be called while the optimization is running",
                     InputSchema = new
                     {
                         type = "object",
@@ -605,34 +747,61 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
+            McpConfigPayloadValidator.Validate(parameters, "optimizer_data_set_config", SendLog);
+
             OptimizerMaster master = GetMasterRequired();
             OptimizerDataStorage storage = master.Storage;
 
-            if (parameters.TryGetProperty("source_type", out JsonElement sourceTypeElement)
-                && sourceTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TesterSourceDataType>(sourceTypeElement.GetString(), true, out TesterSourceDataType sourceType))
+            lock (storage.SourceConfigurationLocker)
             {
-                storage.SourceDataType = sourceType;
-            }
+                string activeSetBefore = storage.ActiveSet;
+                string folderBefore = storage.PathToFolder;
+                TesterSourceDataType sourceTypeBefore = storage.SourceDataType;
+                TesterDataType typeTesterDataBefore = storage.TypeTesterData;
 
-            if (parameters.TryGetProperty("set_name", out JsonElement setNameElement)
-                && setNameElement.ValueKind == JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(setNameElement.GetString()))
-            {
-                storage.SetNewSet(setNameElement.GetString());
-            }
+                storage.BeginSourceConfiguration();
+                try
+                {
+                    if (parameters.TryGetProperty("source_type", out JsonElement sourceTypeElement)
+                        && sourceTypeElement.ValueKind == JsonValueKind.String
+                        && TryParseSingleEnumName<TesterSourceDataType>(sourceTypeElement.GetString(), true, out TesterSourceDataType sourceType))
+                    {
+                        storage.SourceDataType = sourceType;
+                    }
 
-            if (parameters.TryGetProperty("folder_path", out JsonElement folderElement)
-                && folderElement.ValueKind == JsonValueKind.String)
-            {
-                storage.PathToFolder = folderElement.GetString();
-            }
+                    if (parameters.TryGetProperty("set_name", out JsonElement setNameElement)
+                        && setNameElement.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(setNameElement.GetString()))
+                    {
+                        storage.SetNewSet(setNameElement.GetString());
+                    }
 
-            if (parameters.TryGetProperty("type_tester_data", out JsonElement typeElement)
-                && typeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TesterDataType>(typeElement.GetString(), true, out TesterDataType typeTesterData))
-            {
-                storage.TypeTesterData = typeTesterData;
+                    if (parameters.TryGetProperty("folder_path", out JsonElement folderElement)
+                        && folderElement.ValueKind == JsonValueKind.String)
+                    {
+                        storage.PathToFolder = folderElement.GetString();
+                    }
+
+                    if (parameters.TryGetProperty("type_tester_data", out JsonElement typeElement)
+                        && typeElement.ValueKind == JsonValueKind.String
+                        && TryParseSingleEnumName<TesterDataType>(typeElement.GetString(), true, out TesterDataType typeTesterData))
+                    {
+                        storage.TypeTesterData = typeTesterData;
+                    }
+
+                    if (storage.ActiveSet != activeSetBefore
+                        || storage.PathToFolder != folderBefore
+                        || storage.SourceDataType != sourceTypeBefore
+                        || storage.TypeTesterData != typeTesterDataBefore)
+                    {
+                        // Reset precedes EndSourceConfiguration so the triggered reload adopts a fresh window
+                        master.ResetDataPeriods();
+                    }
+                }
+                finally
+                {
+                    storage.EndSourceConfiguration();
+                }
             }
 
             if (parameters.TryGetProperty("date_from", out JsonElement dateFromElement)
@@ -701,6 +870,8 @@ namespace OsEngine.MCP.Modules
             {
                 throw new ArgumentException("Parameters must be an object");
             }
+
+            McpConfigPayloadValidator.Validate(parameters, "optimizer_dividends_set_config", SendLog);
 
             OptimizerMaster master = GetMasterRequired();
             OptimizerDataStorage storage = master.Storage;
@@ -873,6 +1044,8 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
+            McpConfigPayloadValidator.Validate(parameters, "optimizer_bot_tab_set_config", SendLog);
+
             if (!parameters.TryGetProperty("tab_name", out JsonElement tabNameElement)
                 || tabNameElement.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(tabNameElement.GetString()))
@@ -1021,7 +1194,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("time_frame", out JsonElement timeFrameElement)
                 && timeFrameElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
+                && TryParseSingleEnumName<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
             {
                 tab.Connector.TimeFrame = timeFrame;
                 changed = true;
@@ -1082,7 +1255,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("time_frame", out JsonElement timeFrameElement)
                 && timeFrameElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
+                && TryParseSingleEnumName<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
             {
                 screener.TimeFrame = timeFrame;
                 needReload = true;
@@ -1193,6 +1366,39 @@ namespace OsEngine.MCP.Modules
         {
             OptimizerMaster master = GetMasterRequired();
 
+            List<object> clearing = new List<object>();
+
+            if (master.ClearingTimes != null)
+            {
+                for (int i = 0; i < master.ClearingTimes.Count; i++)
+                {
+                    OrderClearing item = master.ClearingTimes[i];
+
+                    clearing.Add(new
+                    {
+                        time = item.Time.ToString("HH:mm", CultureInfo.InvariantCulture),
+                        is_on = item.IsOn
+                    });
+                }
+            }
+
+            List<object> nonTradePeriods = new List<object>();
+
+            if (master.NonTradePeriods != null)
+            {
+                for (int i = 0; i < master.NonTradePeriods.Count; i++)
+                {
+                    NonTradePeriod period = master.NonTradePeriods[i];
+
+                    nonTradePeriods.Add(new
+                    {
+                        date_start = period.DateStart.ToString("O", CultureInfo.InvariantCulture),
+                        date_end = period.DateEnd.ToString("O", CultureInfo.InvariantCulture),
+                        is_on = period.IsOn
+                    });
+                }
+            }
+
             return new
             {
                 commission_type = master.CommissionType.ToString(),
@@ -1200,7 +1406,9 @@ namespace OsEngine.MCP.Modules
                 order_execution_type = master.OrderExecutionType.ToString(),
                 slippage_to_simple_order = master.SlippageToSimpleOrder,
                 slippage_to_stop_order = master.SlippageToStopOrder,
-                start_deposit = master.StartDeposit
+                start_deposit = master.StartDeposit,
+                clearing = clearing,
+                non_trade_periods = nonTradePeriods
             };
         }
 
@@ -1215,7 +1423,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("commission_type", out JsonElement commissionTypeElement)
                 && commissionTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
+                && TryParseSingleEnumName<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
             {
                 master.CommissionType = commissionType;
             }
@@ -1229,7 +1437,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("order_execution_type", out JsonElement executionElement)
                 && executionElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<OrderExecutionType>(executionElement.GetString(), true, out OrderExecutionType executionType))
+                && TryParseSingleEnumName<OrderExecutionType>(executionElement.GetString(), true, out OrderExecutionType executionType))
             {
                 master.OrderExecutionType = executionType;
             }
@@ -1255,7 +1463,101 @@ namespace OsEngine.MCP.Modules
                 master.StartDeposit = startDeposit;
             }
 
+            if (parameters.TryGetProperty("clearing", out JsonElement clearingElement)
+                && clearingElement.ValueKind == JsonValueKind.Array)
+            {
+                List<OrderClearing> clearing = new List<OrderClearing>();
+
+                foreach (JsonElement itemElement in clearingElement.EnumerateArray())
+                {
+                    if (itemElement.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    OrderClearing item = new OrderClearing();
+
+                    if (!itemElement.TryGetProperty("time", out JsonElement timeElement)
+                        || timeElement.ValueKind != JsonValueKind.String
+                        || string.IsNullOrWhiteSpace(timeElement.GetString()))
+                    {
+                        throw new ArgumentException("Each clearing item must have a time in 'HH:mm' format");
+                    }
+
+                    item.Time = ParseClearingTime(timeElement.GetString());
+
+                    if (itemElement.TryGetProperty("is_on", out JsonElement isOnElement)
+                        && (isOnElement.ValueKind == JsonValueKind.True || isOnElement.ValueKind == JsonValueKind.False))
+                    {
+                        item.IsOn = isOnElement.GetBoolean();
+                    }
+
+                    clearing.Add(item);
+                }
+
+                master.ClearingTimes = clearing;
+                master.SaveClearingInfo();
+            }
+
+            if (parameters.TryGetProperty("non_trade_periods", out JsonElement periodsElement)
+                && periodsElement.ValueKind == JsonValueKind.Array)
+            {
+                List<NonTradePeriod> periods = new List<NonTradePeriod>();
+
+                foreach (JsonElement periodElement in periodsElement.EnumerateArray())
+                {
+                    if (periodElement.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    NonTradePeriod period = new NonTradePeriod();
+
+                    if (periodElement.TryGetProperty("date_start", out JsonElement dateStartElement)
+                        && dateStartElement.ValueKind == JsonValueKind.String
+                        && DateTime.TryParse(dateStartElement.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime dateStart))
+                    {
+                        period.DateStart = dateStart;
+                    }
+
+                    if (periodElement.TryGetProperty("date_end", out JsonElement dateEndElement)
+                        && dateEndElement.ValueKind == JsonValueKind.String
+                        && DateTime.TryParse(dateEndElement.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTime dateEnd))
+                    {
+                        period.DateEnd = dateEnd;
+                    }
+
+                    if (periodElement.TryGetProperty("is_on", out JsonElement isOnElement)
+                        && (isOnElement.ValueKind == JsonValueKind.True || isOnElement.ValueKind == JsonValueKind.False))
+                    {
+                        period.IsOn = isOnElement.GetBoolean();
+                    }
+
+                    periods.Add(period);
+                }
+
+                master.NonTradePeriods = periods;
+                master.SaveNonTradePeriods();
+            }
+
             return GetTradeSettings();
+        }
+
+        private DateTime ParseClearingTime(string value)
+        {
+            if (value.Length != 5 || value[2] != ':')
+            {
+                throw new ArgumentException($"Invalid clearing time '{value}'. Expected format 'HH:mm'");
+            }
+
+            if (!int.TryParse(value.Substring(0, 2), NumberStyles.None, CultureInfo.InvariantCulture, out int hour)
+                || !int.TryParse(value.Substring(3, 2), NumberStyles.None, CultureInfo.InvariantCulture, out int minute)
+                || hour < 0 || hour > 23 || minute < 0 || minute > 59)
+            {
+                throw new ArgumentException($"Invalid clearing time '{value}'. Expected format 'HH:mm'");
+            }
+
+            return new DateTime(2000, 1, 1, hour, minute, 0);
         }
 
         private object GetPositionSupport()
@@ -1355,14 +1657,71 @@ namespace OsEngine.MCP.Modules
             }
         }
 
-        private void ApplyEnumField<TEnum>(JsonElement parameters, string name, Action<TEnum> apply) where TEnum : struct
+        /// <summary>
+        /// bug-0679 (BUG-0677): одиночное имя enum на MCP-границе. Enum.TryParse сворачивает списки
+        /// через запятую побитово и принимает числовые строки независимо от [Flags] — отвергаем;
+        /// остаётся только определённое имя. Обрамляющие пробелы допустимы. Копии хелпера по MCP-
+        /// модулям текстово идентичны (R2).
+        /// </summary>
+        private static bool TryParseSingleEnumName<T>(string s, bool ignoreCase, out T value) where T : struct, Enum
+        {
+            value = default(T);
+
+            if (string.IsNullOrWhiteSpace(s))
+            {
+                return false;
+            }
+
+            string name = s.Trim();
+
+            if (!char.IsLetter(name[0]) || name.Contains(','))
+            {
+                return false;
+            }
+
+            return Enum.TryParse(name, ignoreCase, out value) && Enum.IsDefined(typeof(T), value);
+        }
+
+        private void ApplyEnumField<TEnum>(JsonElement parameters, string name, Action<TEnum> apply) where TEnum : struct, Enum
         {
             if (parameters.TryGetProperty(name, out JsonElement element)
                 && element.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TEnum>(element.GetString(), true, out TEnum value))
+                && TryParseSingleEnumName<TEnum>(element.GetString(), true, out TEnum value))
             {
                 apply(value);
             }
+        }
+
+        #endregion
+
+        #region Indicator caching
+
+        private object GetCache()
+        {
+            OptimizerMaster master = GetMasterRequired();
+
+            return new
+            {
+                cache_indicators_is_on = master.CacheIndicatorsIsOn
+            };
+        }
+
+        private object SetCache(JsonElement parameters)
+        {
+            if (parameters.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException("Parameters must be an object");
+            }
+
+            OptimizerMaster master = GetMasterRequired();
+
+            if (parameters.TryGetProperty("cache_indicators_is_on", out JsonElement cacheElement)
+                && (cacheElement.ValueKind == JsonValueKind.True || cacheElement.ValueKind == JsonValueKind.False))
+            {
+                master.CacheIndicatorsIsOn = cacheElement.GetBoolean();
+            }
+
+            return GetCache();
         }
 
         #endregion
@@ -1407,6 +1766,8 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
+            EnsureOptimizationIdle("optimizer_phases_set");
+
             OptimizerMaster master = GetMasterRequired();
 
             if (parameters.TryGetProperty("time_start", out JsonElement timeStartElement)
@@ -1444,14 +1805,7 @@ namespace OsEngine.MCP.Modules
                 master.LastInSample = lastElement.GetBoolean();
             }
 
-            if (MainWindow.GetDispatcher.CheckAccess())
-            {
-                master.ReloadFazes();
-            }
-            else
-            {
-                MainWindow.GetDispatcher.Invoke(new Action(master.ReloadFazes));
-            }
+            RebuildFazesOnUiThread("optimizer_phases_set", master);
 
             return GetPhases();
         }
@@ -1482,6 +1836,8 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
+            EnsureOptimizationIdle("optimizer_filters_set");
+
             OptimizerMaster master = GetMasterRequired();
 
             ApplyDecimalField(parameters, "filter_profit_value", value => master.FilterProfitValue = value);
@@ -1502,14 +1858,7 @@ namespace OsEngine.MCP.Modules
 
             ApplyBoolField(parameters, "filter_deals_count_is_on", value => master.FilterDealsCountIsOn = value);
 
-            if (MainWindow.GetDispatcher.CheckAccess())
-            {
-                master.ReloadFazes();
-            }
-            else
-            {
-                MainWindow.GetDispatcher.Invoke(new Action(master.ReloadFazes));
-            }
+            RebuildFazesOnUiThread("optimizer_filters_set", master);
 
             return GetFilters();
         }
@@ -1633,50 +1982,59 @@ namespace OsEngine.MCP.Modules
             }
 
             OptimizerMaster master = GetMasterRequired();
-            List<IIStrategyParameter> masterParams = master.ParametersCurrent;   // см. GetParams
 
-            if (masterParams == null)
+            // Писатель сериализован с геттерами/счётчиком/сейвом (BUG-0386). Замок накрывает ровно
+            // {взять Parameters; мутации; Save}. NotifyParametersChanged вне: подписчик UI делает
+            // синхронный Dispatcher.Invoke — кольцо UI-ждёт-лок ↔ MCP-ждёт-UI. GetParams вне:
+            // он зовёт Parameters и пересобирает список из свежего бота внутри сейв-пути
+            lock (master.ParametersLock)
             {
-                throw new InvalidOperationException("No optimization robot selected or the robot has no parameters");
-            }
+                List<IIStrategyParameter> masterParams = master.ParametersCurrent;   // the live list the optimizer window works with (our patch), see GetParams
 
-            List<bool> parametersOn = master.ParametersOnCurrent;
-
-            foreach (JsonElement item in itemsElement.EnumerateArray())
-            {
-                if (!item.TryGetProperty("name", out JsonElement nameElement)
-                    || nameElement.ValueKind != JsonValueKind.String)
+                if (masterParams == null)
                 {
-                    throw new ArgumentException("Each parameter item must have a name");
+                    throw new InvalidOperationException("No optimization robot selected or the robot has no parameters");
                 }
 
-                string paramName = nameElement.GetString();
-                int index = -1;
+                List<bool> parametersOn = master.ParametersOnCurrent;
 
-                for (int i = 0; i < masterParams.Count; i++)
+                foreach (JsonElement item in itemsElement.EnumerateArray())
                 {
-                    if (masterParams[i].Name == paramName)
+                    if (!item.TryGetProperty("name", out JsonElement nameElement)
+                        || nameElement.ValueKind != JsonValueKind.String)
                     {
-                        index = i;
-                        break;
+                        throw new ArgumentException("Each parameter item must have a name");
+                    }
+
+                    string paramName = nameElement.GetString();
+                    int index = -1;
+
+                    for (int i = 0; i < masterParams.Count; i++)
+                    {
+                        if (masterParams[i].Name == paramName)
+                        {
+                            index = i;
+                            break;
+                        }
+                    }
+
+                    if (index < 0)
+                    {
+                        throw new ArgumentException($"Parameter '{paramName}' not found in robot '{master.StrategyName}'");
+                    }
+
+                    ApplyParamValue(masterParams[index], item);
+
+                    if (item.TryGetProperty("on", out JsonElement onElement)
+                        && (onElement.ValueKind == JsonValueKind.True || onElement.ValueKind == JsonValueKind.False))
+                    {
+                        parametersOn[index] = onElement.GetBoolean();
                     }
                 }
 
-                if (index < 0)
-                {
-                    throw new ArgumentException($"Parameter '{paramName}' not found in robot '{master.StrategyName}'");
-                }
-
-                ApplyParamValue(masterParams[index], item);
-
-                if (item.TryGetProperty("on", out JsonElement onElement)
-                    && (onElement.ValueKind == JsonValueKind.True || onElement.ValueKind == JsonValueKind.False))
-                {
-                    parametersOn[index] = onElement.GetBoolean();
-                }
+                master.SaveStandardParameters();
             }
 
-            master.SaveStandardParameters();
             master.NotifyParametersChanged();
 
             return GetParams();
@@ -1729,6 +2087,27 @@ namespace OsEngine.MCP.Modules
                     save[5] = newStep.ToString();
                 }
 
+                if (item.TryGetProperty("step_type", out JsonElement stepTypeElement)
+                    && stepTypeElement.ValueKind == JsonValueKind.String)
+                {
+                    string stepTypeStr = stepTypeElement.GetString();
+
+                    if (!TryParseSingleEnumName<StrategyParameterStepType>(stepTypeStr, true, out StrategyParameterStepType stepType))
+                    {
+                        // bug-0679 R4: число или список через запятую — новый различимый текст, неизвестное имя — старый
+                        string trimmedStepType = (stepTypeStr ?? string.Empty).Trim();
+
+                        if (trimmedStepType.Length > 0 && (!char.IsLetter(trimmedStepType[0]) || trimmedStepType.Contains(',')))
+                        {
+                            throw new ArgumentException($"Parameter 'step_type' must be a single StrategyParameterStepType value, got '{stepTypeStr}'");
+                        }
+
+                        throw new ArgumentException($"Parameter '{parameter.Name}': unknown step_type '{stepTypeStr}'. Expected: Absolute, Percent");
+                    }
+
+                    save[6] = stepType.ToString();
+                }
+
                 if (Convert.ToInt32(save[3]) > Convert.ToInt32(save[4]))
                 {
                     throw new ArgumentException($"Parameter '{parameter.Name}': start {save[3]} is greater than stop {save[4]}");
@@ -1779,6 +2158,27 @@ namespace OsEngine.MCP.Modules
                     && stepElement.TryGetDecimal(out decimal newStep))
                 {
                     save[5] = newStep.ToString();
+                }
+
+                if (item.TryGetProperty("step_type", out JsonElement stepTypeElement)
+                    && stepTypeElement.ValueKind == JsonValueKind.String)
+                {
+                    string stepTypeStr = stepTypeElement.GetString();
+
+                    if (!TryParseSingleEnumName<StrategyParameterStepType>(stepTypeStr, true, out StrategyParameterStepType stepType))
+                    {
+                        // bug-0679 R4: число или список через запятую — новый различимый текст, неизвестное имя — старый
+                        string trimmedStepType = (stepTypeStr ?? string.Empty).Trim();
+
+                        if (trimmedStepType.Length > 0 && (!char.IsLetter(trimmedStepType[0]) || trimmedStepType.Contains(',')))
+                        {
+                            throw new ArgumentException($"Parameter 'step_type' must be a single StrategyParameterStepType value, got '{stepTypeStr}'");
+                        }
+
+                        throw new ArgumentException($"Parameter '{parameter.Name}': unknown step_type '{stepTypeStr}'. Expected: Absolute, Percent");
+                    }
+
+                    save[6] = stepType.ToString();
                 }
 
                 if (save[3].ToDecimal() > save[4].ToDecimal())
@@ -1843,14 +2243,23 @@ namespace OsEngine.MCP.Modules
                 throw new InvalidOperationException("No optimization robot selected");
             }
 
-            List<IIStrategyParameter> standardParams = master.ParametersStandard;
+            // Пара getter+save под одним замком (BUG-0386). Полу-атомарно: зазор rebuild→save как
+            // структура остаётся (слить их — метод мастера, за скоупом), но после W1/W2 писателей
+            // вне замка не остаётся — коллизий в зазоре ноль, не хуже master
+            List<IIStrategyParameter> standardParams;
 
-            if (standardParams == null)
+            lock (master.ParametersLock)
             {
-                throw new InvalidOperationException($"Failed to load standard parameters for robot '{master.StrategyName}'");
+                standardParams = master.ParametersStandard;
+
+                if (standardParams == null)
+                {
+                    throw new InvalidOperationException($"Failed to load standard parameters for robot '{master.StrategyName}'");
+                }
+
+                master.SaveStandardParameters();
             }
 
-            master.SaveStandardParameters();
             master.NotifyParametersChanged();
 
             return GetParams();
@@ -1882,14 +2291,16 @@ namespace OsEngine.MCP.Modules
 
         private object SetThreads(JsonElement parameters)
         {
+            // FEATURE-0139 (AC9): единая граница OptimizerMaster.MaxThreadsCount и единый
+            // предикат; поведение «вне диапазона — ArgumentException» сохранено
             if (parameters.ValueKind != JsonValueKind.Object
                 || !parameters.TryGetProperty("threads_count", out JsonElement threadsElement)
                 || threadsElement.ValueKind != JsonValueKind.Number
                 || !threadsElement.TryGetInt32(out int threadsCount)
-                || threadsCount < 1
-                || threadsCount > 50)
+                || !OptimizerMaster.IsValidThreadsCount(threadsCount))
             {
-                throw new ArgumentException("threads_count is required and must be in range 1..50");
+                throw new ArgumentException(
+                    "threads_count is required and must be in range 1.." + OptimizerMaster.MaxThreadsCount);
             }
 
             OptimizerMaster master = GetMasterRequired();
@@ -2092,7 +2503,7 @@ namespace OsEngine.MCP.Modules
             if (parameters.ValueKind == JsonValueKind.Object
                 && parameters.TryGetProperty("sort_type", out JsonElement sortElement)
                 && sortElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<SortBotsType>(sortElement.GetString(), true, out SortBotsType parsedSort))
+                && TryParseSingleEnumName<SortBotsType>(sortElement.GetString(), true, out SortBotsType parsedSort))
             {
                 sortType = parsedSort;
             }
@@ -2182,7 +2593,8 @@ namespace OsEngine.MCP.Modules
                 pay_off_ratio = report.PayOffRatio,
                 recovery = report.Recovery,
                 sharp_ratio = report.SharpRatio,
-                average_time_in_position = report.AverageTimeInPosition
+                average_time_in_position = report.AverageTimeInPosition,
+                capital_utilization_percent = report.CapitalUtilizationPercent
             };
         }
 
@@ -2271,6 +2683,254 @@ namespace OsEngine.MCP.Modules
             return GetReport(parameters);
         }
 
+        private object SaveReportDb()
+        {
+            OptimizerMaster master = GetMasterRequired();
+            List<OptimizerFazeReport> reports = master._optimizerExecutor.ReportsToFazes;
+
+            if (reports == null || reports.Count == 0)
+            {
+                throw new InvalidOperationException("No optimization results to save");
+            }
+
+            OptimizerDataStorage storage = master.Storage;
+
+            string dataSet = string.Empty;
+
+            if (storage.ActiveSet != null && storage.ActiveSet.StartsWith(@"Data\Set_"))
+            {
+                dataSet = storage.ActiveSet.Substring(@"Data\Set_".Length);
+            }
+
+            string timeframe = string.Empty;
+
+            if (storage.SecuritiesTester != null && storage.SecuritiesTester.Count > 0)
+            {
+                timeframe = storage.SecuritiesTester[0].TimeFrame.ToString();
+            }
+
+            OptimizerReportDb db = new OptimizerReportDb();
+
+            long runId = db.Save(
+                reports,
+                master.StrategyName,
+                dataSet,
+                timeframe,
+                master.TimeStart.ToString("O", CultureInfo.InvariantCulture),
+                master.TimeEnd.ToString("O", CultureInfo.InvariantCulture),
+                master.IterationCount,
+                master.ThreadsCount,
+                _lastFinishedPartial);
+
+            int reportsCount = 0;
+
+            for (int i = 0; i < reports.Count; i++)
+            {
+                reportsCount += reports[i].Reports.Count;
+            }
+
+            return new
+            {
+                saved = true,
+                run_id = runId,
+                fazes_count = reports.Count,
+                reports_count = reportsCount
+            };
+        }
+
+        private object ListReportDb(JsonElement parameters)
+        {
+            GetMasterRequired();
+
+            string robot = null;
+            string dateFrom = null;
+            string dateTo = null;
+
+            if (parameters.ValueKind == JsonValueKind.Object)
+            {
+                if (parameters.TryGetProperty("robot", out JsonElement robotElement)
+                    && robotElement.ValueKind == JsonValueKind.String)
+                {
+                    robot = robotElement.GetString();
+                }
+
+                if (parameters.TryGetProperty("date_from", out JsonElement dateFromElement)
+                    && dateFromElement.ValueKind == JsonValueKind.String)
+                {
+                    dateFrom = dateFromElement.GetString();
+                }
+
+                if (parameters.TryGetProperty("date_to", out JsonElement dateToElement)
+                    && dateToElement.ValueKind == JsonValueKind.String)
+                {
+                    dateTo = dateToElement.GetString();
+                }
+            }
+
+            OptimizerReportDb db = new OptimizerReportDb();
+            List<OptimizerRunMeta> runs = db.List(robot, dateFrom, dateTo);
+
+            List<object> items = new List<object>();
+
+            for (int i = 0; i < runs.Count; i++)
+            {
+                OptimizerRunMeta meta = runs[i];
+
+                items.Add(new
+                {
+                    run_id = meta.RunId,
+                    saved_at = meta.SavedAt,
+                    robot = meta.Robot,
+                    data_set = meta.DataSet,
+                    timeframe = meta.Timeframe,
+                    date_from = meta.DateFrom,
+                    date_to = meta.DateTo,
+                    iteration_count = meta.IterationCount,
+                    threads = meta.Threads,
+                    is_partial = meta.IsPartial,
+                    fazes_count = meta.FazesCount,
+                    reports_count = meta.ReportsCount
+                });
+            }
+
+            return new { runs = items, count = items.Count };
+        }
+
+        private object LoadReportDb(JsonElement parameters)
+        {
+            long runId = GetRunId(parameters);
+
+            OptimizerReportDb db = new OptimizerReportDb();
+            List<OptimizerFazeReport> reports = db.Load(runId);
+
+            if (reports == null || reports.Count == 0)
+            {
+                throw new InvalidOperationException($"Optimization run {runId} not found in database");
+            }
+
+            OptimizerMaster master = GetMasterRequired();
+            master._optimizerExecutor.ReportsToFazes = reports;
+
+            return GetReport(parameters);
+        }
+
+        private object DeleteReportDb(JsonElement parameters)
+        {
+            long runId = GetRunId(parameters);
+
+            OptimizerReportDb db = new OptimizerReportDb();
+            db.Delete(runId);
+
+            return new { deleted = true, run_id = runId };
+        }
+
+        private object QueryReportDb(JsonElement parameters)
+        {
+            long runId = GetRunId(parameters);
+
+            string sortBy = null;
+            string order = "desc";
+            string fazeType = null;
+            int limit = 0;
+
+            if (parameters.ValueKind == JsonValueKind.Object)
+            {
+                if (parameters.TryGetProperty("sort_by", out JsonElement sortByElement)
+                    && sortByElement.ValueKind == JsonValueKind.String)
+                {
+                    sortBy = sortByElement.GetString();
+                }
+
+                if (parameters.TryGetProperty("order", out JsonElement orderElement)
+                    && orderElement.ValueKind == JsonValueKind.String)
+                {
+                    order = orderElement.GetString();
+                }
+
+                if (parameters.TryGetProperty("faze_type", out JsonElement fazeTypeElement)
+                    && fazeTypeElement.ValueKind == JsonValueKind.String)
+                {
+                    fazeType = fazeTypeElement.GetString();
+                }
+
+                if (parameters.TryGetProperty("limit", out JsonElement limitElement)
+                    && limitElement.ValueKind == JsonValueKind.Number)
+                {
+                    limit = limitElement.GetInt32();
+                }
+            }
+
+            OptimizerReportDb db = new OptimizerReportDb();
+            List<OptimizerReportRow> rows = db.Query(runId, sortBy, order, fazeType, limit);
+            OptimizerRunMeta meta = db.GetRunMeta(runId);
+
+            List<object> items = new List<object>();
+
+            for (int i = 0; i < rows.Count; i++)
+            {
+                OptimizerReportRow row = rows[i];
+
+                items.Add(new
+                {
+                    bot_name = row.BotName,
+                    faze_type = row.FazeType,
+                    faze_index = row.FazeIndex,
+                    positions_count = row.PositionsCount,
+                    profit_position_percent = row.ProfitPositionPercent,
+                    total_profit = row.TotalProfit,
+                    total_profit_percent = row.TotalProfitPercent,
+                    max_draw_down = row.MaxDrawDown,
+                    average_profit = row.AverageProfit,
+                    average_profit_percent_one_contract = row.AverageProfitPercentOneContract,
+                    profit_factor = row.ProfitFactor,
+                    pay_off_ratio = row.PayOffRatio,
+                    recovery = row.Recovery,
+                    sharp_ratio = row.SharpRatio,
+                    average_time_in_position = row.AverageTimeInPosition,
+                    capital_utilization_percent = row.CapitalUtilizationPercent
+                });
+            }
+
+            return new
+            {
+                run_id = runId,
+                fazes_count = meta == null ? 0 : meta.FazesCount,
+                reports_count = meta == null ? 0 : meta.ReportsCount,
+                returned = rows.Count,
+                reports = items
+            };
+        }
+
+        private object CleanupReportDb(JsonElement parameters)
+        {
+            if (parameters.ValueKind != JsonValueKind.Object
+                || !parameters.TryGetProperty("before_date", out JsonElement beforeElement)
+                || beforeElement.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(beforeElement.GetString()))
+            {
+                throw new ArgumentException("before_date is required and must be a non-empty string");
+            }
+
+            string beforeDate = beforeElement.GetString();
+
+            OptimizerReportDb db = new OptimizerReportDb();
+            int deleted = db.Cleanup(beforeDate);
+
+            return new { cleaned = deleted };
+        }
+
+        private long GetRunId(JsonElement parameters)
+        {
+            if (parameters.ValueKind != JsonValueKind.Object
+                || !parameters.TryGetProperty("run_id", out JsonElement runIdElement)
+                || runIdElement.ValueKind != JsonValueKind.Number)
+            {
+                throw new ArgumentException("run_id is required and must be an integer");
+            }
+
+            return runIdElement.GetInt64();
+        }
+
         #endregion
 
         #region Private methods
@@ -2284,6 +2944,28 @@ namespace OsEngine.MCP.Modules
             }
 
             return OptimizerMaster.Master;
+        }
+
+        private void EnsureOptimizationIdle(string toolName)
+        {
+            OptimizerMaster master = GetMasterRequired();
+
+            // _optimizerExecutor is non-null in production (assigned in OptimizerMaster ctor before Master publication); guard only serves headless harness without executor seed
+            if (master._optimizerExecutor != null && master._optimizerExecutor.IsRunning)
+            {
+                throw new InvalidOperationException(
+                    toolName + " must not be called while the optimization is running");
+            }
+        }
+
+        // The re-check inside the dispatcher action rejects a run that started between the entry gate and the rebuild
+        private void RebuildFazesOnUiThread(string toolName, OptimizerMaster master)
+        {
+            UiRebuildDispatcher(() =>
+            {
+                EnsureOptimizationIdle(toolName);
+                master.ReloadFazes();
+            });
         }
 
         private void SendLog(string message, LogMessageType type)

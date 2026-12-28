@@ -27,11 +27,24 @@ final class AlertCenter {
     private static final Map<String, Thread> streams = new HashMap<>();
     private static final Map<String, String> states = new HashMap<>();
     private static final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
+    /** Per terminal: robots running in the emulator; their alerts are tests and are not shown (as in the n8n supervisor). */
+    private static final Map<String, java.util.Set<String>> emulatorBots = new HashMap<>();
 
     private AlertCenter() { }
 
     static void addListener(Listener listener) { listeners.addIfAbsent(listener); }
     static void removeListener(Listener listener) { listeners.remove(listener); }
+
+    static synchronized void setEmulatorBots(String terminal, java.util.Set<String> names) {
+        emulatorBots.put(terminal, names);
+    }
+
+    /** Test alerts: from a robot in the emulator or about a TestPaper security. */
+    private static synchronized boolean isTest(String terminal, String bot, String message) {
+        java.util.Set<String> names = emulatorBots.get(terminal);
+        if (names != null && names.contains(OpenPositionCount.parentBot(bot))) return true;
+        return OpenPositionCount.isTestSecurity(message);
+    }
 
     static synchronized List<Alert> snapshot() { return new ArrayList<>(alerts); }
 
@@ -98,8 +111,10 @@ final class AlertCenter {
                 if (key.equalsIgnoreCase("payload")) payload = root.optJSONObject(key);
             }
             if (payload == null) payload = root;
-            add(new Alert(payload.optString("time"), payload.optString("bot_name", "VPS"),
-                payload.optString("message"), terminal));
+            String bot = payload.optString("bot_name", "VPS");
+            String message = payload.optString("message");
+            if (isTest(terminal, bot, message)) return;
+            add(new Alert(payload.optString("time"), bot, message, terminal));
         } catch (Exception ignored) { }
     }
 

@@ -74,7 +74,7 @@ public final class MainActivity extends Activity {
         connect = findViewById(R.id.connect_button);
         profile = new ProfileStore(this);
         String requested = getIntent().getStringExtra(EXTRA_VPS);
-        if (requested != null && profile.ids().contains(requested)) vpsId = requested;
+        vpsId = requested != null && profile.ids().contains(requested) ? requested : profile.ids().get(0);
 
         vpsName.setText(storedName());
         host.setText(profile.host(vpsId));
@@ -120,7 +120,7 @@ public final class MainActivity extends Activity {
         } else if (savedKey != null) status.setText(R.string.status_key_ready);
 
         // the other VPS that are set to auto-connect come up quietly behind the first one (no screen of their own)
-        if (lostMessage == null && TerminalKey.FIRST_VPS.equals(vpsId)) connectOthersQuietly();
+        if (lostMessage == null && profile.ids().get(0).equals(vpsId)) connectOthersQuietly();
     }
 
     private String storedName() {

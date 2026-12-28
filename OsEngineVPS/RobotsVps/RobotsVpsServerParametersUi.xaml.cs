@@ -33,6 +33,11 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         private bool _saveInFlight;
         private readonly SemaphoreSlim _remoteSettingsSaveLock = new SemaphoreSlim(1, 1);
 
+        // параметр сохранён, пока коннектор был подключён: ядро только пишет его в файл, а ключи и адреса
+        // читаются при подключении - до переподключения коннектор работает со старыми (разбор Aster 21.10.2026)
+        private bool _reconnectPending;
+        private bool _closeConfirmed;
+
         public RobotsVpsServerParametersUi(RemoteMcpClient client, string serverType, int serverNumber, string serverName)
         {
             InitializeComponent();
@@ -54,7 +59,17 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             ButtonAbort.Click += ButtonAbort_Click;
             TabControlSettings.SelectionChanged += TabControlSettings_SelectionChanged;
             Loaded += Window_Loaded;
+            Closing += Window_Closing;
             Closed += Window_Closed;
+        }
+
+        private async void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (_closeConfirmed || !_reconnectPending) return;
+            e.Cancel = true;
+            await OfferReconnectAsync();
+            _closeConfirmed = true;
+            Close();
         }
 
         private void Window_Loaded(object sender, RoutedEventArgs e)
@@ -67,6 +82,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
         private void Window_Closed(object sender, EventArgs e)
         {
+            Closing -= Window_Closing;
             ButtonConnect.Click -= ButtonConnect_Click;
             ButtonAbort.Click -= ButtonAbort_Click;
             TabControlSettings.SelectionChanged -= TabControlSettings_SelectionChanged;
@@ -321,6 +337,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 });
                 parameter.Value = JsonSerializer.SerializeToElement(value);
                 if (parameter.IsSecret) parameter.MaskedValue = text;
+                if (await IsConnectedAsync()) _reconnectPending = true;
             }
             catch (Exception ex)
             {
@@ -507,6 +524,23 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                     return;
                 }
                 if (number < 0) return;
+                if (_reconnectPending)
+                {
+                    if (number != _serverNumber)
+                    {   // уходим к другому подключению - предложить применить изменения текущего
+                        await OfferReconnectAsync();
+                        _reconnectPending = false;
+                    }
+                    else if (e.ColumnIndex == 4)
+                    {
+                        await OfferReconnectAsync();
+                        return;
+                    }
+                    else if (e.ColumnIndex == 5)
+                    {
+                        _reconnectPending = false;
+                    }
+                }
                 _serverNumber = number;
                 _serverName = _connectionsGrid.Rows[e.RowIndex].Cells[0].Value?.ToString() ?? _serverType;
                 LabelCurrentConnectionName.Content = OsLocalization.Market.Label164 + " " + _serverName;
@@ -541,6 +575,12 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         {
             try
             {
+                // «Подключить» у подключённого коннектора ничего не делает - новые параметры не применились бы
+                if (_reconnectPending && await IsConnectedAsync())
+                {
+                    await OfferReconnectAsync();
+                    return;
+                }
                 await _client.CallToolAsync("server_instance_connect", new { type = _serverType, number = _serverNumber });
                 await RefreshStatusAsync();
                 await RefreshConnectionsAsync();
@@ -553,10 +593,62 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             try
             {
                 await _client.CallToolAsync("server_instance_disconnect", new { type = _serverType, number = _serverNumber });
+                _reconnectPending = false; // после отключения следующее подключение прочитает новые параметры
                 await RefreshStatusAsync();
                 await RefreshConnectionsAsync();
             }
             catch (Exception ex) { ShowError("Could not disconnect the VPS server: " + ex.Message); }
+        }
+
+        private async System.Threading.Tasks.Task<bool> IsConnectedAsync()
+        {
+            try
+            {
+                JsonElement status = await _client.CallToolAsync("server_instance_get_status", new { type = _serverType, number = _serverNumber });
+                return string.Equals(GetString(status, "status"), "Connect", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private async System.Threading.Tasks.Task OfferReconnectAsync()
+        {
+            if (!await IsConnectedAsync())
+            {
+                _reconnectPending = false;
+                return;
+            }
+
+            MessageBoxResult answer = System.Windows.MessageBox.Show(
+                "Параметры коннектора " + _serverName + " изменены, пока он подключён.\n" +
+                "Ключи, адреса и другие параметры подключения применятся только после переподключения - " +
+                "до этого коннектор работает со старыми.\n\nПереподключить сейчас (отключить и подключить)?",
+                Title, MessageBoxButton.YesNo, MessageBoxImage.Question);
+
+            if (answer != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            try
+            {
+                await _client.CallToolAsync("server_instance_disconnect", new { type = _serverType, number = _serverNumber });
+
+                // отключение идёт не мгновенно: «Подключить» у ещё подключённого коннектора ничего не сделает
+                for (int i = 0; i < 30 && await IsConnectedAsync(); i++)
+                {
+                    await System.Threading.Tasks.Task.Delay(500);
+                }
+
+                await _client.CallToolAsync("server_instance_connect", new { type = _serverType, number = _serverNumber });
+                _reconnectPending = false;
+            }
+            catch (Exception ex) { ShowError("Could not reconnect the VPS server: " + ex.Message); }
+
+            await RefreshStatusAsync();
+            await RefreshConnectionsAsync();
         }
 
         private async void TabControlSettings_SelectionChanged(object sender, SelectionChangedEventArgs e)

@@ -21,31 +21,39 @@ namespace OsEngine.OsData
 
         private static List<OsDataSetPainter> _painters = new List<OsDataSetPainter>();
 
-        private static string _locker = "painterAreaLocker";
+        private static readonly object _locker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         private static Thread _worker;
 
         private static void AddPainterInArray(OsDataSetPainter painter)
         {
-            _painters.Add(painter);
-
-            if (_worker == null)
+            lock (_locker)
             {
-                _worker = new Thread(PainterThreadArea);
-                _worker.Start();
+                _painters.Add(painter);
+
+                if (_worker == null)
+                {
+                    _worker = new Thread(PainterThreadArea);
+                    // OsEngine lives in libraries/hosts and headless harnesses too, a foreground
+                    // while(true) worker would block process exit (convention OsDataMaster.cs:610).
+                    _worker.IsBackground = true;
+                    _worker.Start();
+                }
             }
         }
 
         private static void DeletePainterFromArray(OsDataSetPainter painter)
         {
-            for (int i = 0; i < _painters.Count; i++)
+            lock (_locker)
             {
-                if (_painters[i].UID == painter.UID)
+                for (int i = 0; i < _painters.Count; i++)
                 {
-                    _painters.RemoveAt(i);
-                    break;
+                    if (_painters[i].UID == painter.UID)
+                    {
+                        _painters.RemoveAt(i);
+                        break;
+                    }
                 }
-
             }
         }
 
@@ -57,22 +65,33 @@ namespace OsEngine.OsData
 
                 try
                 {
+                    OsDataSetPainter[] snapshot;
+
                     lock (_locker)
                     {
-                        for (int i = 0; i < _painters.Count; i++)
+                        snapshot = _painters.ToArray();
+                    }
+
+                    // TryUpdateInterface marshals synchronously to UI (Dispatcher/Control.Invoke).
+                    // Paint strictly outside _locker: under the lock a stalled UI thread would
+                    // freeze the whole paint area and deadlock the mutators above (bug-0336).
+                    for (int i = 0; i < snapshot.Length; i++)
+                    {
+                        try
                         {
-                            _painters[i].TryUpdateInterface();
+                            snapshot[i].TryUpdateInterface();
+                        }
+                        catch (Exception ex)
+                        {
+                            Market.ServerMaster.SendNewLogMessage(ex.ToString(), LogMessageType.Error);
                         }
                     }
                 }
                 catch(Exception ex)
                 {
-                    if(_painters != null &&
-                        _painters.Count > 0)
-                    {
-                        _painters[0].SendNewLogMessage(ex.ToString(),LogMessageType.Error);
-                    }
-
+                    // Static channel only: the old _painters indexing here was unsynchronised
+                    // and could throw inside catch, killing the process (bug-0336).
+                    Market.ServerMaster.SendNewLogMessage(ex.ToString(), LogMessageType.Error);
                     Thread.Sleep(5000);
                 }
             }
@@ -436,13 +455,42 @@ namespace OsEngine.OsData
                 }
                 else if (columnIndex == 9)
                 {
-                    // copying
+                    // copying on the manage row, own date window editor on a security prime row
                     if (isRowWithManageButtons && _set.SecuritiesLoad.Count > 0)
                     {
                         SetDuplicationUi ui = new SetDuplicationUi(_set);
                         ui.Show();
 
                         RePaintInterface();
+                        return;
+                    }
+                    else if (_dataGrid.SelectedCells[0] is DataGridViewButtonCell
+                        && _dataGrid.Rows[rowIndex].Cells[1].Value != null
+                        && _dataGrid.Rows[rowIndex].Cells[1].Value.ToString() != "")
+                    {
+                        // SecuritiesLoad is keyed by SecId, names may repeat. The prime row
+                        // carries its 1-based row number in cell0, the same key that
+                        // ChangeCollapsedStateBySecurity uses for this grid
+                        int rowNumber;
+
+                        try
+                        {
+                            rowNumber = Convert.ToInt32(_dataGrid.Rows[rowIndex].Cells[0].Value.ToString());
+                        }
+                        catch
+                        {
+                            return;
+                        }
+
+                        if (rowNumber > 0
+                            && rowNumber <= _set.SecuritiesLoad.Count)
+                        {
+                            SecurityTimeWindowUi dateWindowUi = new SecurityTimeWindowUi(_set, _set.SecuritiesLoad[rowNumber - 1]);
+                            dateWindowUi.ShowDialog();
+
+                            RePaintInterface();
+                        }
+
                         return;
                     }
                 }
@@ -1090,10 +1138,10 @@ colum12.HeaderText = "Delete";
             row.Cells[3].Value = SecToLoad.SecExchange;
 
             row.Cells.Add(new DataGridViewTextBoxCell()); // Start
-            //row.Cells[4].Value = SecToLoad.SettingsToLoadSecurities.TimeStart.Date.ToString("dd.MM.yyyy");
+            row.Cells[4].Value = SecToLoad.SettingsToLoadSecurities.TimeStart.Date.ToString(OsLocalization.ShortDateFormatString);
 
             row.Cells.Add(new DataGridViewTextBoxCell()); // End
-            //row.Cells[5].Value = SecToLoad.SettingsToLoadSecurities.TimeEnd.Date.ToString("dd.MM.yyyy");
+            row.Cells[5].Value = SecToLoad.SettingsToLoadSecurities.TimeEnd.Date.ToString(OsLocalization.ShortDateFormatString);
 
             row.Cells.Add(new DataGridViewTextBoxCell()); // TF
             row.Cells[6].Value = "";
@@ -1104,8 +1152,8 @@ colum12.HeaderText = "Delete";
             row.Cells.Add(new DataGridViewTextBoxCell()); //"% Load";
             row.Cells[8].Value = "";
 
-            row.Cells.Add(new DataGridViewTextBoxCell()); //"% Load";
-            row.Cells[9].Value = "";
+            row.Cells.Add(new DataGridViewButtonCell()); //"Dates"
+            row.Cells[9].Value = OsLocalization.Data.Label105;
 
             row.Cells.Add(new DataGridViewButtonCell()); //"Chart";
 
@@ -1125,6 +1173,9 @@ colum12.HeaderText = "Delete";
             {
                 row.Cells[i].Style.BackColor = Themes.ThemeManager.GetColorWinForms("GridRowAltColor");
             }
+
+            row.Cells[9].Style.ForeColor = Themes.ThemeManager.GetColorWinForms("GridSelectionForeColor");
+            row.Cells[9].Style.BackColor = Themes.ThemeManager.GetColorWinForms("GridButtonBackColor");
 
             return row;
         }
@@ -1146,7 +1197,7 @@ colum12.HeaderText = "Delete";
             }
             else
             {
-                System.Windows.MessageBox.Show(message);
+                Market.ServerMaster.SendNewLogMessage(message, type);
             }
         }
 

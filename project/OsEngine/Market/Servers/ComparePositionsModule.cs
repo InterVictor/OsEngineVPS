@@ -12,6 +12,7 @@ using System.Threading;
 using OsEngine.Entity;
 using System.IO;
 using OsEngine.OsTrader.Panels.Tab.Internal;
+using OsEngine.OsTrader.Panels.Tab;
 using OsEngine.Alerts;
 
 namespace OsEngine.Market.Servers
@@ -54,6 +55,29 @@ namespace OsEngine.Market.Servers
 
         public int TimeDelaySeconds = 20;
 
+        /// <summary>
+        /// align robots accounting to the exchange when the exchange position became smaller
+        /// (e.g. a vault investor's redemption closed part of the positions). No orders are sent
+        /// </summary>
+        public bool AlignRobotsToPortfolio
+        {
+            get
+            {
+                return _alignRobotsToPortfolio;
+            }
+            set
+            {
+                if (_alignRobotsToPortfolio == value)
+                {
+                    return;
+                }
+
+                _alignRobotsToPortfolio = value;
+                Save();
+            }
+        }
+        private bool _alignRobotsToPortfolio;
+
         public List<string> PortfoliosToWatch = new List<string>();
 
         public void Save()
@@ -62,7 +86,7 @@ namespace OsEngine.Market.Servers
             {
                 using (StreamWriter writer = new StreamWriter(@"Engine\" + Server.ServerNameUnique + @"CompareModule.txt", false))
                 {
-                    writer.WriteLine(_verificationPeriod + "#" + TimeDelaySeconds);
+                    writer.WriteLine(_verificationPeriod + "#" + TimeDelaySeconds + "#" + _alignRobotsToPortfolio);
 
                     for (int i = 0; i < PortfoliosToWatch.Count; i++)
                     {
@@ -96,6 +120,11 @@ namespace OsEngine.Market.Servers
                         && string.IsNullOrEmpty(firstSaveStr[1]) == false)
                     {
                         TimeDelaySeconds = Convert.ToInt32(firstSaveStr[1]);
+                    }
+
+                    if (firstSaveStr.Length > 2)
+                    {
+                        bool.TryParse(firstSaveStr[2], out _alignRobotsToPortfolio);
                     }
 
                     while (reader.EndOfStream == false)
@@ -212,6 +241,11 @@ namespace OsEngine.Market.Servers
                                     if (haveError)
                                     {
                                         haveErrorInSomePortfolio = true;
+
+                                        if (_alignRobotsToPortfolio)
+                                        {
+                                            AlignRobotsInPortfolio(portfolios[i]);
+                                        }
                                     }
                                 }
                             }
@@ -724,19 +758,95 @@ namespace OsEngine.Market.Servers
         private readonly PositionCreator _dealCreator = new PositionCreator();
 
         /// <summary>
-        /// signed volume to trade to align the portfolio to robots accounting
+        /// market orders that align the portfolio to robots accounting.
+        /// The exchange in hedge mode (long / short are separate rows, there is no net row) is compared by sides,
+        /// like the status in CompareSecurity; otherwise by the net position
         /// </summary>
-        public decimal GetDifferenceToSync(ComparePositionsSecurity security)
+        public List<ComparePositionsSyncOrder> GetSyncOrders(ComparePositionsSecurity security)
         {
-            return security.RobotsCommon - security.PortfolioCommon;
+            List<ComparePositionsSyncOrder> result = new List<ComparePositionsSyncOrder>();
+
+            Security sec = Server.GetSecurityForName(security.Security, string.Empty);
+            int decimals = sec != null ? sec.DecimalsVolume : 8;
+
+            if (security.PortfolioLong != 0 || security.PortfolioShort != 0)
+            {
+                decimal longDiff = Math.Round(security.RobotsLong - security.PortfolioLong, decimals);
+                decimal shortDiff = Math.Round(Math.Abs(security.RobotsShort) - Math.Abs(security.PortfolioShort), decimals);
+
+                if (longDiff > 0)
+                {
+                    result.Add(new ComparePositionsSyncOrder(Side.Buy, longDiff, OrderPositionConditionType.Open));
+                }
+                else if (longDiff < 0)
+                {
+                    result.Add(new ComparePositionsSyncOrder(Side.Sell, -longDiff, OrderPositionConditionType.Close));
+                }
+
+                if (shortDiff > 0)
+                {
+                    result.Add(new ComparePositionsSyncOrder(Side.Sell, shortDiff, OrderPositionConditionType.Open));
+                }
+                else if (shortDiff < 0)
+                {
+                    result.Add(new ComparePositionsSyncOrder(Side.Buy, -shortDiff, OrderPositionConditionType.Close));
+                }
+
+                return result;
+            }
+
+            decimal difference = Math.Round(security.RobotsCommon - security.PortfolioCommon, decimals);
+
+            if (difference != 0)
+            {
+                result.Add(new ComparePositionsSyncOrder(
+                    difference > 0 ? Side.Buy : Side.Sell,
+                    Math.Abs(difference),
+                    GetConditionType(difference, security.PortfolioCommon)));
+            }
+
+            return result;
         }
 
         /// <summary>
-        /// order condition type for the synchronization order (open or close)
+        /// leaves only the orders that reduce the exchange position, each not larger than the exchange volume of that side
+        /// (a net order that would flip the position is cut to the exchange volume)
         /// </summary>
-        public OrderPositionConditionType GetConditionTypeToSync(ComparePositionsSecurity security)
+        private List<ComparePositionsSyncOrder> LimitToClosing(List<ComparePositionsSyncOrder> orders, ComparePositionsSecurity security)
         {
-            return GetConditionType(security.RobotsCommon - security.PortfolioCommon, security.PortfolioCommon);
+            List<ComparePositionsSyncOrder> result = new List<ComparePositionsSyncOrder>();
+            bool hedge = security.PortfolioLong != 0 || security.PortfolioShort != 0;
+
+            for (int i = 0; i < orders.Count; i++)
+            {
+                ComparePositionsSyncOrder order = orders[i];
+
+                if (order.Condition != OrderPositionConditionType.Close)
+                {
+                    continue;
+                }
+
+                decimal exchangeVolume;
+
+                if (hedge)
+                {
+                    // Sell Close reduces the long, Buy Close reduces the short
+                    exchangeVolume = order.Side == Side.Sell ? Math.Abs(security.PortfolioLong) : Math.Abs(security.PortfolioShort);
+                }
+                else
+                {
+                    exchangeVolume = Math.Abs(security.PortfolioCommon);
+                }
+
+                decimal volume = Math.Min(order.Volume, exchangeVolume);
+
+                if (volume > 0)
+                {
+                    result.Add(new ComparePositionsSyncOrder(order.Side, volume, order.Condition));
+                }
+            }
+
+            return result;
         }
 
         public List<ComparePositionsSecurity> GetOutOfSyncSecurities(string portfolioName)
@@ -772,7 +882,11 @@ namespace OsEngine.Market.Servers
             return sentCount;
         }
 
-        public bool SynchronizeSecurity(string portfolioName, string securityName)
+        /// <param name="closeOnly">
+        /// only orders that reduce the exchange position (Condition Close) and never more than the exchange has;
+        /// missing positions are not opened. Used by the automatic alignment
+        /// </param>
+        public bool SynchronizeSecurity(string portfolioName, string securityName, bool closeOnly = false)
         {
             List<ComparePositionsSecurity> securities = GetSecuritiesToPortfolio(portfolioName);
 
@@ -780,7 +894,7 @@ namespace OsEngine.Market.Servers
             {
                 if (securities[i].Security == securityName)
                 {
-                    return SendSynchronizationOrder(portfolioName, securities[i]);
+                    return SendSynchronizationOrder(portfolioName, securities[i], closeOnly);
                 }
             }
 
@@ -788,7 +902,7 @@ namespace OsEngine.Market.Servers
             return false;
         }
 
-        private bool SendSynchronizationOrder(string portfolioName, ComparePositionsSecurity security)
+        private bool SendSynchronizationOrder(string portfolioName, ComparePositionsSecurity security, bool closeOnly = false)
         {
             try
             {
@@ -796,13 +910,6 @@ namespace OsEngine.Market.Servers
                 {
                     SendLogMessage("Synchronization canceled. Server is not connected.", LogMessageType.Error);
                     return false;
-                }
-
-                decimal difference = security.RobotsCommon - security.PortfolioCommon;
-
-                if (difference == 0)
-                {
-                    return true;
                 }
 
                 Security sec = Server.GetSecurityForName(security.Security, string.Empty);
@@ -813,33 +920,40 @@ namespace OsEngine.Market.Servers
                     return false;
                 }
 
-                decimal volumeToTrade = Math.Round(difference, sec.DecimalsVolume);
+                List<ComparePositionsSyncOrder> syncOrders = GetSyncOrders(security);
 
-                if (volumeToTrade == 0)
+                if (closeOnly)
                 {
-                    SendLogMessage("Synchronization skipped. Trade volume is zero after rounding. Security " + security.Security, LogMessageType.System);
+                    syncOrders = LimitToClosing(syncOrders, security);
+                }
+
+                if (syncOrders.Count == 0)
+                {
+                    SendLogMessage("Synchronization skipped. Nothing to trade after rounding. Security " + security.Security, LogMessageType.System);
                     return false;
                 }
 
-                OrderPositionConditionType conditionType = GetConditionType(volumeToTrade, security.PortfolioCommon);
-                Side direction = volumeToTrade > 0 ? Side.Buy : Side.Sell;
-                decimal absVolume = Math.Abs(volumeToTrade);
+                for (int i = 0; i < syncOrders.Count; i++)
+                {
+                    ComparePositionsSyncOrder syncOrder = syncOrders[i];
 
-                Order order = _dealCreator.CreateOrder(
-                    sec, direction, 0, absVolume,
-                    OrderPriceType.Market, TimeSpan.FromSeconds(60),
-                    StartProgram.IsOsTrader, conditionType,
-                    OrderTypeTime.GTC, Server.ServerNameUnique, false, 0);
+                    Order order = _dealCreator.CreateOrder(
+                        sec, syncOrder.Side, 0, syncOrder.Volume,
+                        OrderPriceType.Market, TimeSpan.FromSeconds(60),
+                        StartProgram.IsOsTrader, syncOrder.Condition,
+                        OrderTypeTime.GTC, Server.ServerNameUnique, false, 0);
 
-                order.PortfolioNumber = portfolioName;
+                    order.PortfolioNumber = portfolioName;
 
-                Server.ExecuteOrder(order);
+                    Server.ExecuteOrder(order);
 
-                SendLogMessage(
-                    "Synchronization order sent. Security " + security.Security +
-                    ", direction " + direction + ", volume " + absVolume +
-                    ", robots " + security.RobotsCommon + ", portfolio " + security.PortfolioCommon,
-                    LogMessageType.System);
+                    SendLogMessage(
+                        "Synchronization order sent. Security " + security.Security +
+                        ", direction " + syncOrder.Side + ", " + syncOrder.Condition + ", volume " + syncOrder.Volume +
+                        ", robots long " + security.RobotsLong + " short " + security.RobotsShort + " common " + security.RobotsCommon +
+                        ", portfolio long " + security.PortfolioLong + " short " + security.PortfolioShort + " common " + security.PortfolioCommon,
+                        LogMessageType.System);
+                }
 
                 return true;
             }
@@ -882,6 +996,357 @@ namespace OsEngine.Market.Servers
 
         #endregion
 
+        #region Align robots to the exchange
+
+        // Обратное направление к синхронизации выше: учёт роботов приводится к бирже, ордера не отправляются.
+        // Нужно, когда позицию на бирже уменьшил не робот: например, вывод вкладчика из хранилища (vault) Aster
+        // с Auto Close on Redeem закрывает долю всех позиций. Уменьшаем только в сторону биржи и только при
+        // той же стороне: если на бирже больше или позиция обратная - это не вывод, а сбой, его оставляем на человека.
+
+        private void AlignRobotsInPortfolio(ComparePositionsPortfolio portfolio)
+        {
+            // защита от пустого портфеля (сбой запроса, переподключение): на бирже нет ни одной позиции,
+            // а у роботов позиции по нескольким бумагам - не «закрываем» всё, а зовём человека
+            int robotsSecurities = 0;
+            bool exchangeHasAny = false;
+
+            for (int i = 0; i < portfolio.CompareSecurities.Count; i++)
+            {
+                ComparePositionsSecurity s = portfolio.CompareSecurities[i];
+
+                if (s.RobotsLong != 0 || s.RobotsShort != 0)
+                {
+                    robotsSecurities++;
+                }
+
+                if (s.PortfolioLong != 0 || s.PortfolioShort != 0 || s.PortfolioCommon != 0)
+                {
+                    exchangeHasAny = true;
+                }
+            }
+
+            if (exchangeHasAny == false && robotsSecurities > 1)
+            {
+                string message = Server.ServerNameUnique + ". Align skipped: the exchange shows no positions at all, robots hold " +
+                    robotsSecurities + " securities. Check the portfolio manually";
+                SendLogMessage(message, LogMessageType.Error);
+                AlertMessageManager.ThrowAlert(null, "ComparePositions", message);
+                return;
+            }
+
+            for (int i = 0; i < portfolio.CompareSecurities.Count; i++)
+            {
+                ComparePositionsSecurity security = portfolio.CompareSecurities[i];
+
+                if (security.Status != ComparePositionsStatus.Error
+                    || security.IsIgnored)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    AlignRobotsInSecurity(portfolio.PortfolioName, security);
+                }
+                catch (Exception error)
+                {
+                    SendLogMessage(error.ToString(), LogMessageType.Error);
+                }
+            }
+        }
+
+        private void AlignRobotsInSecurity(string portfolioName, ComparePositionsSecurity security)
+        {
+            List<Position> positions = GetRobotsPositionsToSecurity(portfolioName, security.Security);
+
+            if (positions.Count == 0)
+            {
+                return;
+            }
+
+            // по бумаге идёт работа робота (вход, выход, заявка в пути) - не вмешиваемся, сверим в следующий раз
+            for (int i = 0; i < positions.Count; i++)
+            {
+                if (positions[i].State != PositionStateType.Open
+                    || positions[i].OpenActive
+                    || positions[i].CloseActive)
+                {
+                    SendLogMessage("Align skipped. Security " + security.Security +
+                        " has robot orders in progress, position " + positions[i].Number, LogMessageType.System);
+                    return;
+                }
+            }
+
+            bool hedgeOnExchange = security.PortfolioLong != 0 || security.PortfolioShort != 0;
+
+            decimal targetLong;
+            decimal targetShort;
+
+            if (hedgeOnExchange)
+            {
+                targetLong = security.PortfolioLong;
+                targetShort = security.PortfolioShort;
+            }
+            else
+            {
+                if (security.RobotsLong != 0 && security.RobotsShort != 0
+                    && security.PortfolioCommon != 0)
+                { // на бирже одна нетто-позиция, у роботов обе стороны - какую уменьшать, не определить
+                    SendLogMessage("Align skipped. Security " + security.Security +
+                        ": robots hold both sides and the exchange has a net position", LogMessageType.Error);
+                    return;
+                }
+
+                targetLong = security.PortfolioCommon > 0 ? security.PortfolioCommon : 0;
+                targetShort = security.PortfolioCommon < 0 ? security.PortfolioCommon : 0;
+
+                if (security.PortfolioCommon > 0 && security.RobotsLong == 0
+                    || security.PortfolioCommon < 0 && security.RobotsShort == 0)
+                { // на бирже позиция стороны, которой у роботов нет
+                    SendLogMessage("Align skipped. Security " + security.Security +
+                        ": exchange position side differs from robots", LogMessageType.Error);
+                    return;
+                }
+            }
+
+            // лонг: у роботов RobotsLong > 0, на бирже меньше
+            if (security.RobotsLong > 0
+                && targetLong >= 0
+                && targetLong < security.RobotsLong)
+            {
+                ReducePositions(positions, Side.Buy, security.RobotsLong - targetLong, security);
+            }
+
+            // шорт: объёмы отрицательные, на бирже по модулю меньше
+            if (security.RobotsShort < 0
+                && targetShort <= 0
+                && Math.Abs(targetShort) < Math.Abs(security.RobotsShort))
+            {
+                ReducePositions(positions, Side.Sell, Math.Abs(security.RobotsShort) - Math.Abs(targetShort), security);
+            }
+        }
+
+        private List<Position> GetRobotsPositionsToSecurity(string portfolioName, string securityName)
+        {
+            List<Position> result = new List<Position>();
+            List<Position> all = GetPositionsInPortfolioByRobots(portfolioName, Server.ServerNameUnique);
+
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i].SecurityName == securityName
+                    && all[i].OpenVolume != 0)
+                {
+                    result.Add(all[i]);
+                }
+            }
+
+            return result;
+        }
+
+        private void ReducePositions(List<Position> allPositions, Side side, decimal deficit, ComparePositionsSecurity security)
+        {
+            List<Position> positions = allPositions.FindAll(p => p.Direction == side);
+
+            decimal robotsVolume = 0;
+
+            for (int i = 0; i < positions.Count; i++)
+            {
+                robotsVolume += positions[i].OpenVolume;
+            }
+
+            if (robotsVolume <= 0 || deficit <= 0)
+            {
+                return;
+            }
+
+            if (deficit > robotsVolume)
+            {
+                deficit = robotsVolume;
+            }
+
+            Security sec = Server.GetSecurityForName(security.Security, string.Empty);
+            int decimals = sec != null ? sec.DecimalsVolume : 8;
+
+            // делим недостачу между позициями пропорционально объёму, остаток округления - самой крупной
+            decimal[] pieces = new decimal[positions.Count];
+            decimal distributed = 0;
+            int largest = 0;
+
+            for (int i = 0; i < positions.Count; i++)
+            {
+                if (positions[i].OpenVolume > positions[largest].OpenVolume)
+                {
+                    largest = i;
+                }
+
+                pieces[i] = RoundDown(deficit * positions[i].OpenVolume / robotsVolume, decimals);
+                distributed += pieces[i];
+            }
+
+            pieces[largest] = Math.Min(positions[largest].OpenVolume, pieces[largest] + (deficit - distributed));
+
+            for (int i = 0; i < positions.Count; i++)
+            {
+                if (pieces[i] <= 0)
+                {
+                    continue;
+                }
+
+                CloseVirtually(positions[i], pieces[i]);
+            }
+
+            string message = Server.ServerNameUnique + ". Robots aligned to the exchange. Security " + security.Security +
+                ", side " + side + ", reduced by " + deficit +
+                ", robots long " + security.RobotsLong + " short " + security.RobotsShort +
+                ", exchange long " + security.PortfolioLong + " short " + security.PortfolioShort + " common " + security.PortfolioCommon;
+
+            SendLogMessage(message, LogMessageType.System);
+            AlertMessageManager.ThrowAlert(null, "ComparePositions", message);
+        }
+
+        private static decimal RoundDown(decimal value, int decimals)
+        {
+            decimal factor = 1;
+
+            for (int i = 0; i < decimals; i++)
+            {
+                factor *= 10;
+            }
+
+            return Math.Floor(value * factor) / factor;
+        }
+
+        private void CloseVirtually(Position position, decimal volume)
+        {
+            Journal.Journal journal = null;
+            BotTabSimple tab = null;
+
+            FindJournalAndTab(position, out journal, out tab);
+
+            if (journal == null)
+            {
+                SendLogMessage("Align canceled. Journal not found for position " + position.Number, LogMessageType.Error);
+                return;
+            }
+
+            // цена «закрытия» - лучшая цена стакана со стороны выхода; реальную цену, по которой биржа
+            // закрыла долю при выводе, терминал не знает
+            decimal price = 0;
+
+            if (tab != null)
+            {
+                price = position.Direction == Side.Buy ? tab.PriceBestBid : tab.PriceBestAsk;
+
+                if (price == 0)
+                {
+                    price = tab.PriceCenterMarketDepth;
+                }
+            }
+
+            if (price == 0)
+            {
+                price = position.EntryPrice;
+                SendLogMessage("Align: no market price for " + position.SecurityName + ", entry price used", LogMessageType.System);
+            }
+
+            DateTime time = Server.ServerTime != DateTime.MinValue ? Server.ServerTime : DateTime.Now;
+            int numberUser = NumberGen.GetNumberOrder(StartProgram.IsOsTrader);
+
+            Order order = new Order();
+            order.NumberUser = numberUser;
+            order.NumberMarket = "align" + numberUser;
+            order.SecurityNameCode = position.SecurityName;
+            order.Side = position.Direction == Side.Buy ? Side.Sell : Side.Buy;
+            order.Volume = volume;
+            order.Price = price;
+            order.TypeOrder = OrderPriceType.Market;
+            order.PositionConditionType = OrderPositionConditionType.Close;
+            order.PortfolioNumber = position.PortfolioName;
+            order.ServerType = Server.ServerType;
+            order.ServerName = Server.ServerNameUnique;
+            order.TimeCreate = time;
+            order.TimeCallBack = time;
+            order.State = OrderStateType.Active;
+            order.Comment = "ExchangeAlign";
+
+            bool fullClose = volume >= position.OpenVolume;
+
+            if (fullClose)
+            {
+                position.SignalTypeClose = "ExchangeAlign";
+            }
+
+            position.AddNewCloseOrder(order);
+
+            MyTrade trade = new MyTrade();
+            trade.SecurityNameCode = position.SecurityName;
+            trade.Side = order.Side;
+            trade.Volume = volume;
+            trade.Price = price;
+            trade.Time = time;
+            trade.NumberOrderParent = order.NumberMarket;
+            trade.NumberTrade = "align" + numberUser;
+            trade.NumberPosition = position.Number.ToString();
+
+            // через журнал: он пересчитает состояние позиции, известит робота и сохранит
+            journal.SetNewMyTrade(trade);
+
+            SendLogMessage("Align: position " + position.Number + " " + position.SecurityName +
+                " reduced by " + volume + " at " + price + (fullClose ? ", closed" : ", open volume " + position.OpenVolume),
+                LogMessageType.System);
+        }
+
+        private void FindJournalAndTab(Position position, out Journal.Journal journal, out BotTabSimple tab)
+        {
+            journal = null;
+            tab = null;
+
+            if (OsTraderMaster.Master == null)
+            {
+                return;
+            }
+
+            List<BotPanel> bots = OsTraderMaster.Master.PanelsArray;
+
+            for (int i = 0; bots != null && i < bots.Count; i++)
+            {
+                if (bots[i] == null)
+                {
+                    continue;
+                }
+
+                List<BotTabSimple> tabs = new List<BotTabSimple>(bots[i].TabsSimple);
+                List<BotTabScreener> screeners = bots[i].TabsScreener;
+
+                for (int s = 0; screeners != null && s < screeners.Count; s++)
+                {
+                    if (screeners[s] != null && screeners[s].Tabs != null)
+                    {
+                        tabs.AddRange(screeners[s].Tabs);
+                    }
+                }
+
+                for (int t = 0; t < tabs.Count; t++)
+                {
+                    if (tabs[t] == null || tabs[t]._journal == null)
+                    {
+                        continue;
+                    }
+
+                    List<Position> open = tabs[t]._journal.OpenPositions;
+
+                    if (open != null && open.Contains(position))
+                    {
+                        journal = tabs[t]._journal;
+                        tab = tabs[t];
+                        return;
+                    }
+                }
+            }
+        }
+
+        #endregion
+
         #region Log
 
         /// <summary>
@@ -891,10 +1356,7 @@ namespace OsEngine.Market.Servers
         {
             string messageUpdated = "ComparePositionsModule: " + message;
 
-            if (LogMessageEvent != null)
-            {
-                LogMessageEvent(messageUpdated, type);
-            }
+            LogMessageEvent?.Invoke(messageUpdated, type);
         }
 
         /// <summary>
@@ -911,6 +1373,22 @@ namespace OsEngine.Market.Servers
 
         public List<ComparePositionsSecurity> CompareSecurities = new List<ComparePositionsSecurity>();
 
+    }
+
+    public class ComparePositionsSyncOrder
+    {
+        public ComparePositionsSyncOrder(Side side, decimal volume, OrderPositionConditionType condition)
+        {
+            Side = side;
+            Volume = volume;
+            Condition = condition;
+        }
+
+        public Side Side;
+
+        public decimal Volume;
+
+        public OrderPositionConditionType Condition;
     }
 
     public class ComparePositionsSecurity

@@ -18,6 +18,9 @@ using OsEngine.Language;
 using OsEngine.Logging;
 using OsEngine.Market.Servers;
 using OsEngine.Market.Servers.AstsBridge;
+using OsEngine.Market.Servers.Aster.Futures;
+using OsEngine.Market.Servers.Hyperliquid.Futures;
+using OsEngine.Market.Servers.Lighter.Futures;
 using OsEngine.Market.Servers.Binance.Futures;
 using OsEngine.Market.Servers.Binance.Spot;
 using OsEngine.Market.Servers.Bitfinex;
@@ -35,8 +38,6 @@ using OsEngine.Market.Servers.TInvest;
 using MessageBox = System.Windows.MessageBox;
 using OsEngine.Market.Servers.Bybit;
 using OsEngine.Market.Servers.OKX;
-using OsEngine.Market.Servers.BitGet.BitGetSpot;
-using OsEngine.Market.Servers.BitGet.BitGetFutures;
 using OsEngine.Market.Servers.Alor;
 using OsEngine.Market.Servers.GateIo.GateIoSpot;
 using OsEngine.Market.Servers.GateIo.GateIoFutures;
@@ -55,8 +56,6 @@ using OsEngine.Market.Servers.HTX.Spot;
 using OsEngine.Market.Servers.HTX.Futures;
 using OsEngine.Market.Servers.HTX.Swap;
 using OsEngine.Market.Servers.MoexFixFastSpot;
-using OsEngine.Market.Servers.BitMart;
-using OsEngine.Market.Servers.BitMartFutures;
 using OsEngine.Market.Servers.MoexFixFastCurrency;
 using OsEngine.Market.Servers.MoexFixFastTwimeFutures;
 using OsEngine.Market.Servers.TraderNet;
@@ -65,8 +64,6 @@ using OsEngine.Market.Servers.KiteConnect;
 using OsEngine.Market.Servers.YahooFinance;
 using OsEngine.Market.Servers.Atp;
 using OsEngine.Market.Servers.Polygon;
-using OsEngine.Market.Servers.CoinEx.Spot;
-using OsEngine.Market.Servers.CoinEx.Futures;
 using OsEngine.Market.Servers.RSSNews;
 using OsEngine.Market.Servers.SmartLabNews;
 using OsEngine.Market.Servers.AE;
@@ -81,17 +78,13 @@ using OsEngine.Market.AutoFollow;
 using OsEngine.OsTrader.Panels;
 using OsEngine.OsTrader;
 using System.Linq;
-using OsEngine.Market.Servers.AscendexSpot;
 using OsEngine.Market.Servers.OKXData;
 using System.Windows.Controls;
-using OsEngine.Market.Servers.ExMo.ExmoSpot;
 using OsEngine.Market.Servers.BybitData;
 using OsEngine.Market.Servers.GateIoData;
-using OsEngine.Market.Servers.BitGetData;
 using OsEngine.Market.Servers.MetaTrader5;
 using OsEngine.Market.Servers.QscalpMarketDepth;
 using OsEngine.Market.Servers.TData;
-using OsEngine.Market.Servers.BitGetUnified;
 using OsEngine.Market.Servers.TwelveData;
 using OsEngine.Market.Servers.BCS;
 using OsEngine.Market.ServerEncryption;
@@ -370,7 +363,9 @@ namespace OsEngine.Market
                 serverTypes.Add(ServerType.Plaza);
                 serverTypes.Add(ServerType.Transaq);
                 serverTypes.Add(ServerType.TInvest);
+                serverTypes.Add(ServerType.TInvestAutoFollow);
                 serverTypes.Add(ServerType.Finam);
+                serverTypes.Add(ServerType.FinamGrpc);
                 serverTypes.Add(ServerType.MoexDataServer);
                 serverTypes.Add(ServerType.MfdWeb);
                 serverTypes.Add(ServerType.MoexAlgopack);
@@ -385,40 +380,34 @@ namespace OsEngine.Market
                 serverTypes.Add(ServerType.Deribit);
                 serverTypes.Add(ServerType.Binance);
                 serverTypes.Add(ServerType.BinanceFutures);
+                serverTypes.Add(ServerType.AsterFutures);
+                serverTypes.Add(ServerType.HyperliquidFutures);
+                serverTypes.Add(ServerType.LighterFutures);
                 serverTypes.Add(ServerType.BitfinexSpot);
                 serverTypes.Add(ServerType.BitfinexFutures);
                 serverTypes.Add(ServerType.KuCoinSpot);
                 serverTypes.Add(ServerType.KuCoinFutures);
-                serverTypes.Add(ServerType.ExmoSpot);
                 serverTypes.Add(ServerType.HTXSpot);
                 serverTypes.Add(ServerType.HTXFutures);
                 serverTypes.Add(ServerType.HTXSwap);
                 serverTypes.Add(ServerType.Bybit);
                 serverTypes.Add(ServerType.OKX);
-                serverTypes.Add(ServerType.BitGetSpot);
-                serverTypes.Add(ServerType.BitGetFutures);
                 serverTypes.Add(ServerType.BingXSpot);
                 serverTypes.Add(ServerType.BingXFutures);
                 serverTypes.Add(ServerType.XTSpot);
                 serverTypes.Add(ServerType.XTFutures);
                 serverTypes.Add(ServerType.PionexSpot);
                 serverTypes.Add(ServerType.Woo);
-                serverTypes.Add(ServerType.BitMartSpot);
-                serverTypes.Add(ServerType.BitMartFutures);
                 serverTypes.Add(ServerType.MoexFixFastCurrency);
                 serverTypes.Add(ServerType.MoexFixFastTwimeFutures);
                 serverTypes.Add(ServerType.MexcSpot);
                 serverTypes.Add(ServerType.AstsBridge);
-                serverTypes.Add(ServerType.CoinExSpot);
-                serverTypes.Add(ServerType.CoinExFutures);
                 serverTypes.Add(ServerType.RSSNews);
                 serverTypes.Add(ServerType.SmartLabNews);
                 serverTypes.Add(ServerType.AExchange);
                 serverTypes.Add(ServerType.BloFinFutures);
                 serverTypes.Add(ServerType.TelegramNews);
                 serverTypes.Add(ServerType.BinanceData);
-                serverTypes.Add(ServerType.AscendexSpot);
-                serverTypes.Add(ServerType.BitGetUnified);
                 serverTypes.Add(ServerType.TwelveData);
                 serverTypes.Add(ServerType.BCS);
 
@@ -521,34 +510,31 @@ namespace OsEngine.Market
                 serverTypes.Add(ServerType.KuCoinSpot);
                 serverTypes.Add(ServerType.Alor);
                 serverTypes.Add(ServerType.Finam);
+                serverTypes.Add(ServerType.FinamGrpc);
                 serverTypes.Add(ServerType.MoexDataServer);
                 serverTypes.Add(ServerType.MfdWeb);
                 serverTypes.Add(ServerType.MoexAlgopack);
                 serverTypes.Add(ServerType.MoexFixFastSpot);
                 serverTypes.Add(ServerType.Binance);
                 serverTypes.Add(ServerType.BinanceFutures);
+                serverTypes.Add(ServerType.AsterFutures);
+                serverTypes.Add(ServerType.HyperliquidFutures);
+                serverTypes.Add(ServerType.LighterFutures);
                 serverTypes.Add(ServerType.BingXFutures);
                 serverTypes.Add(ServerType.BitfinexSpot);
                 serverTypes.Add(ServerType.BitfinexFutures);
-                serverTypes.Add(ServerType.ExmoSpot);
                 serverTypes.Add(ServerType.HTXFutures);
                 serverTypes.Add(ServerType.HTXSwap);
                 serverTypes.Add(ServerType.Bybit);
                 serverTypes.Add(ServerType.Woo);
-                serverTypes.Add(ServerType.BitGetSpot);
-                serverTypes.Add(ServerType.BitGetFutures);
                 serverTypes.Add(ServerType.TraderNet);
                 serverTypes.Add(ServerType.KiteConnect);
                 serverTypes.Add(ServerType.YahooFinance);
                 serverTypes.Add(ServerType.Polygon);
-                serverTypes.Add(ServerType.CoinExSpot);
-                serverTypes.Add(ServerType.CoinExFutures);
                 serverTypes.Add(ServerType.BinanceData);
-                serverTypes.Add(ServerType.AscendexSpot);
                 serverTypes.Add(ServerType.OKXData);
                 serverTypes.Add(ServerType.BybitData);
                 serverTypes.Add(ServerType.GateIoData);
-                serverTypes.Add(ServerType.BitGetData);
                 serverTypes.Add(ServerType.MetaTrader5);
                 serverTypes.Add(ServerType.QscalpMarketDepth);
                 serverTypes.Add(ServerType.TDataHistory);
@@ -629,7 +615,7 @@ namespace OsEngine.Market
             }
         }
 
-        private static string _serversArrayLocker = "_serversArrayLocker";
+        private static readonly object _serversArrayLocker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         /// <summary>
         /// disable all servers
@@ -690,10 +676,6 @@ namespace OsEngine.Market
 
                     SaveMostPopularServers(type);
 
-                    if (type == ServerType.BitGetUnified)
-                    {
-                        newServer = new BitGetUnifiedServer(uniqueNum);
-                    }
                     if (type == ServerType.TDataHistory)
                     {
                         newServer = new TDataServer();
@@ -701,10 +683,6 @@ namespace OsEngine.Market
                     if (type == ServerType.QscalpMarketDepth)
                     {
                         newServer = new QscalpMarketDepthServer();
-                    }
-                    if (type == ServerType.BitGetData)
-                    {
-                        newServer = new BitGetDataServer();
                     }
                     if (type == ServerType.GateIoData)
                     {
@@ -786,14 +764,6 @@ namespace OsEngine.Market
                     {
                         newServer = new AlorServer(uniqueNum);
                     }
-                    else if (type == ServerType.BitGetFutures)
-                    {
-                        newServer = new BitGetServerFutures(uniqueNum);
-                    }
-                    else if (type == ServerType.BitGetSpot)
-                    {
-                        newServer = new BitGetServerSpot(uniqueNum);
-                    }
                     else if (type == ServerType.OKX)
                     {
                         newServer = new OkxServer(uniqueNum);
@@ -810,6 +780,10 @@ namespace OsEngine.Market
                     {
                         newServer = new TInvestServer(uniqueNum);
                     }
+                    else if (type == ServerType.TInvestAutoFollow)
+                    {
+                        newServer = new TInvestAutoFollowServer(uniqueNum);
+                    }
                     else if (type == ServerType.GateIoSpot)
                     {
                         newServer = new GateIoServerSpot(uniqueNum);
@@ -821,10 +795,6 @@ namespace OsEngine.Market
                     else if (type == ServerType.Bybit)
                     {
                         newServer = new BybitServer(uniqueNum);
-                    }
-                    else if (type == ServerType.ExmoSpot)
-                    {
-                        newServer = new ExmoSpotServer();
                     }
                     else if (type == ServerType.Transaq)
                     {
@@ -845,6 +815,18 @@ namespace OsEngine.Market
                     else if (type == ServerType.BinanceFutures)
                     {
                         newServer = new BinanceServerFutures(uniqueNum);
+                    }
+                    else if (type == ServerType.AsterFutures)
+                    {
+                        newServer = new AsterServerFutures(uniqueNum);
+                    }
+                    else if (type == ServerType.HyperliquidFutures)
+                    {
+                        newServer = new HyperliquidServerFutures(uniqueNum);
+                    }
+                    else if (type == ServerType.LighterFutures)
+                    {
+                        newServer = new LighterServerFutures(uniqueNum);
                     }
                     else if (type == ServerType.NinjaTrader)
                     {
@@ -878,6 +860,10 @@ namespace OsEngine.Market
                     {
                         newServer = new FinamServer();
                     }
+                    else if (type == ServerType.FinamGrpc)
+                    {
+                        newServer = new FinamGrpcServer(uniqueNum);
+                    }
                     else if (type == ServerType.Deribit)
                     {
                         newServer = new DeribitServer();
@@ -902,14 +888,6 @@ namespace OsEngine.Market
                     {
                         newServer = new HTXSwapServer(uniqueNum);
                     }
-                    else if (type == ServerType.BitMartSpot)
-                    {
-                        newServer = new BitMartSpotServer();
-                    }
-                    else if (type == ServerType.BitMartFutures)
-                    {
-                        newServer = new BitMartFuturesServer();
-                    }
                     else if (type == ServerType.TraderNet)
                     {
                         newServer = new TraderNetServer();
@@ -930,21 +908,9 @@ namespace OsEngine.Market
                     {
                         newServer = new PolygonServer();
                     }
-                    else if (type == ServerType.CoinExSpot)
-                    {
-                        newServer = new CoinExServerSpot();
-                    }
-                    else if (type == ServerType.CoinExFutures)
-                    {
-                        newServer = new CoinExServerFutures();
-                    }
                     else if (type == ServerType.BloFinFutures)
                     {
                         newServer = new BloFinFuturesServer(uniqueNum);
-                    }
-                    else if (type == ServerType.AscendexSpot)
-                    {
-                        newServer = new AscendexSpotServer(uniqueNum);
                     }
                     else if (type == ServerType.TwelveData)
                     {
@@ -1280,7 +1246,7 @@ namespace OsEngine.Market
         /// </summary>
         public static bool NeedToConnectAuto;
 
-        private static string _startServerLocker = "startServerLocker";
+        private static readonly object _startServerLocker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         /// <summary>
         /// select a specific server type for auto connection
@@ -1324,10 +1290,52 @@ namespace OsEngine.Market
                 }
                 catch (Exception error)
                 {
-                    LogMessageEvent(error.ToString(), LogMessageType.Error);
+                    bool logDeliveryFailed = false;
+                    try
+                    {
+                        LogMessageEvent?.Invoke(error.ToString(), LogMessageType.Error);
+                    }
+                    catch (Exception logError)
+                    {
+                        logDeliveryFailed = true;
+                        Type failingType = error.GetType();
+                        if (_autoConnectionLogErrorsReported.Contains(failingType) == false)
+                        {
+                            _autoConnectionLogErrorsReported.Add(failingType);
+                            string notice;
+                            try
+                            {
+                                notice = "ServerMaster auto-connection log error: " + logError + " | original: " + error;
+                            }
+                            catch (Exception noticeError)
+                            {
+                                notice = "ServerMaster auto-connection log error: " + logError.GetType().Name + " | original: " + error.GetType().Name + " | notice build failed: " + noticeError.GetType().Name;
+                            }
+                            try
+                            {
+                                System.Diagnostics.Trace.WriteLine(notice);
+                            }
+                            catch (Exception)
+                            {
+                                // A throwing notice channel must not spend the per-type one-shot entry.
+                                _autoConnectionLogErrorsReported.Remove(failingType);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        // A delivered log message re-arms notices for a later subscriber failure.
+                        if (logDeliveryFailed == false)
+                        {
+                            _autoConnectionLogErrorsReported.Clear();
+                        }
+                    }
                 }
             }
         }
+
+        // One Trace notice per failing error type until a log message is delivered again.
+        private static HashSet<Type> _autoConnectionLogErrorsReported = new HashSet<Type>();
 
         /// <summary>
         /// selected bot servers for auto connection
@@ -1499,7 +1507,7 @@ namespace OsEngine.Market
         /// <summary>
         /// object blocking multithreaded access to the functions of creating permission objects.
         /// </summary>
-        private static string _serverPermissionGeterLocker = "serverPermissionLocker";
+        private static readonly object _serverPermissionGeterLocker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         /// <summary>
         /// request server permissions of the type
@@ -1602,14 +1610,6 @@ namespace OsEngine.Market
                 {
                     serverPermission = new AlorServerPermission();
                 }
-                else if (type == ServerType.BitGetSpot)
-                {
-                    serverPermission = new BitGetSpotServerPermission();
-                }
-                else if (type == ServerType.BitGetFutures)
-                {
-                    serverPermission = new BitGetFuturesServerPermission();
-                }
                 else if (type == ServerType.OKX)
                 {
                     serverPermission = new OkxServerPermission();
@@ -1621,6 +1621,18 @@ namespace OsEngine.Market
                 else if (type == ServerType.BinanceFutures)
                 {
                     serverPermission = new BinanceFuturesServerPermission();
+                }
+                else if (type == ServerType.AsterFutures)
+                {
+                    serverPermission = new AsterFuturesServerPermission();
+                }
+                else if (type == ServerType.HyperliquidFutures)
+                {
+                    serverPermission = new HyperliquidFuturesServerPermission();
+                }
+                else if (type == ServerType.LighterFutures)
+                {
+                    serverPermission = new LighterFuturesServerPermission();
                 }
                 else if (type == ServerType.BitfinexSpot)
                 {
@@ -1642,9 +1654,17 @@ namespace OsEngine.Market
                 {
                     serverPermission = new FinamServerPermission();
                 }
+                else if (type == ServerType.FinamGrpc)
+                {
+                    serverPermission = new FinamGrpcServerPermission();
+                }
                 else if (type == ServerType.TInvest)
                 {
                     serverPermission = new TInvestServerPermission();
+                }
+                else if (type == ServerType.TInvestAutoFollow)
+                {
+                    serverPermission = new TInvestAutoFollowServerPermission();
                 }
                 else if (type == ServerType.GateIoFutures)
                 {
@@ -1690,14 +1710,6 @@ namespace OsEngine.Market
                 {
                     serverPermission = new PlazaServerPermission();
                 }
-                else if (type == ServerType.BitMartSpot)
-                {
-                    serverPermission = new BitMartSpotServerPermission();
-                }
-                else if (type == ServerType.BitMartFutures)
-                {
-                    serverPermission = new BitMartFuturesServerPermission();
-                }
                 else if (type == ServerType.MoexFixFastCurrency)
                 {
                     serverPermission = new MoexFixFastCurrencyServerPermission();
@@ -1726,14 +1738,6 @@ namespace OsEngine.Market
                 {
                     serverPermission = new PolygonServerPermission();
                 }
-                else if (type == ServerType.CoinExSpot)
-                {
-                    serverPermission = new CoinExServerSpotPermission();
-                }
-                else if (type == ServerType.CoinExFutures)
-                {
-                    serverPermission = new CoinExServerFuturesPermission();
-                }
                 else if (type == ServerType.RSSNews)
                 {
                     serverPermission = new RSSNewsServerPermission();
@@ -1758,17 +1762,9 @@ namespace OsEngine.Market
                 {
                     serverPermission = new BinanceDataServerPermission();
                 }
-                else if (type == ServerType.AscendexSpot)
-                {
-                    serverPermission = new AscendexSpotServerPermission();
-                }
                 else if (type == ServerType.OKXData)
                 {
                     serverPermission = new OKXDataServerPermission();
-                }
-                else if (type == ServerType.ExmoSpot)
-                {
-                    serverPermission = new ExmoSpotServerPermission();
                 }
                 else if (type == ServerType.BybitData)
                 {
@@ -1778,10 +1774,6 @@ namespace OsEngine.Market
                 {
                     serverPermission = new GateIoDataServerPermission();
                 }
-                else if (type == ServerType.BitGetData)
-                {
-                    serverPermission = new BitGetDataServerPermission();
-                }
                 else if (type == ServerType.QscalpMarketDepth)
                 {
                     serverPermission = new QscalpMarketDepthServerPermission();
@@ -1789,10 +1781,6 @@ namespace OsEngine.Market
                 else if (type == ServerType.TDataHistory)
                 {
                     serverPermission = new TDataServerPermission();
-                }
-                else if (type == ServerType.BitGetUnified)
-                {
-                    serverPermission = new BitGetUnifiedServerPermission();
                 }
                 else if (type == ServerType.TwelveData)
                 {
@@ -2306,14 +2294,106 @@ namespace OsEngine.Market
         /// </summary>
         public static void SendNewLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler != null)
             {
-                LogMessageEvent(message, type);
+                try
+                {
+                    handler(message, type);
+                }
+                catch (Exception error)
+                {
+                    ReportSubscriberFailure(error);
+                }
             }
-            else if (type == LogMessageType.Error)
-            { // if nobody is subscribed to us and there is a log error
-              // если на нас никто не подписан и в логе ошибка
-                MessageBox.Show(message);
+            else
+            { // if nobody is subscribed to us - write to the static log
+              // если на нас никто не подписан - пишем в статический лог
+                if (Log != null)
+                {
+                    try
+                    {
+                        Log.ProcessMessage(message, type);
+                    }
+                    catch (Exception error)
+                    {
+                        ReportStaticLogFailure(error);
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        System.Diagnostics.Debug.WriteLine("ServerMaster log error: " + type + " " + message);
+                    }
+                    catch (Exception)
+                    {
+                        // Terminal fallback: in .NET Core Debug and Trace share listeners, the last resort write has no second channel.
+                    }
+                }
+            }
+        }
+
+        private static int _subscriberFailureNoticed;
+
+        private static void ReportSubscriberFailure(Exception error)
+        {
+            if (System.Threading.Interlocked.Exchange(ref _subscriberFailureNoticed, 1) != 0)
+            {
+                return;
+            }
+            try
+            {
+                // ToString is virtual, so the notice build sits inside the try next to the write.
+                string notice = OsLocalization.ConvertToLocString("Eng:A log message subscriber failed_Ru:Подписчик сообщений журнала завершился ошибкой_")
+                    + " " + error.ToString().Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
+                // TraceError would reach the Quik Error listener, plain WriteLine does not.
+                System.Diagnostics.Trace.WriteLine(notice);
+            }
+            catch (Exception channelError)
+            {
+                // A throwing notice channel must not spend the one-shot flag or escape the hub catch.
+                System.Threading.Interlocked.Exchange(ref _subscriberFailureNoticed, 0);
+                try
+                {
+                    System.Diagnostics.Debug.WriteLine("ServerMaster log notice channel error: " + channelError.GetType().Name);
+                }
+                catch (Exception)
+                {
+                    // Terminal fallback: in .NET Core Debug and Trace share listeners, the last resort write has no second channel.
+                }
+            }
+        }
+
+        // Separate flag: a throwing static-log channel must not silence the subscriber notice and vice versa.
+        private static int _staticLogFailureNoticed;
+
+        private static void ReportStaticLogFailure(Exception error)
+        {
+            if (System.Threading.Interlocked.Exchange(ref _staticLogFailureNoticed, 1) != 0)
+            {
+                return;
+            }
+            try
+            {
+                // ToString is virtual, so the notice build sits inside the try next to the write.
+                string notice = OsLocalization.ConvertToLocString("Eng:Writing to the static log failed_Ru:Запись в статический журнал завершилась ошибкой_")
+                    + " " + error.ToString().Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
+                // TraceError would reach the Quik Error listener, plain WriteLine does not.
+                System.Diagnostics.Trace.WriteLine(notice);
+            }
+            catch (Exception channelError)
+            {
+                // A throwing notice channel must not spend the one-shot flag or escape the hub catch.
+                System.Threading.Interlocked.Exchange(ref _staticLogFailureNoticed, 0);
+                try
+                {
+                    System.Diagnostics.Debug.WriteLine("ServerMaster static log notice channel error: " + channelError.GetType().Name);
+                }
+                catch (Exception)
+                {
+                    // Terminal fallback: in .NET Core Debug and Trace share listeners, the last resort write has no second channel.
+                }
             }
         }
 
@@ -2350,6 +2430,12 @@ namespace OsEngine.Market
         /// подключение к Т-Инвестициям (версия 3 коннектора)
         /// </summary>
         TInvest,
+
+        /// <summary>
+        /// connection to T-Invest autofollow service (strategies and signals)
+        /// подключение к сервису автоследования Т-Инвестиций (стратегии и сигналы)
+        /// </summary>
+        TInvestAutoFollow,
 
         /// <summary>
         /// Connecting to different forex brokers via the MT5 terminal
@@ -2398,12 +2484,6 @@ namespace OsEngine.Market
         /// биржа криптовалют Binance, секция фьючеры
         /// </summary>
         BinanceFutures,
-
-        /// <summary>
-        /// cryptocurrency exchange Exmo
-        /// биржа криптовалют Exmo
-        /// </summary>
-        ExmoSpot,
 
         /// <summary>
         /// terminal Ninja Trader
@@ -2485,16 +2565,6 @@ namespace OsEngine.Market
         OKX,
 
         /// <summary>
-        /// BitGetSpot exchange
-        /// </summary>
-        BitGetSpot,
-
-        /// <summary>
-        /// BitGetFutures exchange
-        /// </summary>
-        BitGetFutures,
-
-        /// <summary>
         /// Alor OpenAPI & Websocket
         /// </summary>
         Alor,
@@ -2569,14 +2639,6 @@ namespace OsEngine.Market
         /// </summary>
         MoexFixFastSpot,
 
-        /// BitMartSpot Spot exchange
-        /// </summary>
-        BitMartSpot,
-
-        /// BitMartSpot Futures exchange
-        /// </summary>
-        BitMartFutures,
-
         /// <summary>
         /// FIX/FAST for MOEX Currency
         /// </summary>
@@ -2618,18 +2680,6 @@ namespace OsEngine.Market
         Polygon,
 
         /// <summary>
-        /// Spot for cryptocurrency exchange CoinEx.com
-        /// Спот биржи криптовалют CoinEx.com
-        /// </summary>
-        CoinExSpot,
-
-        /// <summary>
-        /// Futures for cryptocurrency exchange CoinEx.com
-        /// Фьюючерсы биржи криптовалют CoinEx.com
-        /// </summary>
-        CoinExFutures,
-
-        /// <summary>
         /// Reading news from RSS feeds
         /// Чтение новостей с RSS лент
         /// </summary>
@@ -2665,11 +2715,6 @@ namespace OsEngine.Market
         BinanceData,
 
         /// <summary>
-        ///  AscendexSpot exchange
-        /// </summary>
-        AscendexSpot,
-
-        /// <summary>
         /// downloading historical data from exchange OKX
         /// скачивание исторических данных с биржи OKX
         /// </summary>
@@ -2688,12 +2733,6 @@ namespace OsEngine.Market
         GateIoData,
 
         /// <summary>
-        /// downloading historical data from exchange BitGet
-        /// скачивание исторических данных с биржи BitGet
-        /// </summary>
-        BitGetData,
-
-        /// <summary>
         /// downloading historical depths
         /// скачивание историческихстаканов в формате qsh
         /// </summary>
@@ -2706,12 +2745,6 @@ namespace OsEngine.Market
         TDataHistory,
 
         /// <summary>
-        /// Unified API for exchange BitGet (spot and futures)
-        /// Унифицированный API для биржи BitGet (спот и фьючерсы)
-        /// </summary>
-        BitGetUnified,
-
-        /// <summary>
         /// downloading historical data from T-Invest archives
         /// скачивание исторических данных и трансляция данных в режиме реального времени с TwelveData
         /// </summary>
@@ -2721,6 +2754,24 @@ namespace OsEngine.Market
         /// Bcs OpenAPI & Websocket
         /// подключение к АПИ брокера БКС
         /// </summary>
-        BCS
+        BCS,
+
+        /// <summary>
+        /// decentralized exchange Aster, perpetual futures (API V3)
+        /// децентрализованная биржа Aster, бессрочные фьючерсы (API V3)
+        /// </summary>
+        AsterFutures,
+
+        /// <summary>
+        /// decentralized exchange Hyperliquid, perpetual futures
+        /// децентрализованная биржа Hyperliquid, бессрочные фьючерсы
+        /// </summary>
+        HyperliquidFutures,
+
+        /// <summary>
+        /// decentralized exchange Lighter (zk-rollup), perpetual futures
+        /// децентрализованная биржа Lighter (zk-rollup), бессрочные фьючерсы
+        /// </summary>
+        LighterFutures
     }
 }

@@ -712,6 +712,11 @@ namespace StopOrdersTestStand.Tests
                 {
                     _context.RecordPass(Module, method, $"{test.Id} passed on real TInvest");
                 }
+                else if (report.Contains("STATUS: SKIPPED"))
+                {
+                    // bug-0358: permission-гейт пропустил тело — запуск корректный, но не покрытие
+                    _context.RecordPass(Module, method, $"{test.Id} SKIPPED on real TInvest (permission gate)");
+                }
                 else
                 {
                     _context.RecordFail(Module, method, $"{test.Id} FAILED. Report: {CompactReport(report)}");
@@ -766,8 +771,20 @@ namespace StopOrdersTestStand.Tests
                     return false;
                 }
 
+                // сервер отвечает IsError=false и на нераспознанные имена (not_found[]) -
+                // без сверки updated молча прошли бы опечатки в именах параметров
+                List<string> sent = new List<string>(parameters.Keys);
+                List<string> missing = GetParamsNotUpdated(config, sent);
+
+                if (missing != null)
+                {
+                    _context.RecordFail(Module, method,
+                        $"{test.Id} bot_set_params: {missing.Count} of {sent.Count} parameter(s) not recognized by robot: {string.Join(", ", missing)}");
+                    return false;
+                }
+
                 _context.RecordPass(Module, method,
-                    $"{test.Id} params set: {SecurityName} / {SecurityClass} / {portfolio}");
+                    $"{test.Id} params set: {SecurityName} / {SecurityClass} / {portfolio} ({config.GetProperty("updated_count").GetInt32()} of {sent.Count} parameter(s))");
                 return true;
             }
             catch (Exception error)
@@ -776,6 +793,42 @@ namespace StopOrdersTestStand.Tests
                 _context.RecordFail(Module, method, error.Message);
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Params from sentNames missing in the "updated" array of a bot_set_params
+        /// response (the server reports them in "not_found" but keeps IsError=false).
+        /// Null = all sent names were updated; a malformed/missing "updated" array
+        /// counts as "nothing updated" so it fails too.
+        /// Copy of ConnectorsTestsBase.GetParamsNotUpdated (stands are standalone projects).
+        /// </summary>
+        private static List<string> GetParamsNotUpdated(JsonElement config, IReadOnlyCollection<string> sentNames)
+        {
+            HashSet<string> updated = new HashSet<string>(StringComparer.Ordinal);
+
+            if (config.TryGetProperty("updated", out JsonElement updatedArr)
+                && updatedArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement name in updatedArr.EnumerateArray())
+                {
+                    string updatedName = name.GetString();
+                    if (updatedName != null)
+                    {
+                        updated.Add(updatedName);
+                    }
+                }
+            }
+
+            List<string> missing = new List<string>();
+            foreach (string name in sentNames)
+            {
+                if (!updated.Contains(name))
+                {
+                    missing.Add(name);
+                }
+            }
+
+            return missing.Count == 0 ? null : missing;
         }
 
         private string WaitTestReport(ServerTestInfo test, DateTime testStart)

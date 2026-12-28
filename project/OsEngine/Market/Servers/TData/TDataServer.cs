@@ -77,7 +77,7 @@ namespace OsEngine.Market.Servers.TData
             var socketsHandler = new SocketsHttpHandler()
             {
                 AutomaticDecompression = enableDecompression
-                    ? DecompressionMethods.GZip | DecompressionMethods.Deflate
+                    ? DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
                     : DecompressionMethods.None,
                 SslOptions = new SslClientAuthenticationOptions
                 {
@@ -142,7 +142,7 @@ namespace OsEngine.Market.Servers.TData
                 if (TryGetTradesArchivesDates())
                 {
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
                 else
                 {
@@ -202,7 +202,7 @@ namespace OsEngine.Market.Servers.TData
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -313,7 +313,7 @@ namespace OsEngine.Market.Servers.TData
             }
             catch (Exception ex)
             {
-                SendLogMessage($"Securities downloading error. Error: {ex.Message}", LogMessageType.Error);
+                SendLogMessage($"Securities downloading error. Error: {ex}", LogMessageType.Error);
             }
 
             if (_securities.Count > 0)
@@ -328,22 +328,36 @@ namespace OsEngine.Market.Servers.TData
 
         private void GetLotsBySecurities()
         {
+            int lineNo = 0;
+            string currentLine = null;
+
             try
             {
                 string[] lotsLines = File.ReadAllLines("TDataSecuritiesLots.txt");
 
+                Dictionary<string, decimal> lots = new Dictionary<string, decimal>(lotsLines.Length);
+
                 for (int i = 0; i < lotsLines.Length; i++)
                 {
-                    string[] nameAndLot = lotsLines[i].Split('#', StringSplitOptions.RemoveEmptyEntries);
+                    lineNo = i + 1;
+                    currentLine = lotsLines[i];
+
+                    string[] nameAndLot = currentLine.Split('#', StringSplitOptions.RemoveEmptyEntries);
 
                     decimal lot = nameAndLot[1].ToDecimal();
 
-                    _securitiesLots.Add(nameAndLot[0], lot);
+                    if (!lots.TryAdd(nameAndLot[0], lot))
+                    {
+                        SendLogMessage($"Securities lots parse error: duplicate lots line {lineNo}: {currentLine} (prev {lots[nameAndLot[0]]}, new {lot})", LogMessageType.Warning);
+                    }
                 }
+
+                // swap ссылки только после успешного прохода: reload идемпотентен, при отказе чтения поле цело (BUG-0656)
+                _securitiesLots = lots;
             }
             catch (Exception ex)
             {
-                SendLogMessage($"Securities lots parse error: {ex.Message}", LogMessageType.Error);
+                SendLogMessage($"Securities lots parse error: {ex}" + (lineNo > 0 ? $" (line {lineNo}: {currentLine})" : string.Empty), LogMessageType.Error);
             }
         }
 
@@ -356,6 +370,10 @@ namespace OsEngine.Market.Servers.TData
                 for (int i = 0; i < candlesResponse.Count; i++)
                 {
                     TSecurityResponse secWithArch = candlesResponse[i];
+
+                    // пустой ключ превратил быlookup в тихий промах навсегда (BUG-0657). Нераспознанные записи видны в «Candles index ...»
+                    if (string.IsNullOrWhiteSpace(secWithArch.Ticker) || string.IsNullOrWhiteSpace(secWithArch.ClassCode))
+                        continue;
 
                     string newKey = secWithArch.Ticker + "_" + secWithArch.ClassCode;
 
@@ -373,6 +391,38 @@ namespace OsEngine.Market.Servers.TData
             }
         }
 
+        // Свечной индекс не молчит: результат каждого /candles-instruments-index/* виден в логе (BUG-0657).
+        // «recognised» считается после фильтра пустых Ticker/ClassCode и по классу — как в гейте combine.
+        private void LogCandlesIndexResult(string type, string expectedClasses, int total, int recognised, string response)
+        {
+            if (recognised > 0)
+            {
+                SendLogMessage($"Candles index {type}: recognised {recognised} of {total} records", LogMessageType.System);
+            }
+            else
+            {
+                // тело single-line + кап (прецедент non-200 ветки GetStringRequest)
+                string body = (response ?? "").Replace("\r", " ").Replace("\n", " ");
+                if (body.Length > 300) body = body.Substring(0, 300) + "…";
+
+                SendLogMessage($"Candles index {type}: recognised 0 of {total} records. Expected class(es): {expectedClasses}. Body: {body}", LogMessageType.Warning);
+            }
+        }
+
+        private void LogCandlesIndexNoResponse(string type)
+        {
+            // транспортный Error уже залогирован в GetStringRequest; здесь — строка результата на месте молчащей ветки
+            SendLogMessage($"Candles index {type}: no response from server", LogMessageType.Warning);
+        }
+
+        private static List<TSecurityResponse> CandlesIndexRecords(RootResponse candlesRoot)
+        {
+            if (candlesRoot?.Instruments == null)
+                return new List<TSecurityResponse>();
+
+            return new List<TSecurityResponse>(candlesRoot.Instruments.Values);
+        }
+
         private void GetSpotSecurities()
         {
             string response = GetStringRequest("/trades-instruments-index/instrument-type/share");
@@ -381,13 +431,17 @@ namespace OsEngine.Market.Servers.TData
             {
                 RootResponse root = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(response);
 
-                Dictionary<string, TSecurityResponse>.Enumerator enumerator = root.Instruments.GetEnumerator();
+                // snapshot-удаление: Remove при активном перечислении — undefined behavior (BUG-0657)
+                List<string> keysToRemove = new List<string>();
 
-                while (enumerator.MoveNext())
+                foreach (KeyValuePair<string, TSecurityResponse> pair in root.Instruments)
                 {
-                    if (enumerator.Current.Value.ClassCode != "TQBR")
-                        root.Instruments.Remove(enumerator.Current.Key);
+                    if (pair.Value.ClassCode != "TQBR")
+                        keysToRemove.Add(pair.Key);
                 }
+
+                for (int i = 0; i < keysToRemove.Count; i++)
+                    root.Instruments.Remove(keysToRemove[i]);
 
                 List<TSecurityResponse> tqbrInstruments = new List<TSecurityResponse>(root.Instruments.Values);
 
@@ -417,8 +471,12 @@ namespace OsEngine.Market.Servers.TData
                 {
                     RootResponse candlesRoot = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(candlesInfoResponse);
 
-                    List<TSecurityResponse> tqbrSecCandles = new List<TSecurityResponse>(candlesRoot.Instruments.Values)
-                        .FindAll(instrument => instrument.ClassCode == "TQBR");
+                    List<TSecurityResponse> candlesIndexRecords = CandlesIndexRecords(candlesRoot);
+
+                    List<TSecurityResponse> tqbrSecCandles = candlesIndexRecords
+                        .FindAll(instrument => instrument.ClassCode == "TQBR" && !string.IsNullOrWhiteSpace(instrument.Ticker));
+
+                    LogCandlesIndexResult("share", "TQBR", candlesIndexRecords.Count, tqbrSecCandles.Count, candlesInfoResponse);
 
                     if (tqbrSecCandles.Count > 0)
                     {
@@ -426,6 +484,10 @@ namespace OsEngine.Market.Servers.TData
 
                         CombineDataBySecurities(_candlesArchivesInfoSpot, tqbrSecCandles);
                     }
+                }
+                else
+                {
+                    LogCandlesIndexNoResponse("share");
                 }
             }
             else
@@ -470,7 +532,12 @@ namespace OsEngine.Market.Servers.TData
                 {
                     RootResponse candlesRoot = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(candlesInfoResponse);
 
-                    List<TSecurityResponse> futSecCandles = new List<TSecurityResponse>(candlesRoot.Instruments.Values);
+                    List<TSecurityResponse> candlesIndexRecords = CandlesIndexRecords(candlesRoot);
+
+                    List<TSecurityResponse> futSecCandles = candlesIndexRecords
+                        .FindAll(instrument => !string.IsNullOrWhiteSpace(instrument.Ticker) && !string.IsNullOrWhiteSpace(instrument.ClassCode));
+
+                    LogCandlesIndexResult("futures", "any", candlesIndexRecords.Count, futSecCandles.Count, candlesInfoResponse);
 
                     if (futSecCandles.Count > 0)
                     {
@@ -478,6 +545,10 @@ namespace OsEngine.Market.Servers.TData
 
                         CombineDataBySecurities(_candlesArchivesInfoFut, futSecCandles);
                     }
+                }
+                else
+                {
+                    LogCandlesIndexNoResponse("futures");
                 }
             }
             else
@@ -494,13 +565,17 @@ namespace OsEngine.Market.Servers.TData
             {
                 RootResponse root = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(response);
 
-                Dictionary<string, TSecurityResponse>.Enumerator enumerator = root.Instruments.GetEnumerator();
+                // snapshot-удаление: Remove при активном перечислении — undefined behavior (BUG-0657)
+                List<string> keysToRemove = new List<string>();
 
-                while (enumerator.MoveNext())
+                foreach (KeyValuePair<string, TSecurityResponse> pair in root.Instruments)
                 {
-                    if (enumerator.Current.Value.ClassCode != "TQTF" && enumerator.Current.Value.ClassCode != "TQIF")
-                        root.Instruments.Remove(enumerator.Current.Key);
+                    if (pair.Value.ClassCode != "TQTF" && pair.Value.ClassCode != "TQIF")
+                        keysToRemove.Add(pair.Key);
                 }
+
+                for (int i = 0; i < keysToRemove.Count; i++)
+                    root.Instruments.Remove(keysToRemove[i]);
 
                 List<TSecurityResponse> etfInstruments = new List<TSecurityResponse>(root.Instruments.Values);
 
@@ -530,8 +605,12 @@ namespace OsEngine.Market.Servers.TData
                 {
                     RootResponse candlesRoot = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(candlesInfoResponse);
 
-                    List<TSecurityResponse> etfSecCandles = new List<TSecurityResponse>(candlesRoot.Instruments.Values)
-                        .FindAll(instrument => instrument.ClassCode == "TQTF" || instrument.ClassCode == "TQIF");
+                    List<TSecurityResponse> candlesIndexRecords = CandlesIndexRecords(candlesRoot);
+
+                    List<TSecurityResponse> etfSecCandles = candlesIndexRecords
+                        .FindAll(instrument => (instrument.ClassCode == "TQTF" || instrument.ClassCode == "TQIF") && !string.IsNullOrWhiteSpace(instrument.Ticker));
+
+                    LogCandlesIndexResult("etf", "TQTF,TQIF", candlesIndexRecords.Count, etfSecCandles.Count, candlesInfoResponse);
 
                     if (etfSecCandles.Count > 0)
                     {
@@ -539,6 +618,10 @@ namespace OsEngine.Market.Servers.TData
 
                         CombineDataBySecurities(_candlesArchivesInfoEtf, etfSecCandles);
                     }
+                }
+                else
+                {
+                    LogCandlesIndexNoResponse("etf");
                 }
             }
             else
@@ -555,13 +638,17 @@ namespace OsEngine.Market.Servers.TData
             {
                 RootResponse root = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(response);
 
-                Dictionary<string, TSecurityResponse>.Enumerator enumerator = root.Instruments.GetEnumerator();
+                // snapshot-удаление: Remove при активном перечислении — undefined behavior (BUG-0657)
+                List<string> keysToRemove = new List<string>();
 
-                while (enumerator.MoveNext())
+                foreach (KeyValuePair<string, TSecurityResponse> pair in root.Instruments)
                 {
-                    if (enumerator.Current.Value.ClassCode != "CETS")
-                        root.Instruments.Remove(enumerator.Current.Key);
+                    if (pair.Value.ClassCode != "CETS")
+                        keysToRemove.Add(pair.Key);
                 }
+
+                for (int i = 0; i < keysToRemove.Count; i++)
+                    root.Instruments.Remove(keysToRemove[i]);
 
                 List<TSecurityResponse> tqbrInstruments = new List<TSecurityResponse>(root.Instruments.Values);
 
@@ -591,8 +678,12 @@ namespace OsEngine.Market.Servers.TData
                 {
                     RootResponse candlesRoot = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(candlesInfoResponse);
 
-                    List<TSecurityResponse> cetsSecCandles = new List<TSecurityResponse>(candlesRoot.Instruments.Values)
-                        .FindAll(instrument => instrument.ClassCode == "CETS");
+                    List<TSecurityResponse> candlesIndexRecords = CandlesIndexRecords(candlesRoot);
+
+                    List<TSecurityResponse> cetsSecCandles = candlesIndexRecords
+                        .FindAll(instrument => instrument.ClassCode == "CETS" && !string.IsNullOrWhiteSpace(instrument.Ticker));
+
+                    LogCandlesIndexResult("currency", "CETS", candlesIndexRecords.Count, cetsSecCandles.Count, candlesInfoResponse);
 
                     if (cetsSecCandles.Count > 0)
                     {
@@ -600,6 +691,10 @@ namespace OsEngine.Market.Servers.TData
 
                         CombineDataBySecurities(_candlesArchivesInfoCur, cetsSecCandles);
                     }
+                }
+                else
+                {
+                    LogCandlesIndexNoResponse("currency");
                 }
             }
             else
@@ -616,13 +711,17 @@ namespace OsEngine.Market.Servers.TData
             {
                 RootResponse root = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(response);
 
-                Dictionary<string, TSecurityResponse>.Enumerator enumerator = root.Instruments.GetEnumerator();
+                // snapshot-удаление: Remove при активном перечислении — undefined behavior (BUG-0657)
+                List<string> keysToRemove = new List<string>();
 
-                while (enumerator.MoveNext())
+                foreach (KeyValuePair<string, TSecurityResponse> pair in root.Instruments)
                 {
-                    if (enumerator.Current.Value.ClassCode != "TQCB" && enumerator.Current.Value.ClassCode != "TQOB")
-                        root.Instruments.Remove(enumerator.Current.Key);
+                    if (pair.Value.ClassCode != "TQCB" && pair.Value.ClassCode != "TQOB")
+                        keysToRemove.Add(pair.Key);
                 }
+
+                for (int i = 0; i < keysToRemove.Count; i++)
+                    root.Instruments.Remove(keysToRemove[i]);
 
                 List<TSecurityResponse> tqbrInstruments = new List<TSecurityResponse>(root.Instruments.Values);
 
@@ -659,8 +758,12 @@ namespace OsEngine.Market.Servers.TData
                 {
                     RootResponse candlesRoot = System.Text.Json.JsonSerializer.Deserialize<RootResponse>(candlesInfoResponse);
 
-                    List<TSecurityResponse> tqcbSecCandles = new List<TSecurityResponse>(candlesRoot.Instruments.Values)
-                        .FindAll(instrument => instrument.ClassCode == "TQCB" || instrument.ClassCode == "TQOB");
+                    List<TSecurityResponse> candlesIndexRecords = CandlesIndexRecords(candlesRoot);
+
+                    List<TSecurityResponse> tqcbSecCandles = candlesIndexRecords
+                        .FindAll(instrument => (instrument.ClassCode == "TQCB" || instrument.ClassCode == "TQOB") && !string.IsNullOrWhiteSpace(instrument.Ticker));
+
+                    LogCandlesIndexResult("bond", "TQCB,TQOB", candlesIndexRecords.Count, tqcbSecCandles.Count, candlesInfoResponse);
 
                     if (tqcbSecCandles.Count > 0)
                     {
@@ -668,6 +771,10 @@ namespace OsEngine.Market.Servers.TData
 
                         CombineDataBySecurities(_candlesArchivesInfoBond, tqcbSecCandles);
                     }
+                }
+                else
+                {
+                    LogCandlesIndexNoResponse("bond");
                 }
             }
             else
@@ -693,7 +800,7 @@ namespace OsEngine.Market.Servers.TData
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
 
@@ -842,6 +949,15 @@ namespace OsEngine.Market.Servers.TData
                             continue;
                         }
                     }
+                }
+
+                // Обрезка по запрошенному окну: дневной coarse-фильтр файлов (:803/:829) пропускает хвост пограничного дня, после AddHours(3) в GetCandlesFromCsv он протекает за endTime
+                allCandles.RemoveAll(c => c.TimeStart < startTime || c.TimeStart >= endTime);
+
+                if (allCandles.Count == 0)
+                {
+                    // BUG-0657: архивы нашлись и скачались, а свечей в окне нет — молчаливый пустой ответ неотличим от отказа (GZZ6 W2 в tr382)
+                    SendLogMessage($"No candles for {secKey} in window {startTime:dd.MM.yyyy}-{endTime:dd.MM.yyyy} after parsing {urls.Count} archive(s)", LogMessageType.Warning);
                 }
 
                 return ConvertCandlesToRequestedTimeFrame(allCandles, timeFrameBuilder);
@@ -1158,6 +1274,16 @@ namespace OsEngine.Market.Servers.TData
 
                 allTrades.Sort(CompareTradesByTime);
 
+                // Таймстемпы в архивах UTC, при парсинге сдвиг +3ч (CsvFastParser); отбор файлов дневной
+                // inclusive — без обрезки голова/хвост пограничного дня уходят за границы окна.
+                allTrades.RemoveAll(t => t.Time < startTime || t.Time >= endTime);
+
+                if (allTrades.Count == 0)
+                {
+                    // Intraday-окно в безтиковом разрыве: по-дневный «No trades» не пишется, пустота молчаливая.
+                    SendLogMessage($"No ticks for {security.NameFull} in window {startTime:yyyy-MM-dd HH:mm:ss} - {endTime:yyyy-MM-dd HH:mm:ss}", LogMessageType.Warning);
+                }
+
                 return allTrades;
             }
             catch (Exception ex)
@@ -1288,7 +1414,11 @@ namespace OsEngine.Market.Servers.TData
                     else
                     {
                         string content = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                        SendLogMessage($"Error response: {response.StatusCode}-{content}", LogMessageType.Error);
+                        // content — сырое тело ответа (HTML отказа CDN многострочный, до десятков КБ): single-line и кап 4000 — одна Error-строка и живые грепы (прецедент 0382 R1)
+                        string body = (content ?? "").Replace("\r", " ").Replace("\n", " ");
+                        if (body.Length > 4000) body = body.Substring(0, 4000) + "…";
+
+                        SendLogMessage($"Error response: {response.StatusCode}-{response.ReasonPhrase}. Body: {body}. Url: {_baseUrl}{url}", LogMessageType.Error);
                         return null;
                     }
                 }
@@ -1405,7 +1535,28 @@ namespace OsEngine.Market.Servers.TData
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "TData";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

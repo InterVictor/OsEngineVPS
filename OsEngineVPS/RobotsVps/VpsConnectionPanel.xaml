@@ -158,8 +158,10 @@
                                 ToolTip="File manager of the VPS: robots, indicators, settings and logs of every terminal — upload, download, copy, move, rename, delete to trash"/>
                         <Button Name="ButtonCleanLogs" Content="Clean logs" Width="100" Height="26" Margin="0,0,5,0" Click="ButtonCleanLogs_Click"
                                 ToolTip="Deletes the selected terminal's log files except today's and trims the system journal to 7 days"/>
+                        <Button Name="ButtonSystemUpdates" Content="System updates..." Width="120" Height="26" Margin="0,0,5,0" Click="ButtonSystemUpdates_Click"
+                                ToolTip="Ubuntu packages and kernel of the VPS: shows what is waiting and installs it after a confirmation; the terminals keep running, a reboot is offered separately"/>
                         <Button Name="ButtonRebootVps" Content="Reboot VPS" Width="100" Height="26" Margin="0,0,5,0" Click="ButtonRebootVps_Click"
-                                ToolTip="Restarts the whole server; the terminals start with it and the connection comes back by itself"/>
+                                ToolTip="Restarts the whole server at the beginning of a candle; the terminals start one by one and are checked against their state before the reboot"/>
                     </StackPanel>
                     <TextBlock Grid.Column="1" Name="TextBlockPackage" VerticalAlignment="Center" Margin="10,0,0,0" Foreground="Gray" TextWrapping="Wrap"/>
                 </Grid>

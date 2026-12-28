@@ -171,7 +171,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                             return;
                         }
                     }
@@ -187,14 +187,14 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                                 return;
                             }
                         }
                     }
 
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
                 else
                 {
@@ -202,7 +202,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
             }
@@ -214,7 +214,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -231,7 +231,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -549,7 +549,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
 
@@ -583,7 +583,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                 {
                                     SendLogMessage("FIX Trade server connection lost. No response for too long", LogMessageType.Error);
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
                             else
@@ -713,7 +713,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
             {
                 if (_allSecuritiesLoaded)
                 {
-                    SecurityEvent(_securities);
+                    SecurityEvent?.Invoke(_securities);
                     return;
                 }
                 SendLogMessage("Securities not dowloaded. Wait, please", LogMessageType.System);
@@ -724,7 +724,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -747,7 +747,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
 
@@ -776,13 +776,13 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
 
         #region 6 Sockets creation
 
-        private string _socketLockerHistoricalReplay = "socketLockerFastTwimeHistoricalReplay";
-        private string _socketLockerInstruments = "socketLockerFastTwimeInstruments";
-        private string _socketLockerTradesSnapshots = "socketLockerFastTwimeTradeSnapshots";
-        private string _socketLockerTradesIncremental = "socketLockerFastTwimeTradesIncremental";
-        private string _socketLockerOrdersSnapshots = "socketLockerFastTwimeOrdersSnapshots";
-        private string _socketLockerOrdersIncremental = "socketLockerFastTwimeOrdersIncremental";
-        private string _socketLockerTrading = "_socketLockerFIXTradeFastTwime";
+        private readonly object _socketLockerHistoricalReplay = new object();
+        private readonly object _socketLockerInstruments = new object();
+        private readonly object _socketLockerTradesSnapshots = new object();
+        private readonly object _socketLockerTradesIncremental = new object();
+        private readonly object _socketLockerOrdersSnapshots = new object();
+        private readonly object _socketLockerOrdersIncremental = new object();
+        private readonly object _socketLockerTrading = new object();
 
         private TcpClient _fixTradeTcpClient;
         private NetworkStream _fixTradeStream;
@@ -1036,7 +1036,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
 
                 }
@@ -1048,7 +1048,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -1085,7 +1085,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             else
@@ -1094,7 +1094,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -1117,7 +1117,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             _msgSeqNum++;
@@ -1288,7 +1288,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -1493,7 +1493,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
 
                 }
@@ -1537,7 +1537,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -1573,7 +1573,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -1625,7 +1625,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                         order.TimeCallBack = DateTime.UtcNow.AddHours(3);
                                         order.Comment = "This order was withdrawn by the exchange due to the expiration date";
 
-                                        MyOrderEvent(order);
+                                        MyOrderEvent?.Invoke(order);
                                     }
                                     _ordersForClearing.Clear();
                                 }
@@ -1746,7 +1746,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                 trade.Side = groupVal.GetString("OrderSide") == "1" ? Side.Buy : Side.Sell;
                                 trade.Volume = groupVal.GetString("MDEntrySize").ToDecimal();
 
-                                NewTradesEvent(trade);
+                                NewTradesEvent?.Invoke(trade);
 
                                 WriteLogTrades($"Получен трейд в СИСТЕМУ: RptSeq: {RptSeqFromTrades}, Инструмент: {trade.SecurityNameCode}, {trade.Side}, Цена: {trade.Price}, Время: {trade.Time}, Объем: {trade.Volume}");
                             }
@@ -1794,7 +1794,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -1828,7 +1828,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -2173,7 +2173,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                     }
 
                                     // отправили первый стакан
-                                    MarketDepthEvent(marketDepth);
+                                    MarketDepthEvent?.Invoke(marketDepth);
 
                                     WriteLogOrders($"Первый стакан по инструменту {_secNameById[nameID]} отправлен.");
 
@@ -2195,7 +2195,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                             else
                             {
                                 // отправили первый стакан
-                                MarketDepthEvent(marketDepth);
+                                MarketDepthEvent?.Invoke(marketDepth);
 
                                 WriteLogOrders($"Первый стакан по инструменту {_secNameById[nameID]} отправлен.");
 
@@ -2429,7 +2429,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 RemoveInactiveLevels(_controlDepths[NameID], marketDepth, NameID);
             }
 
-            MarketDepthEvent(marketDepth);
+            MarketDepthEvent?.Invoke(marketDepth);
         }
 
         private void RemoveInactiveLevels(ControlFastDepth controlDepth, MarketDepth sourceDepth, string NameID)
@@ -2764,7 +2764,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
 
                     break;
@@ -2809,7 +2809,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                         orderFail.TimeCallBack = DateTime.UtcNow.AddHours(3);
                         orderFail.SecurityNameCode = _newOrdersTwime[index].SecurityNameCode;
                         orderFail.Side = _newOrdersTwime[index].Side;
-                        MyOrderEvent(orderFail);
+                        MyOrderEvent?.Invoke(orderFail);
 
                         SendLogMessage($"Ордер {index} отклонен", LogMessageType.Error);
 
@@ -2879,7 +2879,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
 
                         _ordersForClearing[order.NumberUser] = order;
 
-                        MyOrderEvent(order);
+                        MyOrderEvent?.Invoke(order);
                     }
                     else
                     {
@@ -2927,7 +2927,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                             _ordersForClearing.Remove(canceledOrder.NumberUser);
                         }
 
-                        MyOrderEvent(canceledOrder);
+                        MyOrderEvent?.Invoke(canceledOrder);
                     }
                     else
                     {
@@ -2968,7 +2968,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
 
                         WriteLogTradingServerEvent(PrintOrderReport(changedOrder));
 
-                        MyOrderEvent(changedOrder);
+                        MyOrderEvent?.Invoke(changedOrder);
                     }
                     else
                     {
@@ -3029,14 +3029,14 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
 
                         WriteLogTradingServerEvent($"Ордер содержит трейд: {trdRep}");
 
-                        MyTradeEvent(trade);
+                        MyTradeEvent?.Invoke(trade);
 
                         if (_ordersForClearing.ContainsKey(executionOrder.NumberUser))
                         {
                             _ordersForClearing.Remove(executionOrder.NumberUser);
                         }
 
-                        MyOrderEvent(executionOrder);
+                        MyOrderEvent?.Invoke(executionOrder);
                     }
                     else
                     {
@@ -3191,7 +3191,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                 orderFail.State = OrderStateType.Fail;
                                 orderFail.TimeCallBack = DateTime.UtcNow.AddHours(3);
 
-                                MyOrderEvent(orderFail);
+                                MyOrderEvent?.Invoke(orderFail);
 
                                 _newOrdersFix.Remove(RefSeqNum);
                             }
@@ -3462,7 +3462,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 trade.Time = TransactionTime;
                 trade.Side = order.Side;
 
-                MyTradeEvent(trade);
+                MyTradeEvent?.Invoke(trade);
             }
 
             WriteLogTradingServerEvent(PrintOrderReport(order));
@@ -3479,7 +3479,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                 }
             }
 
-            MyOrderEvent(order);
+            MyOrderEvent?.Invoke(order);
         }
 
         /// Восстановление данных по TCP
@@ -3661,7 +3661,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -3677,7 +3677,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
                         }
@@ -3699,7 +3699,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
 
@@ -3765,7 +3765,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
 
@@ -3781,7 +3781,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
                             }
@@ -3804,7 +3804,7 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
 
@@ -4548,16 +4548,16 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
 
         #region 11 Log
 
-        private string _logLockTrade = "locker for trades stream ";
+        private readonly object _logLockTrade = new object();
         private StreamWriter _logFileTrades = new StreamWriter($"Engine\\Log\\MoexFixFastTwimeConnectorLogs\\FAST_Trades_{DateTime.Now:dd-MM-yyyy}.txt");
 
-        private string _logLockOrder = "locker for orders stream";
+        private readonly object _logLockOrder = new object();
         private StreamWriter _logFileOrders = new StreamWriter($"Engine\\Log\\MoexFixFastTwimeConnectorLogs\\FAST_Orders_{DateTime.Now:dd-MM-yyyy}.txt");
 
-        private string _logLockTrading = "locker for incoming trade messages";
+        private readonly object _logLockTrading = new object();
         private StreamWriter _logTradingMsg = new StreamWriter($"Engine\\Log\\MoexFixFastTwimeConnectorLogs\\TradingServerLog_{DateTime.Now:dd-MM-yyyy}.txt", false, Encoding.UTF8);
 
-        private string _logLockRecover = "locker for Recover";
+        private readonly object _logLockRecover = new object();
         private StreamWriter _logFileRecover = new StreamWriter($"Engine\\Log\\MoexFixFastTwimeConnectorLogs\\DataRecoveryLog_{DateTime.Now:dd-MM-yyyy}.txt");
 
         private void WriteLogTrades(string message)
@@ -4622,7 +4622,28 @@ namespace OsEngine.Market.Servers.MoexFixFastTwimeFutures
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "MoexFixFastTwimeFutures";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         #endregion

@@ -10,7 +10,7 @@ terminal. A separate program, built on the OsEngine of this fork (`../project/Os
 | `Program.cs` | entry point: runs `OsEngine.App` (themes, window styles) with `MainUi` as the start window |
 | `MainUi.xaml(.cs)` | main window: **Settings** button + one tab per VPS terminal, each with the Robots.VPS workspace |
 | `RobotsVps/` | the VPS client: connection and administration window (`RobotsVpsUi`), workspace (`RobotsVpsLiteClone`), chart, journals, files, MCP access… — see `RobotsVps/ARCHITECTURE.md` |
-| `RobotsVps/Provisioning/` | `osengine-setup.sh`, `osengine-update.sh` — copied to `bin\Debug\VpsServer\` |
+| `RobotsVps/Provisioning/` | `osengine-setup.sh`, `osengine-update.sh`, `osengine-sysupdate.sh` — copied to `bin\Debug\VpsServer\` |
 
 OsEngine itself (`project/OsEngine`) keeps the server side used by the VPS terminals (MCP tools) and is otherwise the
 official program; `OsEngineVps.InternalsVisibleTo.cs` there lets this program use OsEngine's internal window parts.

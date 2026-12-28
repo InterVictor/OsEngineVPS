@@ -18,6 +18,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 
 namespace OsEngine.Market.Servers.Bitfinex
@@ -73,6 +74,11 @@ namespace OsEngine.Market.Servers.Bitfinex
         {
             try
             {
+                lock (_portfolioValueBeginsLock)
+                {
+                    _portfolioValueBegins.Clear();
+                }
+
                 _publicKey = ((ServerParameterString)ServerParameters[0]).Value;
                 _secretKey = ((ServerParameterPassword)ServerParameters[1]).Value;
 
@@ -111,14 +117,14 @@ namespace OsEngine.Market.Servers.Bitfinex
                 {
                     SendLogMessage($"No connection to Bitfinex server. Code:{response.StatusCode}, Error:{response.Content}", LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception exception)
             {
                 SendLogMessage("Connection cannot be open Bitfinex. exception:" + exception.ToString(), LogMessageType.Error);
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -131,6 +137,11 @@ namespace OsEngine.Market.Servers.Bitfinex
                 _securities?.Clear();
                 _portfolios?.Clear();
                 _subscribedSecurities?.Clear();
+
+                lock (_portfolioValueBeginsLock)
+                {
+                    _portfolioValueBegins.Clear();
+                }
 
                 DeleteWebSocketConnection();
             }
@@ -151,7 +162,7 @@ namespace OsEngine.Market.Servers.Bitfinex
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -245,6 +256,12 @@ namespace OsEngine.Market.Servers.Bitfinex
                             continue;
                         }
 
+                        if (string.IsNullOrEmpty(symbol) || string.IsNullOrEmpty(price) || string.IsNullOrEmpty(volume))
+                        {
+                            SendLogMessage($"GetSecurities> Skip ticker without price or volume. Symbol:{symbol}", LogMessageType.Error);
+                            continue;
+                        }
+
                         Security newSecurity = new Security();
 
                         newSecurity.Exchange = ServerType.BitfinexSpot.ToString();
@@ -271,10 +288,7 @@ namespace OsEngine.Market.Servers.Bitfinex
                         securities.Add(newSecurity);
                     }
 
-                    if (SecurityEvent != null)
-                    {
-                        SecurityEvent(securities);
-                    }
+                    SecurityEvent?.Invoke(securities);
                 }
                 else
                 {
@@ -396,6 +410,33 @@ namespace OsEngine.Market.Servers.Bitfinex
 
         private RateGate _rateGatePortfolio = new RateGate(1, TimeSpan.FromMilliseconds(750));
 
+        private readonly object _portfoliosSyncLock = new object();
+
+        // Wallet updates ('wu' and REST wallets) carry only the current BALANCE ([2]);
+        // the API has no start-of-period metric (docs: ws-auth-wallets / rest-auth-wallets).
+        // Latch the first observed balance per currency so ValueBegin keeps the engine-wide
+        // "balance at session start" semantics; reset on Connect/Dispose (TraderNet pattern).
+        private readonly Dictionary<string, decimal> _portfolioValueBegins = new Dictionary<string, decimal>();
+
+        private readonly object _portfolioValueBeginsLock = new object();
+
+        private decimal GetOrLatchPortfolioValueBegin(string currency, decimal observedBalance)
+        {
+            lock (_portfolioValueBeginsLock)
+            {
+                decimal begin;
+
+                if (_portfolioValueBegins.TryGetValue(currency, out begin))
+                {
+                    return begin;
+                }
+
+                _portfolioValueBegins[currency] = observedBalance;
+
+                return observedBalance;
+            }
+        }
+
         public void GetPortfolios()
         {
             CreateQueryPortfolio();
@@ -418,51 +459,224 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
-                    Portfolio portfolio = new Portfolio();
+                    List<PositionOnBoard> positions = new List<PositionOnBoard>();
 
-                    portfolio.Number = "BitfinexSpotPortfolio";
-                    portfolio.ValueBegin = 1;
-                    portfolio.ValueCurrent = 1;
-
-                    List<List<string>> wallets = JsonConvert.DeserializeObject<List<List<string>>>(response.Content);
+                    // BUG-0547: docs/reference/rest-auth-wallets Wallet layout is a 7-element array:
+                    // [5]=LAST_CHANGE (String|Null) + [6]=LAST_CHANGE_METADATA — optional JSON object
+                    // present on rows with a ledger change (live tr320: rows 0 and 2 carry the object,
+                    // TRX row has [5]=Null). Typed List<List<string>> threw JsonReaderException
+                    // (Newtonsoft reports Path '[0][5]' — buffer off-by-one, the object is at [6])
+                    // and the WHOLE REST snapshot was lost on every call. Parse rows as JToken,
+                    // read [0..4] as strings, ignore [5]/[6] regardless of their type.
+                    List<List<JToken>> wallets = JsonConvert.DeserializeObject<List<List<JToken>>>(response.Content);
 
                     for (int i = 0; i < wallets.Count; i++)
                     {
-                        List<string> wallet = wallets[i];
+                        List<JToken> wallet = wallets[i];
 
-                        if (wallet[0].ToString() == "exchange")
+                        // BUG-0547 S-3/G1: Null and Boolean in [0]..[2] corrupt the money path
+                        // (null currency -> ArgumentNullException in the latch, Null balance ->
+                        // phantom position latched at 0 for the session, negative ValueBlocked),
+                        // so such rows are malformed too. [3] is unused; [4]=Null is the
+                        // documented BUG-0534 edge — there only structured tail cells stay skipped.
+                        if (wallet == null
+                            || wallet.Count < 5
+                            || IsMalformedWalletCell(wallet[0])
+                            || IsMalformedWalletCell(wallet[1])
+                            || IsMalformedWalletCell(wallet[2])
+                            || IsStructuredWalletCell(wallet[3])
+                            || IsStructuredWalletCell(wallet[4]))
+                        {
+                            SendLogMessage("CreateQueryPortfolio> malformed wallet row. Index:" + i, LogMessageType.Error);
+                            continue;
+                        }
+
+                        string walletType = WalletCellToString(wallet[0]);
+                        string currency = WalletCellToString(wallet[1]);
+                        string balance = WalletCellToString(wallet[2]);
+                        string available = WalletCellToString(wallet[4]);
+
+                        if (walletType == "exchange")
                         {
                             PositionOnBoard position = new PositionOnBoard();
 
                             position.PortfolioName = "BitfinexSpotPortfolio";
-                            position.SecurityNameCode = wallet[1].ToString();
-                            position.ValueBegin = wallet[2].ToString().ToDecimal();
-                            position.ValueCurrent = wallet[4].ToString().ToDecimal();
+                            position.SecurityNameCode = currency;
+                            position.ValueBegin = GetOrLatchPortfolioValueBegin(currency, balance.ToDecimal());
 
-                            if (wallet[4] != null)
+                            if (available != null)
                             {
-                                position.ValueBlocked = wallet[2].ToString().ToDecimal() - wallet[4].ToString().ToDecimal();
+                                position.ValueCurrent = available.ToDecimal();
+                                position.ValueBlocked = balance.ToDecimal() - available.ToDecimal();
                             }
                             else
                             {
+                                // BUG-0534: [4]=BALANCE_AVAILABLE — Float/Null по docs/reference/ws-auth-wallets
+                                // (shared Wallet layout, «available balance is null if the value has not yet
+                                // been calculated»): фолбэк на [2]=BALANCE, та же семантика, что WS 'wu' (fix/bug-0514)
+                                position.ValueCurrent = balance.ToDecimal();
                                 position.ValueBlocked = 0;
+                                SendLogMessage("CreateQueryPortfolio> Available balance not calculated. Wallet: "
+                                    + position.SecurityNameCode + ". Fallback to BALANCE", LogMessageType.System);
                             }
 
-                            portfolio.SetNewPosition(position);
+                            positions.Add(position);
                         }
                     }
 
-                    _portfolios.Add(portfolio);
-
-                    if (_portfolios.Count != 0)
-                    {
-                        PortfolioEvent?.Invoke(_portfolios);
-                    }
+                    SyncPortfolio(positions);
                 }
                 else
                 {
                     SendLogMessage($"Portfolio request error. Code:{response.StatusCode}, Error:{response.Content}", LogMessageType.Error);
                 }
+            }
+            catch (Exception exception)
+            {
+                SendLogMessage(exception.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private static bool IsStructuredWalletCell(JToken cell)
+        {
+            return cell != null && (cell.Type == JTokenType.Object || cell.Type == JTokenType.Array);
+        }
+
+        private static bool IsMalformedWalletCell(JToken cell)
+        {
+            return cell == null
+                || cell.Type == JTokenType.Null
+                || cell.Type == JTokenType.Boolean
+                || cell.Type == JTokenType.Object
+                || cell.Type == JTokenType.Array;
+        }
+
+        private static string WalletCellToString(JToken cell)
+        {
+            if (cell == null || cell.Type == JTokenType.Null)
+            {
+                return null;
+            }
+
+            // JValue formats Float by current culture; the old raw-text reader was
+            // invariant — keep cells (money values) culture-independent
+            if (cell is JValue value
+                && (value.Type == JTokenType.Integer || value.Type == JTokenType.Float))
+            {
+                return ((IFormattable)value.Value).ToString(null, System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            return cell.ToString();
+        }
+
+        /// <summary>
+        /// Bitfinex exposes exactly one portfolio. A REST snapshot and every WS 'wu' frame must update
+        /// the existing entry in place (SetNewPosition); a new entry per frame grew _portfolios without
+        /// bound (bug-0521). REST (AServer thread) and WS (socket thread) are serialised by the lock.
+        /// </summary>
+        private void SyncPortfolio(List<PositionOnBoard> positions)
+        {
+            lock (_portfoliosSyncLock)
+            {
+                Portfolio portfolio = _portfolios.Find(p => p.Number == "BitfinexSpotPortfolio");
+
+                if (portfolio == null)
+                {
+                    portfolio = new Portfolio();
+
+                    portfolio.Number = "BitfinexSpotPortfolio";
+                    portfolio.ValueBegin = 1;
+                    portfolio.ValueCurrent = 1;
+                    portfolio.ServerType = ServerType.BitfinexSpot;
+
+                    _portfolios.Add(portfolio);
+                }
+
+                for (int i = 0; i < positions.Count; i++)
+                {
+                    portfolio.SetNewPosition(positions[i]);
+                }
+
+                PortfolioEvent?.Invoke(_portfolios);
+            }
+        }
+
+        /// <summary>
+        /// Docs (ws-auth-wallets): the authenticated channel 0 automatically delivers a full wallets
+        /// snapshot [0,"ws",[[TYPE,CURRENCY,BALANCE,UNSETTLED,BALANCE_AVAILABLE,...],...]] on every
+        /// subscribe/reconnect. The frame had no branch in PrivateMessageReader and was silently
+        /// dropped (bug-0526). Field semantics mirror the 'wu' WS path and the REST wallets path.
+        /// </summary>
+        private void UpdatePortfolioSnapshot(string json)
+        {
+            try
+            {
+                List<object> root = JsonConvert.DeserializeObject<List<object>>(json);
+
+                if (root == null || root.Count < 3 || root[2] == null)
+                {
+                    SendLogMessage("UpdatePortfolioSnapshot> Invalid wallets snapshot frame", LogMessageType.Error);
+                    return;
+                }
+
+                List<List<object>> wallets =
+                    JsonConvert.DeserializeObject<List<List<object>>>(root[2].ToString());
+
+                if (wallets == null || wallets.Count == 0)
+                {
+                    SendLogMessage("UpdatePortfolioSnapshot> Empty wallets snapshot", LogMessageType.System);
+                    return;
+                }
+
+                List<PositionOnBoard> positions = new List<PositionOnBoard>();
+
+                for (int i = 0; i < wallets.Count; i++)
+                {
+                    List<object> wallet = wallets[i];
+
+                    if (wallet == null || wallet.Count < 5 || wallet[2] == null)
+                    {
+                        SendLogMessage("UpdatePortfolioSnapshot> Malformed wallet entry skipped", LogMessageType.Error);
+                        continue;
+                    }
+
+                    // [5]=DESCRIPTION/[6]=META не читаем: на счёте с реальной историей сделок live (tr314)
+                    // они приходят объектами, и binding строки List<string> ронял весь кадр
+                    // (JsonReaderException). Читаемое поле — то же, что у 'wu'
+                    if (wallet[0] as string == "exchange" && wallet[1] != null)
+                    {
+                        PositionOnBoard position = new PositionOnBoard();
+
+                        position.PortfolioName = "BitfinexSpotPortfolio";
+                        position.SecurityNameCode = wallet[1].ToString();
+
+                        decimal balance = Convert.ToDecimal(wallet[2]);
+                        position.ValueBegin = balance;
+
+                        if (wallet[4] != null)
+                        {
+                            position.ValueCurrent = Convert.ToDecimal(wallet[4]);
+                            position.ValueBlocked = balance - Convert.ToDecimal(wallet[4]);
+                        }
+                        else
+                        {
+                            // [4]=BALANCE_AVAILABLE is Float/Null по docs ("null if the value has not yet
+                            // been calculated") — фолбэк на [2], та же семантика, что 'wu' (bug-0514) и REST (BUG-0534)
+                            position.ValueCurrent = balance;
+                            position.ValueBlocked = 0;
+                        }
+
+                        positions.Add(position);
+                    }
+                }
+
+                if (positions.Count == 0)
+                {
+                    SendLogMessage("UpdatePortfolioSnapshot> Snapshot without exchange wallets", LogMessageType.System);
+                    return;
+                }
+
+                SyncPortfolio(positions);
             }
             catch (Exception exception)
             {
@@ -590,9 +804,14 @@ namespace OsEngine.Market.Servers.Bitfinex
                         newTrade.Id = tradeList[i][0].ToString();
                         newTrade.Time = TimeManager.GetDateTimeFromTimeStamp(Convert.ToInt64(tradeList[i][1]));
                         newTrade.SecurityNameCode = security;
-                        decimal amount = tradeList[i][2].ToString().ToDecimal();
+                        // BUG-0509: numeric payload fields are Float per Bitfinex v2 docs, boxed Double after
+                        // JsonConvert<List<object>>. ToString()+culture parser zeroes dust (|v|<1e-4) under
+                        // comma cultures; Convert.To* reads the boxed value directly, null->0. String paths
+                        // (wallets REST :427, candles :830, CreateMyTrade :2870) stay as-is: Newtonsoft
+                        // ReadAsString for List<List<string>> deserializes JSON numbers invariantly.
+                        decimal amount = Convert.ToDecimal(tradeList[i][2]);
                         newTrade.Volume = Math.Abs(amount);
-                        newTrade.Price = (tradeList[i][3]).ToString().ToDecimal();
+                        newTrade.Price = Convert.ToDecimal(tradeList[i][3]);
                         newTrade.Side = amount > 0 ? Side.Buy : Side.Sell;
 
                         trades.Add(newTrade);
@@ -931,7 +1150,7 @@ namespace OsEngine.Market.Servers.Bitfinex
 
         private string _webSocketPrivateUrl = "wss://api.bitfinex.com/ws/2";
 
-        private string _lockerCheckActivateionSockets = "lockerCheckActivateionSockets";
+        private readonly object _lockerCheckActivateionSockets = new object();
 
         private List<WebSocket> _webSocketPublicMarketDepths = new List<WebSocket>();
 
@@ -954,7 +1173,15 @@ namespace OsEngine.Market.Servers.Bitfinex
                     FIFOListWebSocketPublicMarketDepthsMessage = new ConcurrentQueue<string>();
                 }
 
-                _webSocketPublicMarketDepths.Add(CreateNewPublicMarketDepthsSocket());
+                WebSocket webSocketNew = CreateNewPublicMarketDepthsSocket();
+
+                if (webSocketNew == null)
+                {
+                    SendLogMessage("CreatePublicWebSocketMarketDepthsConnect: public socket factory failed, connection incomplete", LogMessageType.Warning);
+                    return;
+                }
+
+                _webSocketPublicMarketDepths.Add(webSocketNew);
             }
             catch (Exception ex)
             {
@@ -996,7 +1223,15 @@ namespace OsEngine.Market.Servers.Bitfinex
                     FIFOListWebSocketPublicTradesMessage = new ConcurrentQueue<string>();
                 }
 
-                _webSocketPublicTrades.Add(CreateNewPublicTradesSocket());
+                WebSocket webSocketNew = CreateNewPublicTradesSocket();
+
+                if (webSocketNew == null)
+                {
+                    SendLogMessage("CreatePublicWebSocketTradesConnect: public socket factory failed, connection incomplete", LogMessageType.Warning);
+                    return;
+                }
+
+                _webSocketPublicTrades.Add(webSocketNew);
             }
             catch (Exception ex)
             {
@@ -1067,6 +1302,12 @@ namespace OsEngine.Market.Servers.Bitfinex
                     {
                         WebSocket webSocketPublicMarketDepthsNew = _webSocketPublicMarketDepths[i];
 
+                        if (webSocketPublicMarketDepthsNew == null)
+                        {
+                            SendLogMessage("teardown MarketDepths skipped null socket at index " + i, LogMessageType.System);
+                            continue;
+                        }
+
                         webSocketPublicMarketDepthsNew.OnOpen -= WebSocketPublicMarketDepthsNew_OnOpen;
                         webSocketPublicMarketDepthsNew.OnClose -= WebSocketPublicMarketDepthsNew_OnClose;
                         webSocketPublicMarketDepthsNew.OnMessage -= WebSocketPublicMarketDepthsNew_OnMessage;
@@ -1079,9 +1320,9 @@ namespace OsEngine.Market.Servers.Bitfinex
                         webSocketPublicMarketDepthsNew = null;
                     }
                 }
-                catch
+                catch (Exception error)
                 {
-                    // ignore
+                    SendLogMessage(error.ToString(), LogMessageType.Error);
                 }
 
                 _webSocketPublicMarketDepths.Clear();
@@ -1095,6 +1336,12 @@ namespace OsEngine.Market.Servers.Bitfinex
                     {
                         WebSocket webSocketPublicTradesNew = _webSocketPublicTrades[i];
 
+                        if (webSocketPublicTradesNew == null)
+                        {
+                            SendLogMessage("teardown Trades skipped null socket at index " + i, LogMessageType.System);
+                            continue;
+                        }
+
                         webSocketPublicTradesNew.OnOpen -= WebSocketPublicTradesNew_OnOpen;
                         webSocketPublicTradesNew.OnClose -= WebSocketPublicTradesNew_OnClose;
                         webSocketPublicTradesNew.OnMessage -= WebSocketPublicTradesNew_OnMessage;
@@ -1107,9 +1354,9 @@ namespace OsEngine.Market.Servers.Bitfinex
                         webSocketPublicTradesNew = null;
                     }
                 }
-                catch
+                catch (Exception error)
                 {
-                    // ignore
+                    SendLogMessage(error.ToString(), LogMessageType.Error);
                 }
 
                 _webSocketPublicTrades.Clear();
@@ -1125,9 +1372,9 @@ namespace OsEngine.Market.Servers.Bitfinex
                     _webSocketPrivate.OnError -= WebSocketPrivate_Error;
                     _webSocketPrivate.CloseAsync();
                 }
-                catch
+                catch (Exception error)
                 {
-                    // ignore
+                    SendLogMessage(error.ToString(), LogMessageType.Error);
                 }
 
                 _webSocketPrivate = null;
@@ -1336,6 +1583,8 @@ namespace OsEngine.Market.Servers.Bitfinex
 
         private void WebSocketPrivate_Opened(object sender, EventArgs e)
         {
+            _privateFrameBufferedLogged = false;
+            _privateAuthBufferedLogged = false;
             try
             {
                 GenerateAuthenticate();
@@ -1360,7 +1609,7 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1402,8 +1651,11 @@ namespace OsEngine.Market.Servers.Bitfinex
         {
             try
             {
-                if (ServerStatus == ServerConnectStatus.Disconnect
-                    || e?.Data == null
+                // Статус-гейт убран: auth-ответ и chan-0 снапшоты приходят до флипа ServerStatus
+                // и терялись. Кадры окна до активации буферизуются очередью; рост ограничен
+                // периодом до ближайшего реконнекта/Dispose, роутер читает по FIFO после флипа,
+                // Connect() пересоздаёт очередь
+                if (e?.Data == null
                     || string.IsNullOrEmpty(e?.Data))
                 {
                     return;
@@ -1424,11 +1676,49 @@ namespace OsEngine.Market.Servers.Bitfinex
                     return;
                 }
 
+                if (ServerStatus == ServerConnectStatus.Disconnect)
+                {
+                    LogPrivateFrameBufferedBeforeActivation(e.Data);
+                }
+
                 FIFOListWebSocketPrivateMessage?.Enqueue(e.Data);
             }
             catch (Exception exception)
             {
                 SendLogMessage(exception.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private bool _privateFrameBufferedLogged;
+        private bool _privateAuthBufferedLogged;
+
+        // Фиксированные сообщения, payload не логируется: в кадре могут быть ключи и номера портфелей
+        private void LogPrivateFrameBufferedBeforeActivation(string data)
+        {
+            // Сбой логирования поглощается: helper вызывается из WS-callback приёма, выпущенное
+            // исключение (бьющий или неподписанный LogMessageEvent) убило бы receive-луп
+            // WebSocketOsEngine и кадр; флаг ставим только после успеха, чтобы неудачная попытка
+            // не глушила buffered-строки всей сессии
+            try
+            {
+                if (data.IndexOf("\"event\":\"auth\"", StringComparison.Ordinal) >= 0)
+                {
+                    if (_privateAuthBufferedLogged)
+                    {
+                        return;
+                    }
+                    SendLogMessage("WebSocket private authentication received before sockets activation. Buffered.", LogMessageType.System);
+                    _privateAuthBufferedLogged = true;
+                }
+                else if (!_privateFrameBufferedLogged)
+                {
+                    SendLogMessage("WebSocket private frame buffered before sockets activation.", LogMessageType.System);
+                    _privateFrameBufferedLogged = true;
+                }
+            }
+            catch (Exception)
+            {
+                // Молча: логгер здесь — сам источник отказа, логировать отказ им же нельзя
             }
         }
 
@@ -1510,7 +1800,7 @@ namespace OsEngine.Market.Servers.Bitfinex
                     if (ServerStatus != ServerConnectStatus.Connect)
                     {
                         ServerStatus = ServerConnectStatus.Connect;
-                        ConnectEvent();
+                        ConnectEvent?.Invoke();
                     }
 
                     SendLogMessage("All sockets activated.", LogMessageType.System);
@@ -1624,8 +1914,6 @@ namespace OsEngine.Market.Servers.Bitfinex
                     }
                 }
 
-                _subscribedSecurities.Add(security.Name);
-
                 if (_webSocketPublicMarketDepths.Count == 0
                     || _webSocketPublicTrades.Count == 0)
                 {
@@ -1635,47 +1923,74 @@ namespace OsEngine.Market.Servers.Bitfinex
                 WebSocket webSocketPublicMarketDepths = _webSocketPublicMarketDepths[_webSocketPublicMarketDepths.Count - 1];
                 WebSocket webSocketPublicTrades = _webSocketPublicTrades[_webSocketPublicTrades.Count - 1];
 
+                if (webSocketPublicMarketDepths == null
+                    || webSocketPublicTrades == null)
+                {
+                    SendLogMessage("CreateSubscribeMessageWebSocket: public socket missing. subscribe skipped, no public socket", LogMessageType.Warning);
+                    return;
+                }
+
+                if (webSocketPublicMarketDepths.ReadyState != WebSocketState.Open
+                    || webSocketPublicTrades.ReadyState != WebSocketState.Open)
+                {
+                    SendLogMessage($"CreateSubscribeMessageWebSocket: public socket not open, subscribe skipped for {security.Name}. MD ready={webSocketPublicMarketDepths.ReadyState} TR ready={webSocketPublicTrades.ReadyState}", LogMessageType.Warning);
+                    return;
+                }
+
+                // The dedup gate never retries a recorded name, so record it only when both public sockets are present.
+                _subscribedSecurities.Add(security.Name);
+
+                bool rotateNow = _subscribedSecurities.Count != 0
+                    && _subscribedSecurities.Count % 15 == 0;
+
                 if (webSocketPublicMarketDepths.ReadyState == WebSocketState.Open
                     && webSocketPublicTrades.ReadyState == WebSocketState.Open
-                    && _subscribedSecurities.Count != 0
-                    && _subscribedSecurities.Count % 15 == 0)
+                    && rotateNow)
                 {
                     // creating a new socket
                     WebSocket newSocketMarketDepths = CreateNewPublicMarketDepthsSocket();
                     WebSocket newSocketTrades = CreateNewPublicTradesSocket();
 
-                    DateTime timeEndMarketDepths = DateTime.Now.AddSeconds(10);
-                    while (newSocketMarketDepths.ReadyState != WebSocketState.Open)
+                    if (newSocketMarketDepths == null
+                        || newSocketTrades == null)
                     {
-                        Thread.Sleep(500);
-
-                        if (timeEndMarketDepths < DateTime.Now)
+                        SendLogMessage("CreateSubscribeMessageWebSocket: socket rotation skipped, new public socket is null. Sending continues on current sockets", LogMessageType.Warning);
+                    }
+                    else
+                    {
+                        DateTime timeEndMarketDepths = DateTime.Now.AddSeconds(10);
+                        while (newSocketMarketDepths.ReadyState != WebSocketState.Open)
                         {
-                            break;
+                            Thread.Sleep(500);
+
+                            if (timeEndMarketDepths < DateTime.Now)
+                            {
+                                break;
+                            }
                         }
-                    }
 
-                    if (newSocketMarketDepths.ReadyState == WebSocketState.Open)
-                    {
-                        _webSocketPublicMarketDepths.Add(newSocketMarketDepths);
-                        webSocketPublicMarketDepths = newSocketMarketDepths;
-                    }
-
-                    DateTime timeEndTrades = DateTime.Now.AddSeconds(10);
-                    while (newSocketTrades.ReadyState != WebSocketState.Open)
-                    {
-                        Thread.Sleep(500);
-
-                        if (timeEndTrades < DateTime.Now)
+                        if (newSocketMarketDepths.ReadyState == WebSocketState.Open)
                         {
-                            break;
+                            _webSocketPublicMarketDepths.Add(newSocketMarketDepths);
+                            webSocketPublicMarketDepths = newSocketMarketDepths;
                         }
-                    }
 
-                    if (newSocketTrades.ReadyState == WebSocketState.Open)
-                    {
-                        _webSocketPublicTrades.Add(newSocketTrades);
-                        webSocketPublicTrades = newSocketTrades;
+                        DateTime timeEndTrades = DateTime.Now.AddSeconds(10);
+                        while (newSocketTrades.ReadyState != WebSocketState.Open)
+                        {
+                            Thread.Sleep(500);
+
+                            if (timeEndTrades < DateTime.Now)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (newSocketTrades.ReadyState == WebSocketState.Open)
+                        {
+                            _webSocketPublicTrades.Add(newSocketTrades);
+                            webSocketPublicTrades = newSocketTrades;
+                        }
                     }
                 }
 
@@ -1707,22 +2022,24 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                     if (webSocketPublicMarketDepths != null && webSocketPublicMarketDepths?.ReadyState == WebSocketState.Open)
                     {
-                        int depthCount = _depthDictionary.Count;
+                        List<int> depthChanIds;
 
-                        int k = 0;
-
-                        while (k < depthCount)
+                        lock (_channelDictionariesLocker)
                         {
-                            int chanId = new List<int>(_depthDictionary.Keys)[k];
+                            depthChanIds = new List<int>(_depthDictionary.Keys);
 
-                            string message = "{\"event\":\"unsubscribe\",\"chanId\":" + chanId + "}";
-
-                            webSocketPublicMarketDepths.SendAsync(message);
-
-                            k++;
+                            _depthDictionary.Clear();
                         }
 
-                        _depthDictionary.Clear();
+                        // Send outside the lock: its sync throw raises OnError -> SendLogMessage on the holding thread
+                        // (WebSocketOsEngine.cs :223); UI-marshalling log subscribers (Log.cs :1360) then deadlock
+                        // against AServer.Delete() waiting on the same locker
+                        for (int k = 0; k < depthChanIds.Count; k++)
+                        {
+                            string message = "{\"event\":\"unsubscribe\",\"chanId\":" + depthChanIds[k] + "}";
+
+                            webSocketPublicMarketDepths.SendAsync(message);
+                        }
                     }
                 }
 
@@ -1732,22 +2049,22 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                     if (webSocketPublicTrades != null && webSocketPublicTrades?.ReadyState == WebSocketState.Open)
                     {
-                        int tradeCount = _tradeDictionary.Count;
+                        List<int> tradeChanIds;
 
-                        int j = 0;
-
-                        while (j < tradeCount)
+                        lock (_channelDictionariesLocker)
                         {
-                            int chanId = new List<int>(_tradeDictionary.Keys)[j];
+                            tradeChanIds = new List<int>(_tradeDictionary.Keys);
 
-                            string message = "{\"event\":\"unsubscribe\",\"chanId\":" + chanId + "}";
-
-                            webSocketPublicTrades.SendAsync(message);
-
-                            j++;
+                            _tradeDictionary.Clear();
                         }
 
-                        _tradeDictionary.Clear();
+                        // Send outside the lock, see depth block above
+                        for (int j = 0; j < tradeChanIds.Count; j++)
+                        {
+                            string message = "{\"event\":\"unsubscribe\",\"chanId\":" + tradeChanIds[j] + "}";
+
+                            webSocketPublicTrades.SendAsync(message);
+                        }
                     }
                 }
 
@@ -1772,6 +2089,9 @@ namespace OsEngine.Market.Servers.Bitfinex
         private int _currentChannelIdDepth;
 
         private int _channelIdTrade;
+
+        // chanId->symbol dictionaries: written by WS reader threads; Dispose (UnsubscribeFromAllChannels) clears them from AServer daemon, UI or MCP thread (AServer.Delete)
+        private readonly object _channelDictionariesLocker = new object();
 
         private Dictionary<int, string> _tradeDictionary = new Dictionary<int, string>();
 
@@ -1808,10 +2128,13 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                         int key = Convert.ToInt32(responseDepth.ChanId);
 
-                        if (!_depthDictionary.ContainsKey(key))
+                        lock (_channelDictionariesLocker)
                         {
-                            _depthDictionary.Add(key, responseDepth.Symbol);
-                            _currentChannelIdDepth = key;
+                            if (!_depthDictionary.ContainsKey(key))
+                            {
+                                _depthDictionary.Add(key, responseDepth.Symbol);
+                                _currentChannelIdDepth = key;
+                            }
                         }
                     }
 
@@ -1880,15 +2203,49 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                         int key = Convert.ToInt32(responseTrade.ChanId);
 
-                        if (!_tradeDictionary.ContainsKey(key))
+                        lock (_channelDictionariesLocker)
                         {
-                            _tradeDictionary.Add(key, responseTrade.Symbol);
-                            _channelIdTrade = key;
+                            if (!_tradeDictionary.ContainsKey(key))
+                            {
+                                _tradeDictionary.Add(key, responseTrade.Symbol);
+                                _channelIdTrade = key;
+                            }
                         }
                     }
 
-                    if ((message.Contains("te")
-                        || message.Contains("tu"))
+                    // Snapshot frame [chanId,[[...]]] arrives on every subscribe/resubscribe.
+                    // It is logged and dropped here: it must not reach UpdateTrade below.
+                    // Own try-catch so a malformed frame cannot trigger the reader-level
+                    // 5-second sleep in the outer catch. Guard before any element access.
+                    if (message.Contains("[["))
+                    {
+                        try
+                        {
+                            List<object> root = JsonConvert.DeserializeObject<List<object>>(message);
+
+                            System.Collections.IList snapshot = root != null && root.Count >= 2
+                                ? root[1] as System.Collections.IList
+                                : null;
+
+                            if (snapshot != null)
+                            {
+                                SendLogMessage("Trades snapshot on channel " + Convert.ToInt32(root[0])
+                                    + ": " + snapshot.Count + " trades. Not replayed", LogMessageType.System);
+
+                                continue;
+                            }
+                        }
+                        catch (Exception exception)
+                        {
+                            SendLogMessage("Trades snapshot parse failed: " + exception.Message, LogMessageType.Error);
+                        }
+                    }
+
+                    // Live updates (te/tu) only. Snapshot replay is a deliberate rejection:
+                    // NewTradesEvent is a forward-only live tape, history is loaded via
+                    // GetTickDataToSecurity. Re-subscription after reconnect is on the
+                    // consumer (NeedToReconnectEvent), the connector keeps no channel state.
+                    if (message.Contains("te")
                         && _channelIdTrade != 0
                         && !message.Contains("event"))
                     {
@@ -1944,7 +2301,7 @@ namespace OsEngine.Market.Servers.Bitfinex
                         else
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                             SendLogMessage($"WebSocket authentication error: Invalid public or secret key: {authResponse.Msg}", LogMessageType.Error);
                         }
                     }
@@ -1959,6 +2316,10 @@ namespace OsEngine.Market.Servers.Bitfinex
                     else if (message.StartsWith("[0,\"wu\",["))
                     {
                         UpdatePortfolio(message);
+                    }
+                    else if (message.StartsWith("[0,\"ws\",["))
+                    {
+                        UpdatePortfolioSnapshot(message);
                     }
                 }
                 catch (Exception exception)
@@ -2030,22 +2391,22 @@ namespace OsEngine.Market.Servers.Bitfinex
                 {
                     List<object> value = snapshot[i];
 
-                    decimal amount = (value[2]).ToString().ToDecimal();
+                    decimal amount = Convert.ToDecimal(value[2]);
 
                     if (amount > 0)
                     {
                         bids.Add(new MarketDepthLevel()
                         {
-                            Bid = (value[2]).ToString().ToDouble(),
-                            Price = (value[0]).ToString().ToDouble(),
+                            Bid = Convert.ToDouble(value[2]),
+                            Price = Convert.ToDouble(value[0]),
                         });
                     }
                     else
                     {
                         asks.Add(new MarketDepthLevel()
                         {
-                            Ask = Math.Abs((value[2]).ToString().ToDouble()),
-                            Price = (value[0]).ToString().ToDouble(),
+                            Ask = Math.Abs(Convert.ToDouble(value[2])),
+                            Price = Convert.ToDouble(value[0]),
                         });
                     }
                 }
@@ -2095,11 +2456,28 @@ namespace OsEngine.Market.Servers.Bitfinex
                     return;
                 }
 
-                List<object> update = JsonConvert.DeserializeObject<List<object>>(root[1].ToString());
+                List<object> update = root[1] == null
+                    ? null
+                    : JsonConvert.DeserializeObject<List<object>>(root[1].ToString());
+
+                // Bitfinex sends [chanId,[]] as the initial book snapshot of a symbol whose book is
+                // empty (thin pairs, caught live: [157041,[]] on tCH100:UST). Zero book entries is
+                // not malformed data: docs list BOOK_ENTRIES as an array of currently active entries.
+                // Nothing to apply -> skip quietly, keep it out of the server error log.
+                if (update != null && update.Count == 0)
+                {
+                    SendLogMessage("UpdateDepth> Empty book snapshot. Symbol: "
+                        + GetSymbolByKeyInDepth(Convert.ToInt32(root[0])) + ", Channel: " + root[0], LogMessageType.System);
+
+                    return;
+                }
 
                 if (update == null || update.Count < 3)
                 {
-                    SendLogMessage("UpdateDepth> Invalid update data", LogMessageType.Error);
+                    string raw = message.Length > 200 ? message.Substring(0, 200) : message;
+
+                    SendLogMessage("UpdateDepth> Invalid update data. Frame: " + raw, LogMessageType.Error);
+
                     return;
                 }
 
@@ -2119,9 +2497,10 @@ namespace OsEngine.Market.Servers.Bitfinex
                     return;
                 }
 
-                double price = (update[0]).ToString().ToDouble();
+                double price = Convert.ToDouble(update[0]);
+                // count is Int per v2 docs (live run: boxed Int64) — culture-safe as-is
                 double count = (update[1]).ToString().ToDouble();
-                double amount = (update[2]).ToString().ToDouble();
+                double amount = Convert.ToDouble(update[2]);
 
                 needDepth.Time = ServerTime;
 
@@ -2232,18 +2611,16 @@ namespace OsEngine.Market.Servers.Bitfinex
 
         private void UpdateTrade(string message)
         {
-            //if (message.Contains("tu"))
-            //{
-            //    return;
-            //}
+            // tu (trade updated) comes for the same trade as te with identical id and payload (Bitfinex WS v2):
+            // only te is routed in PublicMessageTradesReader, otherwise NewTradesEvent fires twice per trade.
 
             try
             {
                 List<object> root = JsonConvert.DeserializeObject<List<object>>(message);
 
-                if (root == null && root.Count < 2)
+                if (root == null || root.Count < 3 || root[2] == null)
                 {
-                    SendLogMessage("UpdateTrade> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateTrade> Root json empty or too short", LogMessageType.Error);
                     return;
                 }
 
@@ -2251,9 +2628,18 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                 int channelId = Convert.ToInt32(root[0]);
 
-                if (tradeData == null && tradeData.Count < 4)
+                if (tradeData == null || tradeData.Count < 4)
                 {
-                    SendLogMessage("UpdateTrade> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateTrade> Trade payload json empty or too short", LogMessageType.Error);
+                    return;
+                }
+
+                // Рабочий гейт формы кадра: выше стоящие проверки намеренно не исправлены
+                // (линия BUG-0501); без них null/короткий массив дали бы молчаливый нулевой
+                // трейд, т.к. Convert.ToDecimal(null)=0. Текст Error — штатный.
+                if (tradeData == null || tradeData.Count < 4 || tradeData[2] == null || tradeData[3] == null)
+                {
+                    SendLogMessage("UpdateTrade> Trade payload fields are null", LogMessageType.Error);
                     return;
                 }
 
@@ -2261,18 +2647,26 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                 newTrade.SecurityNameCode = GetSymbolByKeyInTrades(channelId);
                 newTrade.Id = tradeData[0].ToString();
-                newTrade.Price = tradeData[3].ToString().ToDecimal();
+                // BUG-0498: число берём из boxed-значения напрямую. ToString() текущей культуры
+                // на comma-culture даёт «4,12E-05» для |Double|<1e-4, а ToDecimal()->ToDouble()
+                // парсит экспоненту только по InvariantCulture и молча возвращает 0.
+                newTrade.Price = Convert.ToDecimal(tradeData[3]);
 
-                decimal volume = tradeData[2].ToString().ToDecimal();
+                decimal volume = Convert.ToDecimal(tradeData[2]);
 
-                if (volume < 0)
-                {
-                    volume = Math.Abs(volume);
-                }
-
-                newTrade.Volume = volume;
-                newTrade.Side = volume > 0 ? Side.Buy : Side.Sell;
+                // BUG-0500: сторона по знаку сырого AMOUNT (Bitfinex WS v2: AMOUNT<0 = продан).
+                // Ранее Math.Abs стирал знак до ветки Side, и все тейды становились Buy.
+                newTrade.Side = volume < 0 ? Side.Sell : Side.Buy;
+                newTrade.Volume = Math.Abs(volume);
                 newTrade.Time = TimeManager.GetDateTimeFromTimeStamp(Convert.ToInt64(tradeData[1]));
+
+                // BUG-0498: пыльные трейды (<1e-4) раньше терялись в нуль; строка подтверждает
+                // работу парсинга на живом потоке
+                if (newTrade.Volume > 0 && newTrade.Volume < 0.0001m)
+                {
+                    SendLogMessage("UpdateTrade> Dust Trade Parsed. Sec: " + newTrade.SecurityNameCode
+                        + " Volume: " + newTrade.Volume, LogMessageType.System);
+                }
 
                 NewTradesEvent?.Invoke(newTrade);
             }
@@ -2301,9 +2695,9 @@ namespace OsEngine.Market.Servers.Bitfinex
                 }
                 List<object> tradeData = JsonConvert.DeserializeObject<List<object>>(tradeDataJson);
 
-                if (tradeData == null)
+                if (tradeData == null || tradeData.Count < 11)
                 {
-                    SendLogMessage("UpdateMyTrade> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateMyTrade> Trade payload json is null", LogMessageType.Error);
                     return;
                 }
 
@@ -2312,9 +2706,9 @@ namespace OsEngine.Market.Servers.Bitfinex
                 myTrade.Time = TimeManager.GetDateTimeFromTimeStamp(Convert.ToInt64(tradeData[2]));
                 myTrade.SecurityNameCode = Convert.ToString(tradeData[1]);
                 myTrade.NumberOrderParent = (tradeData[3]).ToString();
-                myTrade.Price = (tradeData[7]).ToString().ToDecimal();
+                myTrade.Price = Convert.ToDecimal(tradeData[7]);
                 myTrade.NumberTrade = (tradeData[0]).ToString();
-                decimal volume = (tradeData[4]).ToString().ToDecimal();
+                decimal volume = Convert.ToDecimal(tradeData[4]);
                 myTrade.Side = volume > 0 ? Side.Buy : Side.Sell;
 
                 if (volume < 0)
@@ -2326,7 +2720,7 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                 if (myTrade.SecurityNameCode.StartsWith("t" + commissionSecName))
                 {
-                    myTrade.Volume = volume + tradeData[9].ToString().ToDecimal();
+                    myTrade.Volume = volume + Convert.ToDecimal(tradeData[9]);
                 }
                 else
                 {
@@ -2349,17 +2743,17 @@ namespace OsEngine.Market.Servers.Bitfinex
             {
                 List<object> rootArray = JsonConvert.DeserializeObject<List<object>>(message);
 
-                if (rootArray == null)
+                if (rootArray == null || rootArray.Count < 3)
                 {
-                    SendLogMessage("UpdateOrder> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateOrder> Root json is null", LogMessageType.Error);
                     return;
                 }
 
                 List<object> orderDataList = JsonConvert.DeserializeObject<List<object>>(rootArray[2].ToString());
 
-                if (orderDataList == null)
+                if (orderDataList == null || orderDataList.Count < 17)
                 {
-                    SendLogMessage("UpdateOrder> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateOrder> Order payload json is null", LogMessageType.Error);
                     return;
                 }
 
@@ -2373,13 +2767,13 @@ namespace OsEngine.Market.Servers.Bitfinex
                 {
                     updateOrder.NumberUser = Convert.ToInt32(orderDataList[2]);
                 }
-                catch
+                catch (Exception error)
                 {
-                    // ignore
+                    SendLogMessage(error.ToString(), LogMessageType.Error);
                 }
 
                 updateOrder.NumberMarket = (orderDataList[0]).ToString();
-                updateOrder.Side = (orderDataList[7]).ToString().ToDecimal() > 0 ? Side.Buy : Side.Sell;
+                updateOrder.Side = Convert.ToDecimal(orderDataList[7]) > 0 ? Side.Buy : Side.Sell;
                 updateOrder.State = GetOrderState((orderDataList[13]).ToString());
 
                 string typeOrder = (orderDataList[8]).ToString();
@@ -2394,9 +2788,9 @@ namespace OsEngine.Market.Servers.Bitfinex
                     updateOrder.TypeOrder = OrderPriceType.Market;
                 }
 
-                updateOrder.Price = (orderDataList[16]).ToString().ToDecimal();
+                updateOrder.Price = Convert.ToDecimal(orderDataList[16]);
                 updateOrder.ServerType = ServerType.BitfinexSpot;
-                decimal volume = (orderDataList[7]).ToString().ToDecimal();
+                decimal volume = Convert.ToDecimal(orderDataList[7]);
 
                 if (volume < 0)
                 {
@@ -2431,12 +2825,7 @@ namespace OsEngine.Market.Servers.Bitfinex
                     return;
                 }
 
-                Portfolio portfolio = new Portfolio();
-
-                portfolio.Number = "BitfinexSpotPortfolio";
-                portfolio.ValueBegin = 1;
-                portfolio.ValueCurrent = 1;
-                portfolio.ServerType = ServerType.BitfinexSpot;
+                List<PositionOnBoard> positions = new List<PositionOnBoard>();
 
                 if (wallet[0].ToString() == "exchange")
                 {
@@ -2444,26 +2833,27 @@ namespace OsEngine.Market.Servers.Bitfinex
 
                     position.PortfolioName = "BitfinexSpotPortfolio";
                     position.SecurityNameCode = wallet[1].ToString();
-                    position.ValueCurrent = wallet[2].ToString().ToDecimal();
-                    position.ValueBegin = wallet[2].ToString().ToDecimal();
+                    // Docs (ws-auth-wallets): [2]=BALANCE total, [4]=BALANCE_AVAILABLE is the current one,
+                    // null while not calculated yet -> fall back to [2]. Mirrors REST path (CreateQueryPortfolio).
+                    decimal balance = Convert.ToDecimal(wallet[2]);
+
+                    // Begin latched at first snapshot of this currency (see _portfolioValueBegins).
+                    position.ValueBegin = GetOrLatchPortfolioValueBegin(wallet[1].ToString(), balance);
+                    position.ValueCurrent = wallet[4] != null ? Convert.ToDecimal(wallet[4]) : balance;
 
                     if (wallet[4] != null)
                     {
-                        position.ValueBlocked = wallet[2].ToString().ToDecimal() - wallet[4].ToString().ToDecimal();
+                        position.ValueBlocked = balance - Convert.ToDecimal(wallet[4]);
                     }
                     else
                     {
                         position.ValueBlocked = 0;
                     }
-                    portfolio.SetNewPosition(position);
+
+                    positions.Add(position);
                 }
 
-                _portfolios.Add(portfolio);
-
-                if (_portfolios.Count > 0)
-                {
-                    PortfolioEvent?.Invoke(_portfolios);
-                }
+                SyncPortfolio(positions);
             }
             catch (Exception exception)
             {
@@ -2689,7 +3079,7 @@ namespace OsEngine.Market.Servers.Bitfinex
                         return;
                     }
 
-                    order.Price = orderDataArray[16].ToString().ToDecimal();
+                    order.Price = Convert.ToDecimal(orderDataArray[16]);
                     order.State = GetOrderState(orderDataArray[13].ToString());
 
                     SendLogMessage("Order change price. New price: " + order.Price
@@ -2758,22 +3148,22 @@ namespace OsEngine.Market.Servers.Bitfinex
                         {
                             activeOrder.NumberUser = Convert.ToInt32(orderData[2]);
                         }
-                        catch
+                        catch (Exception error)
                         {
-                            // ignore
+                            SendLogMessage(error.ToString(), LogMessageType.Error);
                         }
 
                         activeOrder.NumberMarket = orderData[0].ToString();
-                        activeOrder.Side = (orderData[7]).ToString().ToDecimal() > 0 ? Side.Buy : Side.Sell;
+                        activeOrder.Side = Convert.ToDecimal(orderData[7]) > 0 ? Side.Buy : Side.Sell;
                         activeOrder.State = GetOrderState(orderData[13].ToString());
-                        decimal volume = orderData[7].ToString().ToDecimal();
+                        decimal volume = Convert.ToDecimal(orderData[7]);
 
                         if (volume < 0)
                         {
                             volume = Math.Abs(volume);
                         }
                         activeOrder.Volume = volume;
-                        activeOrder.Price = orderData[16].ToString().ToDecimal();
+                        activeOrder.Price = Convert.ToDecimal(orderData[16]);
                         activeOrder.PortfolioNumber = "BitfinexSpotPortfolio";
 
                         orders.Add(activeOrder);
@@ -2886,9 +3276,9 @@ namespace OsEngine.Market.Servers.Bitfinex
                             {
                                 userNumber = Convert.ToInt32(tradeData[11]);
                             }
-                            catch
+                            catch (Exception error)
                             {
-                                // ignore
+                                SendLogMessage(error.ToString(), LogMessageType.Error);
                             }
 
                             if (numberUser == userNumber)
@@ -2987,7 +3377,7 @@ namespace OsEngine.Market.Servers.Bitfinex
                                 historyOrder.TimeCallBack = TimeManager.GetDateTimeFromTimeStamp(Convert.ToInt64(orderData[4]));
                                 historyOrder.ServerType = ServerType.BitfinexSpot;
                                 historyOrder.SecurityNameCode = orderData[3]?.ToString();
-                                historyOrder.Side = orderData[7]?.ToString().ToDecimal() > 0 ? Side.Buy : Side.Sell;
+                                historyOrder.Side = Convert.ToDecimal(orderData[7]) > 0 ? Side.Buy : Side.Sell;
                                 historyOrder.State = GetOrderState(orderData[13]?.ToString());
                                 string typeOrder = orderData[8].ToString();
 
@@ -3000,14 +3390,14 @@ namespace OsEngine.Market.Servers.Bitfinex
                                     historyOrder.TypeOrder = OrderPriceType.Market;
                                 }
 
-                                decimal volume = orderData[7].ToString().ToDecimal();
+                                decimal volume = Convert.ToDecimal(orderData[7]);
 
                                 if (volume < 0)
                                 {
                                     volume = Math.Abs(volume);
                                 }
 
-                                historyOrder.Price = orderData[16].ToString().ToDecimal();
+                                historyOrder.Price = Convert.ToDecimal(orderData[16]);
                                 historyOrder.PortfolioNumber = "BitfinexSpotPortfolio";
                                 historyOrder.Volume = volume;
 
@@ -3055,9 +3445,12 @@ namespace OsEngine.Market.Servers.Bitfinex
         {
             string symbol = "";
 
-            if (_tradeDictionary.TryGetValue(channelId, out symbol))
+            lock (_channelDictionariesLocker)
             {
-                return symbol;
+                if (_tradeDictionary.TryGetValue(channelId, out symbol))
+                {
+                    return symbol;
+                }
             }
             return null;
         }
@@ -3066,9 +3459,12 @@ namespace OsEngine.Market.Servers.Bitfinex
         {
             string symbol = "";
 
-            if (_depthDictionary.TryGetValue(channelId, out symbol))
+            lock (_channelDictionariesLocker)
             {
-                return symbol;
+                if (_depthDictionary.TryGetValue(channelId, out symbol))
+                {
+                    return symbol;
+                }
             }
             return null;
         }
@@ -3105,6 +3501,15 @@ namespace OsEngine.Market.Servers.Bitfinex
                 request.AddHeader("accept", "application/json");
                 IRestResponse response = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePublicQuery error. Url: " + _baseUrl + path + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 return response;
             }
             catch (Exception ex)
@@ -3136,6 +3541,15 @@ namespace OsEngine.Market.Servers.Bitfinex
                 }
 
                 IRestResponse response = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePrivateQuery error. Url: " + _baseUrl + path + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 return response;
             }
@@ -3169,7 +3583,28 @@ namespace OsEngine.Market.Servers.Bitfinex
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "BitfinexSpot";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         #endregion

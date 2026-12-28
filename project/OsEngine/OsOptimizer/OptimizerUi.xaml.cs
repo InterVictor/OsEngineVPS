@@ -4,6 +4,7 @@
 */
 
 using OsEngine.Entity;
+using OsEngine.Charts;
 using OsEngine.Language;
 using OsEngine.Market.Servers.Tester;
 using OsEngine.OsTrader.Panels;
@@ -48,6 +49,7 @@ namespace OsEngine.OsOptimizer
             _master.NewSecurityEvent += _master_NewSecurityEvent;
             _master.DateTimeStartEndChange += _master_DateTimeStartEndChange;
             _master.TestReadyEvent += _master_TestReadyEvent;
+            _master.RunStartedEvent += _master_RunStartedEvent;
             _master.TimeToEndChangeEvent += _master_TimeToEndChangeEvent;
 
             CreateTableSources();
@@ -62,9 +64,20 @@ namespace OsEngine.OsOptimizer
                 ComboBoxThreadsCount.Items.Add(i);
             }
 
-            ComboBoxThreadsCount.SelectedItem = _master.ThreadsCount;
+            // FEATURE-0139 (AC1/AC5): значение показывается через Text — редактируемый
+            // ComboBox отображает любое 1..256, включая вне списка 1..50 (ловушка SelectedItem)
+            _appliedThreadsCount = _master.ThreadsCount;
+            ComboBoxThreadsCount.Text = _master.ThreadsCount.ToString(CultureInfo.InvariantCulture);
             CreateThreadsProgressBars();
             ComboBoxThreadsCount.SelectionChanged += ComboBoxThreadsCount_SelectionChanged;
+            ComboBoxThreadsCount.PreviewKeyDown += ComboBoxThreadsCount_PreviewKeyDown;
+            ComboBoxThreadsCount.LostFocus += ComboBoxThreadsCount_LostFocus;
+
+            ComboBoxHangingTestTimeout.Items.Add(30);
+            ComboBoxHangingTestTimeout.Items.Add(60);
+            ComboBoxHangingTestTimeout.Items.Add(120);
+            ComboBoxHangingTestTimeout.SelectedItem = _master.HangingTestTimeoutSeconds;
+            ComboBoxHangingTestTimeout.SelectionChanged += ComboBoxHangingTestTimeout_SelectionChanged;
 
             TextBoxStartPortfolio.Text = _master.StartDeposit.ToString();
             TextBoxStartPortfolio.TextChanged += TextBoxStartPortfolio_TextChanged;
@@ -233,11 +246,21 @@ namespace OsEngine.OsOptimizer
 
                 _isClosed = true;
 
+                // Stop the running grid search on confirmed close before the master is detached.
+                _master?.Stop();
+
                 OptimizerMaster.Master = null;
+
+                // The storage worker keeps firing events after close and each event reaches Save().
+                _master.Storage.ClearDelete();
 
                 _master.StrategyChangedEvent -= _master_StrategyChangedEvent;
 
                 ComboBoxThreadsCount.SelectionChanged -= ComboBoxThreadsCount_SelectionChanged;
+                ComboBoxThreadsCount.PreviewKeyDown -= ComboBoxThreadsCount_PreviewKeyDown;
+                ComboBoxThreadsCount.LostFocus -= ComboBoxThreadsCount_LostFocus;
+
+                ComboBoxHangingTestTimeout.SelectionChanged -= ComboBoxHangingTestTimeout_SelectionChanged;
 
                 TextBoxStartPortfolio.TextChanged -= TextBoxStartPortfolio_TextChanged;
                 CommissionTypeComboBox.SelectionChanged -= CommissionTypeComboBoxOnSelectionChanged;
@@ -276,6 +299,7 @@ namespace OsEngine.OsOptimizer
                 _master.NewSecurityEvent -= _master_NewSecurityEvent;
                 _master.DateTimeStartEndChange -= _master_DateTimeStartEndChange;
                 _master.TestReadyEvent -= _master_TestReadyEvent;
+                _master.RunStartedEvent -= _master_RunStartedEvent;
                 _master.TimeToEndChangeEvent -= _master_TimeToEndChangeEvent;
                 _master.NeedToMoveUiToEvent -= _master_NeedToMoveUiToEvent;
 
@@ -300,6 +324,12 @@ namespace OsEngine.OsOptimizer
                         _master?.SendLogMessage(ex.ToString(), LogMessageType.Error);
                     }
                     _chartSeriesResult = null;
+                }
+
+                if (_dialogScreenerTab != null)
+                {
+                    _dialogScreenerTab.DialogClosed -= Screener_DialogClosed;
+                    _dialogScreenerTab = null;
                 }
 
                 _master = null;
@@ -546,9 +576,41 @@ namespace OsEngine.OsOptimizer
             CheckBoxCacheIndicatorsIsOn.IsEnabled = true;
         }
 
+        private void ApplyRunStartedUi()
+        {
+            ButtonGo.Content = OsLocalization.Optimizer.Label32;
+            StopUserActivity();
+
+            ProgressBarPrime.Value = 0;
+
+            if (_progressBars != null && _progressBars.Count > 0)
+            {
+                for (int i2 = 0; i2 < _progressBars.Count; i2++)
+                {
+                    _progressBars[i2].Value = 0;
+                }
+            }
+        }
+
+        private void _master_RunStartedEvent()
+        {
+            if (_isClosed)
+            {
+                return;
+            }
+
+            if (!ButtonGo.Dispatcher.CheckAccess())
+            {
+                ButtonGo.Dispatcher.Invoke(_master_RunStartedEvent);
+                return;
+            }
+
+            ApplyRunStartedUi();
+        }
+
         private DateTime _lastTestEndEventTime = DateTime.MinValue;
 
-        private string _testEndEventLocker = "testEndEventLocker";
+        private readonly object _testEndEventLocker = new object();
 
         private void _master_TestReadyEvent(List<OptimizerFazeReport> reports)
         {
@@ -560,19 +622,24 @@ namespace OsEngine.OsOptimizer
                 return;
             }
 
+            // Stop raises one final event with partial reports; drop it once the tab is closed.
+            if (_isClosed)
+            {
+                return;
+            }
+
             lock (_testEndEventLocker)
             {
-                if (_lastTestEndEventTime.AddSeconds(3) > DateTime.Now)
-                {
-                    return;
-                }
-
-                _lastTestEndEventTime = DateTime.Now;
                 _reports = reports;
                 RepaintResults();
-                ShowResultDialog();
                 _testIsEnd = true;
 
+                // Only the result dialog is throttled: every terminal event must apply reports and end state.
+                if (_lastTestEndEventTime.AddSeconds(3) <= DateTime.Now)
+                {
+                    _lastTestEndEventTime = DateTime.Now;
+                    ShowResultDialog();
+                }
             }
         }
 
@@ -719,16 +786,178 @@ namespace OsEngine.OsOptimizer
 
         #region Progress bars
 
+        /// <summary>FEATURE-0139 (AC3): полезный бюджет высоты области баров, пикселей (410 минус 10 отступов)</summary>
+        private const int ProgressAreaBudget = 400;
+
+        /// <summary>FEATURE-0139 (AC3): единая высота прогресс-бара от числа потоков и бюджета;
+        /// при N &lt;= 50 сохраняется привычные 8px</summary>
+        public static int BarHeight(int threadsCount, int budget)
+        {
+            return threadsCount <= 50 ? 8 : Math.Max(1, budget / threadsCount);
+        }
+
+        /// <summary>FEATURE-0139 (AC3): высота области GridThreadsProgress; одинакова с MinHeight</summary>
+        public static int ProgressAreaHeight(int threadsCount)
+        {
+            return threadsCount * BarHeight(threadsCount, ProgressAreaBudget) + 10;
+        }
+
+        /// <summary>FEATURE-0139: последнее применённое значение — основа откатов поля (AC2)</summary>
+        private int _appliedThreadsCount = 1;
+
+        /// <summary>FEATURE-0139 (AC9): флаг подавления — блокирует применение через
+        /// SelectionChanged при внутреннем выставлении поля и рекурсию событие→поле→сеттер→событие</summary>
+        private bool _threadsApplying;
+
         private void ComboBoxThreadsCount_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             try
             {
-                CreateThreadsProgressBars();
+                if (_threadsApplying)
+                {
+                    return;
+                }
+
+                object item = ComboBoxThreadsCount.SelectedItem;
+                if (item is int)
+                {
+                    ApplyThreadsCount((int)item, false);
+                }
             }
             catch (Exception ex)
             {
                 _master?.SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
+        }
+
+        private void ComboBoxThreadsCount_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            // FEATURE-0139 (AC1): Enter применяет ручной ввод и гасит дальнейшую обработку combos.
+            // Открытый dropdown: Enter работает штатно (подтверждает пункт и закрывает список).
+            if (e.Key == System.Windows.Input.Key.Return && !ComboBoxThreadsCount.IsDropDownOpen)
+            {
+                e.Handled = true;
+                CommitThreadsTextInput();
+            }
+        }
+
+        private void ComboBoxThreadsCount_LostFocus(object sender, RoutedEventArgs e)
+        {
+            CommitThreadsTextInput();
+        }
+
+        /// <summary>FEATURE-0139 (AC1/AC2): коммит ручного ввода по Enter и потере фокуса;
+        /// невалидное — отказ с логом и откатом поля к последнему валидному</summary>
+        private void CommitThreadsTextInput()
+        {
+            try
+            {
+                if (_threadsApplying)
+                {
+                    return;
+                }
+
+                int value;
+                if (OptimizerMaster.TryParseThreadsCount(ComboBoxThreadsCount.Text, out value))
+                {
+                    ApplyThreadsCount(value, false);
+                }
+                else
+                {
+                    RejectThreadsInput();
+                }
+            }
+            catch (Exception error)
+            {
+                _master?.SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        /// <summary>
+        /// FEATURE-0139 (AC2/AC4/AC9): единый путь применения числа потоков.
+        /// Идемпотентен (повтор того же значения — no-op без Save, двойные Enter/LostFocus
+        /// и событие после своего сеттера безопасны); fromMaster — обновление поля и баров
+        /// без повторного вызова сеттера, иначе Save и событие пошли бы по кругу.
+        /// </summary>
+        private void ApplyThreadsCount(int value, bool fromMaster)
+        {
+            if (_threadsApplying)
+            {
+                return;
+            }
+
+            if (!OptimizerMaster.IsValidThreadsCount(value))
+            {
+                RejectThreadsInput();
+                return;
+            }
+
+            if (value == _appliedThreadsCount)
+            {
+                SetThreadsFieldText(value);
+                return;
+            }
+
+            _threadsApplying = true;
+            try
+            {
+                _appliedThreadsCount = value;
+                SetThreadsFieldText(value);
+                CreateThreadsProgressBars();
+
+                if (!fromMaster)
+                {
+                    // сеттер сохраняет в Engine\OptimizerSettings.txt и вызывает TradeSettingsChangedEvent
+                    _master.ThreadsCount = value;
+                }
+            }
+            finally
+            {
+                _threadsApplying = false;
+            }
+        }
+
+        /// <summary>FEATURE-0139 (AC2): невалидный ввод — ошибка в журнал, поле откатывается
+        /// к последнему валидному значению; ThreadsCount и файл не меняются</summary>
+        private void RejectThreadsInput()
+        {
+            _master?.SendLogMessage(OsLocalization.ConvertToLocString(
+                @"Eng:Invalid threads count in the Threads field. Valid range is 1.." + OptimizerMaster.MaxThreadsCount +
+                @"_Ru:Недопустимое число потоков (threads) в поле ввода. Допустимый диапазон 1.." + OptimizerMaster.MaxThreadsCount + @"_"),
+                LogMessageType.Error);
+
+            SetThreadsFieldText(_appliedThreadsCount);
+        }
+
+        /// <summary>FEATURE-0139 (AC9): внутренняя подача значения в поле под флагом подавления,
+        /// чтобы SelectionChanged не вернул его обратно в ApplyThreadsCount</summary>
+        private void SetThreadsFieldText(int value)
+        {
+            string text = value.ToString(CultureInfo.InvariantCulture);
+            bool wasSuppressed = _threadsApplying;
+            _threadsApplying = true;
+            try
+            {
+                if (ComboBoxThreadsCount.Text != text)
+                {
+                    ComboBoxThreadsCount.Text = text;
+                }
+            }
+            finally
+            {
+                _threadsApplying = wasSuppressed;
+            }
+        }
+
+        private void ComboBoxHangingTestTimeout_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (ComboBoxHangingTestTimeout.SelectedItem == null)
+            {
+                return;
+            }
+
+            // Сеттер мастера сохраняет значение в Engine\OptimizerSettings.txt (AC6)
+            _master.HangingTestTimeoutSeconds = (int)ComboBoxHangingTestTimeout.SelectedItem;
         }
 
         private List<ProgressBar> _progressBars;
@@ -742,22 +971,25 @@ namespace OsEngine.OsOptimizer
             }
             _progressBars = new List<ProgressBar>();
 
-            int countThreads = ComboBoxThreadsCount.SelectedIndex + 1;
+            // FEATURE-0139 (AC3): бары от фактического применённого значения, а не SelectedIndex+1;
+            // высота баров и области — единая формула (ловушка 0 при значении вне списка убрана)
+            int countThreads = _appliedThreadsCount;
+            int barHeight = BarHeight(countThreads, ProgressAreaBudget);
+            int height = ProgressAreaHeight(countThreads);
 
             GridThreadsProgress.Children.Clear();
-            GridThreadsProgress.Height = 8 * countThreads + 10;
-            GridThreadsProgress.MinHeight = 8 * countThreads + 10;
+            GridThreadsProgress.Height = height;
+            GridThreadsProgress.MinHeight = height;
 
             for (int i = 0; i < countThreads; i++)
             {
                 ProgressBar bar = new ProgressBar();
-                bar.Margin = new Thickness(0, GridThreadsProgress.Height - 8 - i * 8, 0, i * 8);
+                bar.Margin = new Thickness(0, height - barHeight - i * barHeight, 0, i * barHeight);
                 bar.VerticalAlignment = VerticalAlignment.Top;
-                bar.Height = 8;
+                bar.Height = barHeight;
                 GridThreadsProgress.Children.Add(bar);
                 _progressBars.Add(bar);
             }
-            _master.ThreadsCount = countThreads;
         }
 
         private void PainterProgressArea()
@@ -977,18 +1209,7 @@ namespace OsEngine.OsOptimizer
 
                 if (started)
                 {
-                    ButtonGo.Content = OsLocalization.Optimizer.Label32;
-                    StopUserActivity();
-
-                    ProgressBarPrime.Value = 0;
-
-                    if (_progressBars != null && _progressBars.Count > 0)
-                    {
-                        for (int i2 = 0; i2 < _progressBars.Count; i2++)
-                        {
-                            _progressBars[i2].Value = 0;
-                        }
-                    }
+                    ApplyRunStartedUi();
                 }
                 else if (ButtonGo.Content.ToString() == OsLocalization.Optimizer.Label32)
                 {
@@ -1180,6 +1401,17 @@ namespace OsEngine.OsOptimizer
 
         private void ReloadStrategy()
         {
+            if (_isClosed)
+            {
+                return;
+            }
+
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(ReloadStrategy);
+                return;
+            }
+
             _parameters = _master.Parameters;
             _parametersActive = _master.ParametersOn;
             PaintTableSources();
@@ -1219,7 +1451,11 @@ namespace OsEngine.OsOptimizer
                 TextBoxStartPortfolio.Text = _master.StartDeposit.ToString();
                 CommissionTypeComboBox.SelectedItem = _master.CommissionType.ToString();
                 CommissionValueTextBox.Text = _master.CommissionValue.ToString();
-                ComboBoxThreadsCount.SelectedItem = _master.ThreadsCount.ToString();
+
+                // FEATURE-0139 (AC9): единый путь с подавлением вместо SelectedItem = .ToString()
+                // против int-items — раньше это сбрасывало выделение и через SelectionChanged
+                // записывало ThreadsCount = 0
+                ApplyThreadsCount(_master.ThreadsCount, true);
             }
             catch (Exception error)
             {
@@ -1332,6 +1568,9 @@ namespace OsEngine.OsOptimizer
             {
                 if (_master.ShowDataStorageDialog())
                 {
+                    // A reconfigured dataset makes the saved window stale; the coming reload adopts the new range
+                    _master.ResetDataPeriods();
+
                     if (_master.Fazes != null)
                     {
                         _master.Fazes.Clear();
@@ -1393,6 +1632,17 @@ namespace OsEngine.OsOptimizer
 
         private void _master_NewSecurityEvent(List<Security> securities)
         {
+            if (_isClosed)
+            {
+                return;
+            }
+
+            if (!Dispatcher.CheckAccess())
+            {
+                Dispatcher.Invoke(new Action<List<Security>>(_master_NewSecurityEvent), securities);
+                return;
+            }
+
             PaintTableSources();
         }
 
@@ -1870,37 +2120,56 @@ namespace OsEngine.OsOptimizer
                 {
                     BotTabSimple simpleTab = (BotTabSimple)curTab;
                     simpleTab.ShowConnectorDialog();
-                    simpleTab.DialogClosed += () =>
-                    {
-                        PaintTableSources();
-                    };
+                    simpleTab.DialogClosed -= Sources_DialogClosed_Paint;
+                    simpleTab.DialogClosed += Sources_DialogClosed_Paint;
                 }
                 else if (curTab.TabType == BotTabType.Index)
                 {
                     BotTabIndex simpleTab = (BotTabIndex)curTab;
                     simpleTab.ShowDialog();
-                    simpleTab.DialogClosed += () =>
-                    {
-                        PaintTableSources();
-                    };
+                    simpleTab.DialogClosed -= Sources_DialogClosed_Paint;
+                    simpleTab.DialogClosed += Sources_DialogClosed_Paint;
                 }
                 else if (curTab.TabType == BotTabType.Screener)
                 {
                     BotTabScreener screenerTab = (BotTabScreener)curTab;
                     screenerTab.ShowDialog();
 
-                    screenerTab.DialogClosed += () =>
+                    if (_dialogScreenerTab != null)
                     {
-                        screenerTab.TryLoadTabs();
-                        screenerTab.TryReLoadTabs();
-                        PaintTableSources();
-                    };
+                        _dialogScreenerTab.DialogClosed -= Screener_DialogClosed;
+                    }
+
+                    _dialogScreenerTab = screenerTab;
+                    screenerTab.DialogClosed -= Screener_DialogClosed;
+                    screenerTab.DialogClosed += Screener_DialogClosed;
                 }
             }
             catch (Exception ex)
             {
                 _master?.SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
+        }
+
+        private BotTabScreener _dialogScreenerTab; // bug-0363: one DialogClosed subscription, kept on the last opened screener tab
+
+        private void Sources_DialogClosed_Paint()
+        {
+            PaintTableSources();
+        }
+
+        private void Screener_DialogClosed()
+        {
+            BotTabScreener tab = _dialogScreenerTab;
+
+            if (tab == null)
+            {
+                return;
+            }
+
+            tab.TryLoadTabs();
+            tab.TryReLoadTabs();
+            PaintTableSources();
         }
 
         #endregion
@@ -2980,7 +3249,37 @@ namespace OsEngine.OsOptimizer
 
             try
             {
+                bool validationFailed;
 
+                // Сериализация писателя с геттерами/счётчиком/сейвом (BUG-0386). MessageBox и
+                // перекраска — вне замка: модальный hold под локом фризит всех писателей неограниченно
+                lock (_master.ParametersLock)
+                {
+                    validationFailed = SaveParametersFromTableLocked();
+
+                    if (!validationFailed)
+                    {
+                        _master.SaveStandardParameters();
+                    }
+                }
+
+                if (validationFailed)
+                {
+                    MessageBox.Show(OsLocalization.Optimizer.Message34);
+                    PaintTableParameters();
+                }
+            }
+            catch (Exception ex)
+            {
+                _master?.SendLogMessage(ex.ToString(), LogMessageType.Error);
+                PaintTableParameters();
+            }
+        }
+
+        // Вызывать только под _master.ParametersLock. true — start > stop, вызывающий покажет
+        // Message34 и перекрасит вне замка. Отступы тела сохранены как в исходном методе
+        private bool SaveParametersFromTableLocked()
+        {
                 for (int i_param = 0, i_grid = 0;
                     i_param < _parameters.Count && i_grid < _gridParameters.Rows.Count;
                     i_param++, i_grid++)
@@ -3045,9 +3344,7 @@ namespace OsEngine.OsOptimizer
 
                         if (valueStart > valueStop)
                         {
-                            MessageBox.Show(OsLocalization.Optimizer.Message34);
-                            PaintTableParameters();
-                            return;
+                            return true; // start > stop: Message34 и перекраска у вызывающего вне замка
                         }
 
                         StrategyParameterInt param = ((StrategyParameterInt)parameter);
@@ -3093,9 +3390,7 @@ namespace OsEngine.OsOptimizer
 
                         if (valueStart > valueStop)
                         {
-                            MessageBox.Show(OsLocalization.Optimizer.Message34);
-                            PaintTableParameters();
-                            return;
+                            return true; // start > stop: Message34 и перекраска у вызывающего вне замка
                         }
 
                         StrategyParameterDecimal param = ((StrategyParameterDecimal)parameter);
@@ -3139,9 +3434,7 @@ namespace OsEngine.OsOptimizer
 
                         if (valueStart > valueStop)
                         {
-                            MessageBox.Show(OsLocalization.Optimizer.Message34);
-                            PaintTableParameters();
-                            return;
+                            return true; // start > stop: Message34 и перекраска у вызывающего вне замка
                         }
 
                         StrategyParameterDecimalCheckBox param = ((StrategyParameterDecimalCheckBox)parameter);
@@ -3187,13 +3480,8 @@ namespace OsEngine.OsOptimizer
                         continue;
                     }
                 }
-                _master.SaveStandardParameters();
-            }
-            catch (Exception ex)
-            {
-                _master?.SendLogMessage(ex.ToString(), LogMessageType.Error);
-                PaintTableParameters();
-            }
+
+                return false;
         }
 
         private void ActivateRowOptimizing(DataGridViewRow row)
@@ -3295,11 +3583,13 @@ namespace OsEngine.OsOptimizer
 
         private void PaintCountBotsInOptimization()
         {
+            int botCount;
             lock (_locker)
             {
-                int botCount = _master.GetMaxBotsCount();
-                PaintBotsCount(botCount);
+                botCount = _master.GetMaxBotsCount();
             }
+            // Окраску зовём вне лока: Invoke в PaintBotsCount ждёт UI-поток, а UI в это время ждёт _locker — взаимоблокировка
+            PaintBotsCount(botCount);
         }
 
         private void PaintBotsCount(int value)
@@ -3318,8 +3608,16 @@ namespace OsEngine.OsOptimizer
         {
             try
             {
-                List<IIStrategyParameter> par = _master.ParametersStandard;
-                _master.SaveStandardParameters();
+                List<IIStrategyParameter> par;
+
+                // Пара getter+save под одним замком (BUG-0386). ReloadStrategy — вне замка: внутри
+                // он берёт OptimizerUi._locker, а порядок захватов _locker→ParametersLock
+                lock (_master.ParametersLock)
+                {
+                    par = _master.ParametersStandard;
+                    _master.SaveStandardParameters();
+                }
+
                 _parameters = par;
                 ReloadStrategy();
             }
@@ -4096,9 +4394,7 @@ namespace OsEngine.OsOptimizer
             _chartSeriesResult.Series.Clear();
             _chartSeriesResult.Series.Add(series);
 
-            WindowsFormsHostResultsChart.Child = _chartSeriesResult;
-
-            _chartSeriesResult.SuppressExceptions = true;
+            ChartHostSafety.Attach(WindowsFormsHostResultsChart, _chartSeriesResult);
             _chartSeriesResult.Click += _chartSeriesResult_Click;
         }
 
@@ -4308,15 +4604,39 @@ namespace OsEngine.OsOptimizer
                     && max != 0
                     && min > 0)
                 {
-                    _chartSeriesResult.ChartAreas[0].AxisY.Maximum = Convert.ToDouble(max);
-                    _chartSeriesResult.ChartAreas[0].AxisY.Minimum = 0;
+                    double axisMin = 0;
+                    double axisMax = Convert.ToDouble(max);
+                    double safeMin;
+                    double safeMax;
+
+                    if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                    {
+                        _master.SendLogMessage("OptimizerUi. Series results chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                    }
+                    else
+                    {
+                        _chartSeriesResult.ChartAreas[0].AxisY.Maximum = safeMax;
+                        _chartSeriesResult.ChartAreas[0].AxisY.Minimum = safeMin;
+                    }
                 }
                 else if (max != decimal.MinValue &&
                     min != decimal.MaxValue
                     && max != min)
                 {
-                    _chartSeriesResult.ChartAreas[0].AxisY.Maximum = Convert.ToDouble(max);
-                    _chartSeriesResult.ChartAreas[0].AxisY.Minimum = Convert.ToDouble(min);
+                    double axisMin = Convert.ToDouble(min);
+                    double axisMax = Convert.ToDouble(max);
+                    double safeMin;
+                    double safeMax;
+
+                    if (!AxisBoundsGuard.TryFiniteBounds(axisMin, axisMax, out safeMin, out safeMax))
+                    {
+                        _master.SendLogMessage("OptimizerUi. Series results chart axis bounds rejected as not decimal-representable: min=" + axisMin + " max=" + axisMax, LogMessageType.Error);
+                    }
+                    else
+                    {
+                        _chartSeriesResult.ChartAreas[0].AxisY.Maximum = safeMax;
+                        _chartSeriesResult.ChartAreas[0].AxisY.Minimum = safeMin;
+                    }
                 }
 
                 // label

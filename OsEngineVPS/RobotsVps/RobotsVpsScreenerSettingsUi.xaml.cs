@@ -30,6 +30,8 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         private readonly Dictionary<string, (string Name, string Class)> _selected = new Dictionary<string, (string, string)>(StringComparer.Ordinal);
 
         private DataGridView _securityGrid;
+        private DataGridView _seriesGrid;
+        private readonly List<RemoteSeriesParameter> _seriesParameters = new List<RemoteSeriesParameter>();
         private bool _loading;
 
         public RobotsVpsScreenerSettingsUi(RemoteMcpClient client, string botId, string tabName)
@@ -48,6 +50,8 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             MarginSettings.InitPolicy(() => (_botId, _tabName));
 
             CreateSecurityGrid();
+            CreateSeriesGrid();
+            ComboBoxCandleCreateMethodType.SelectionChanged += CandleSeriesTypeChanged;
             ComboBoxTypeServer.SelectionChanged += (s, e) => { MarginSettings.ScheduleRefresh(); if (!_loading) _ = LoadSelectedServerDataAsync(); };
             ComboBoxClass.SelectionChanged += (s, e) => { if (!_loading) RenderSecurities(); };
             TextBoxSearchSecurity.TextChanged += (s, e) => { if (!_loading) RenderSecurities(); };
@@ -63,6 +67,9 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 _securityGrid?.Dispose();
                 _securityGrid = null;
                 SecuritiesHost.Child = null;
+                _seriesGrid?.Dispose();
+                _seriesGrid = null;
+                HostCandleSeriesParameters.Child = null;
             };
         }
 
@@ -91,6 +98,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
         private async System.Threading.Tasks.Task LoadRemoteConfigurationAsync()
         {
             _loading = true;
+            ButtonAccept.IsEnabled = false; // до конца загрузки Accept отправил бы на терминал пустые значения полей
             TextBlockStatus.Text = "Reading the screener settings from the VPS...";
 
             try
@@ -100,6 +108,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 await LoadRemoteServersAsync();
                 await LoadSelectedServerDataAsync();
                 TextBlockStatus.Text = "";
+                ButtonAccept.IsEnabled = true;
             }
             catch (Exception ex)
             {
@@ -130,6 +139,7 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             string method = GetString(_config, "candle_create_method_type");
             if (!string.IsNullOrWhiteSpace(method) && !ComboBoxCandleCreateMethodType.Items.Contains(method)) ComboBoxCandleCreateMethodType.Items.Add(method);
             ComboBoxCandleCreateMethodType.SelectedItem = method;
+            LoadSeriesParameters();
 
             ComboBoxTimeFrame.Items.Clear();
             foreach (string name in Enum.GetNames(typeof(TimeFrame))) ComboBoxTimeFrame.Items.Add(name);
@@ -226,6 +236,91 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             _loading = wasLoading;
 
             RenderSecurities();
+        }
+
+        #endregion
+
+        #region Candle type parameters
+
+        private void CreateSeriesGrid()
+        {
+            _seriesGrid = DataGridFactory.GetDataGridView(DataGridViewSelectionMode.CellSelect, DataGridViewAutoSizeRowsMode.AllCells);
+            _seriesGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+            _seriesGrid.ScrollBars = ScrollBars.Vertical;
+            _seriesGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Parameter name", ReadOnly = true, Width = 160 });
+            _seriesGrid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Value", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill });
+            _seriesGrid.CellEndEdit += SeriesGrid_CellEndEdit;
+            _seriesGrid.CurrentCellDirtyStateChanged += (s, e) =>
+            {
+                if (_seriesGrid.IsCurrentCellDirty) _seriesGrid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            _seriesGrid.DataError += (s, e) => { e.ThrowException = false; };
+            HostCandleSeriesParameters.Child = _seriesGrid;
+        }
+
+        // the time frame has its own box in this window, so TimeFrame is not shown in the grid
+        private void LoadSeriesParameters()
+        {
+            _seriesParameters.Clear();
+            _seriesGrid.Rows.Clear();
+            if (!_config.TryGetProperty("candle_series_parameters", out JsonElement list) || list.ValueKind != JsonValueKind.Array)
+            {
+                SetSeriesPlaceholder("The VPS did not return candle type parameters (update the terminal on the VPS).");
+                return;
+            }
+            foreach (JsonElement item in list.EnumerateArray())
+            {
+                RemoteSeriesParameter parameter = RemoteSeriesParameter.FromJson(item);
+                if (parameter != null && parameter.SysName != "TimeFrame") _seriesParameters.Add(parameter);
+            }
+            if (_seriesParameters.Count == 0)
+            {
+                SetSeriesPlaceholder("This candle type has no additional parameters.");
+                return;
+            }
+            HostCandleSeriesParameters.Child = _seriesGrid;
+            foreach (RemoteSeriesParameter parameter in _seriesParameters)
+            {
+                int rowIndex = _seriesGrid.Rows.Add(parameter.Label, parameter.Value is bool ? (object)parameter.Value : parameter.Value?.ToString());
+                DataGridViewRow row = _seriesGrid.Rows[rowIndex];
+                row.Tag = parameter;
+                if (parameter.Type == "Bool") row.Cells[1] = new DataGridViewCheckBoxCell { Value = parameter.Value };
+                else if (parameter.Type == "StringCollection")
+                {
+                    DataGridViewComboBoxCell cell = new DataGridViewComboBoxCell();
+                    foreach (string value in parameter.Values) cell.Items.Add(value);
+                    if (parameter.Value != null && !cell.Items.Contains(parameter.Value.ToString())) cell.Items.Add(parameter.Value.ToString());
+                    cell.Value = parameter.Value?.ToString();
+                    row.Cells[1] = cell;
+                }
+            }
+        }
+
+        private void SetSeriesPlaceholder(string message)
+        {
+            HostCandleSeriesParameters.Child = new System.Windows.Forms.Label
+            {
+                Text = message,
+                Dock = DockStyle.Fill,
+                TextAlign = System.Drawing.ContentAlignment.MiddleCenter,
+                ForeColor = System.Drawing.Color.DimGray
+            };
+        }
+
+        private void SeriesGrid_CellEndEdit(object sender, DataGridViewCellEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.RowIndex >= _seriesGrid.Rows.Count) return;
+            RemoteSeriesParameter parameter = _seriesGrid.Rows[e.RowIndex].Tag as RemoteSeriesParameter;
+            object value = _seriesGrid.Rows[e.RowIndex].Cells[1].Value;
+            if (parameter != null && value != null) parameter.Value = value;
+        }
+
+        private void CandleSeriesTypeChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_loading) return;
+            // the VPS returns the parameters of the type that is set now; those of another type appear after saving and reopening
+            if (ComboBoxCandleCreateMethodType.SelectedItem?.ToString() == GetString(_config, "candle_create_method_type")) LoadSeriesParameters();
+            else SetSeriesPlaceholder("Parameters for a different candle type will be loaded after saving and reopening this window.");
         }
 
         #endregion
@@ -342,6 +437,20 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
 
             try
             {
+                _seriesGrid.EndEdit();
+                if (ComboBoxCandleCreateMethodType.Text == GetString(_config, "candle_create_method_type"))
+                {
+                    List<object> parameterValues = new List<object>();
+                    foreach (DataGridViewRow row in _seriesGrid.Rows)
+                    {
+                        RemoteSeriesParameter parameter = row.Tag as RemoteSeriesParameter;
+                        object raw = row.Cells[1].Value;
+                        if (parameter == null || raw == null) continue;
+                        parameterValues.Add(new { sys_name = parameter.SysName, value = parameter.ConvertValue(raw) });
+                    }
+                    if (parameterValues.Count > 0) arguments["candle_series_parameters"] = parameterValues;
+                }
+
                 ButtonAccept.IsEnabled = false;
                 TextBlockStatus.Text = "Saving on the VPS...";
                 await _client.CallToolAsync("bot_set_config_tab_screener", arguments);

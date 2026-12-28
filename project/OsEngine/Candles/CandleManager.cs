@@ -35,6 +35,8 @@ namespace OsEngine.Entity
             _server.NewTradeEvent += server_NewTradeEvent;
             _server.TimeServerChangeEvent += _server_TimeServerChangeEvent;
             _server.NewMarketDepthEvent += _server_NewMarketDepthEvent;
+            _server.NeedToReconnectEvent += _server_NeedToReconnectEvent;
+            _server.ConnectStatusChangeEvent += _server_ConnectStatusChangeEvent;
             _candleSeriesNeedToStart = new Queue<CandleSeries>();
 
             _startProgram = startProgram;
@@ -86,6 +88,8 @@ namespace OsEngine.Entity
                     _server.NewTradeEvent -= server_NewTradeEvent;
                     _server.TimeServerChangeEvent -= _server_TimeServerChangeEvent;
                     _server.NewMarketDepthEvent -= _server_NewMarketDepthEvent;
+                    _server.NeedToReconnectEvent -= _server_NeedToReconnectEvent;
+                    _server.ConnectStatusChangeEvent -= _server_ConnectStatusChangeEvent;
                 }
             }
             catch
@@ -131,10 +135,14 @@ namespace OsEngine.Entity
 
             try
             {
-                if (_candleSeriesNeedToStart != null
-                    && _candleSeriesNeedToStart.Count != 0)
+                // one lock with the starter's Count+Dequeue and StartSeries Enqueue. Queue<T> is not thread safe (bug-0082)
+                lock (_seriesListLock)
                 {
-                    _candleSeriesNeedToStart.Clear();
+                    if (_candleSeriesNeedToStart != null
+                        && _candleSeriesNeedToStart.Count != 0)
+                    {
+                        _candleSeriesNeedToStart.Clear();
+                    }
                 }
             }
             catch
@@ -168,117 +176,58 @@ namespace OsEngine.Entity
                         return;
                     }
 
-                    if (_candleSeriesNeedToStart.Count == 0)
+                    CandleSeries series = null;
+                    bool hasSeriesInQueue = false;
+
+                    // one lock over the Count+Dequeue pair. Queue<T> is not thread safe (bug-0077)
+                    lock (_seriesListLock)
                     {
+                        if (_candleSeriesNeedToStart.Count > 0)
+                        {
+                            series = _candleSeriesNeedToStart.Dequeue();
+                            hasSeriesInQueue = true;
+                        }
+                    }
+
+                    if (hasSeriesInQueue == false)
+                    {
+                        try
+                        {
+                            TryRetryPendingHistoryByTimer();
+                        }
+                        catch (Exception error)
+                        {
+                            // a retry failure must not kill the starter for the whole server
+                            SendLogMessage(error.ToString(), LogMessageType.Error);
+                        }
+
                         await Task.Delay(20);
                     }
                     else
                     {
-                        CandleSeries series = _candleSeriesNeedToStart.Dequeue();
-
-                        if (series == null 
-                            || series.IsStarted
-                            || series.IsSendInStandardStarter)
+                        // per-series isolation. One broken series must not kill the starter for the whole server (bug-0077).
+                        // Same pattern as StandardStarter
+                        try
                         {
-                            continue;
+                            StartOneSeries(series);
                         }
-
-                        if (series.IsStarted)
+                        catch (Exception error)
                         {
-                            if (series.CandleMarketDataType == CandleMarketDataType.MarketDepth)
+                            string secName = "?";
+                            string tfName = "?";
+
+                            if (series != null)
                             {
-                                if (_activeSeriesBasedOnMd != null)
+                                if (series.Security != null)
                                 {
-                                    _activeSeriesBasedOnMd.Add(series);
+                                    secName = series.Security.Name;
                                 }
-                            }
-                            else if (series.CandleMarketDataType == CandleMarketDataType.Tick)
-                            {
-                                if (_activeSeriesBasedOnTrades != null)
-                                {
-                                    _activeSeriesBasedOnTrades.Add(series);
-                                }
+
+                                try { tfName = series.TimeFrame.ToString(); }
+                                catch { }
                             }
 
-                            continue;
-                        }
-
-                        ServerType serverType = _server.ServerType;
-
-                        if (serverType == ServerType.Tester)
-                        {
-                            series.IsStarted = true;
-                        }
-
-                        IServerPermission permission = ServerMaster.GetServerPermission(serverType);
-
-                        if (permission != null &&
-                           permission.UseStandardCandlesStarter == true)
-                        {
-                            series.IsSendInStandardStarter = true;
-
-                            if(_asyncStarter != null)
-                            {
-                                _asyncStarter.StartAsync(series);
-                            }
-                            else
-                            {
-                                StandardStarter(series);
-                            }
-                        }
-                        else if (serverType == ServerType.Plaza ||
-                                 serverType == ServerType.AstsBridge ||
-                                 serverType == ServerType.NinjaTrader ||
-                                 serverType == ServerType.MoexFixFastSpot)
-                        {
-                            series.CandlesAll = null;
-                            // further, we try to load candles with ticks
-                            // далее, пытаемся пробуем прогрузить свечи при помощи тиков
-                            List<Trade> allTrades = _server.GetAllTradesToSecurity(series.Security);
-
-                            series.PreLoad(allTrades);
-                            // if there is a preloading of candles on the server and something is downloaded
-                            // если на сервере есть предзагрузка свечек и что-то скачалось 
-                            series.UpdateAllCandles();
-
-                            series.IsStarted = true;
-                        }
-                        else if (serverType == ServerType.Tester ||
-                                 serverType == ServerType.Optimizer)
-                        {
-                            series.IsStarted = true;
-                        }
-                        else if (serverType == ServerType.InteractiveBrokers)
-                        {
-                            InteractiveBrokersServer server = (InteractiveBrokersServer)_server;
-                            if (series.CandleCreateMethodType != "Simple" ||
-                                series.TimeFrameSpan.TotalMinutes < 1)
-                            {
-                                List<Trade> allTrades = _server.GetAllTradesToSecurity(series.Security);
-                                series.PreLoad(allTrades);
-                            }
-                            else
-                            {
-                                List<Candle> candles = server.GetCandleHistory(series.Security.Name,
-                                    series.TimeFrame);
-                                if (candles != null)
-                                {
-                                    series.CandlesAll = candles;
-                                }
-                            }
-                            series.UpdateAllCandles();
-                            series.IsStarted = true;
-                        }
-
-                        if (series.CandleMarketDataType == CandleMarketDataType.MarketDepth)
-                        {
-                            if (_activeSeriesBasedOnMd != null)
-                                _activeSeriesBasedOnMd.Add(series);
-                        }
-                        else if (series.CandleMarketDataType == CandleMarketDataType.Tick)
-                        {
-                            if (_activeSeriesBasedOnTrades != null)
-                                _activeSeriesBasedOnTrades.Add(series);
+                            SendLogMessage("Candle series start failed. Security: " + secName + ", TimeFrame: " + tfName + ". " + error, LogMessageType.Error);
                         }
                     }
                 }
@@ -287,6 +236,133 @@ namespace OsEngine.Entity
             {
                 SendLogMessage(error.ToString(), LogMessageType.Error);
             }
+        }
+
+        /// <summary>
+        /// starting one candle series taken from the queue. Called from CandleSeriesStarterThread inside a per-series try/catch
+        /// </summary>
+        private void StartOneSeries(CandleSeries series)
+        {
+            if (series == null
+                || (series.IsStarted && series.HistoryPending == false)
+                || series.IsSendInStandardStarter
+                || series.IsStopped)
+            {
+                return;
+            }
+
+            ServerType serverType = _server.ServerType;
+
+            if (serverType == ServerType.Tester)
+            {
+                series.IsStarted = true;
+            }
+
+            IServerPermission permission = ServerMaster.GetServerPermission(serverType);
+
+            if (permission != null &&
+               permission.UseStandardCandlesStarter == true)
+            {
+                series.IsSendInStandardStarter = true;
+
+                if (_asyncStarter != null)
+                {
+                    _asyncStarter.StartAsync(series);
+                }
+                else
+                {
+                    StandardStarter(series);
+                }
+            }
+            else if (serverType == ServerType.Plaza ||
+                     serverType == ServerType.AstsBridge ||
+                     serverType == ServerType.NinjaTrader ||
+                     serverType == ServerType.MoexFixFastSpot)
+            {
+                series.CandlesAll = null;
+                // further, we try to load candles with ticks
+                // далее, пытаемся пробуем прогрузить свечи при помощи тиков
+                List<Trade> allTrades = _server.GetAllTradesToSecurity(series.Security);
+
+                series.PreLoad(allTrades);
+
+                // the realization could be destroyed during the preload: the series must not be started or activated (bug-0077)
+                if (series.TimeFrameBuilder.CandleSeriesRealization == null)
+                {
+                    SendLogMessage(AbortedSeriesMessage(series), LogMessageType.Error);
+                    return;
+                }
+
+                // if there is a preloading of candles on the server and something is downloaded
+                // если на сервере есть предзагрузка свечек и что-то скачалось 
+                series.UpdateAllCandles();
+
+                series.IsStarted = true;
+            }
+            else if (serverType == ServerType.Tester ||
+                     serverType == ServerType.Optimizer)
+            {
+                series.IsStarted = true;
+            }
+            else if (serverType == ServerType.InteractiveBrokers)
+            {
+                InteractiveBrokersServer server = (InteractiveBrokersServer)_server;
+                if (series.CandleCreateMethodType != "Simple" ||
+                    series.TimeFrameSpan.TotalMinutes < 1)
+                {
+                    List<Trade> allTrades = _server.GetAllTradesToSecurity(series.Security);
+                    series.PreLoad(allTrades);
+                }
+                else
+                {
+                    List<Candle> candles = server.GetCandleHistory(series.Security.Name,
+                        series.TimeFrame);
+                    if (candles != null)
+                    {
+                        series.CandlesAll = candles;
+                    }
+                }
+
+                if (series.TimeFrameBuilder.CandleSeriesRealization == null)
+                {
+                    SendLogMessage(AbortedSeriesMessage(series), LogMessageType.Error);
+                    return;
+                }
+
+                series.UpdateAllCandles();
+                series.IsStarted = true;
+            }
+
+            if (series.TimeFrameBuilder.CandleSeriesRealization == null)
+            {
+                // belt and braces: never activate a series whose builder died while starting (bug-0077)
+                ClearHistoryPending(series);
+                SendLogMessage(AbortedSeriesMessage(series), LogMessageType.Error);
+                return;
+            }
+
+            // sync starter result is known here. The async starter runs off-thread, its series may be unstarted
+            if (series.IsStarted || _asyncStarter != null)
+            {
+                AddSeriesToActiveLists(series);
+            }
+        }
+
+        private static string AbortedSeriesMessage(CandleSeries series)
+        {
+            string secName = "?";
+            string tfName = "?";
+
+            if (series.Security != null)
+            {
+                secName = series.Security.Name;
+            }
+
+            try { tfName = series.TimeFrame.ToString(); }
+            catch { }
+
+            return "Candle series start aborted. Candle builder realization was destroyed during preload. Security: "
+                + secName + ", TimeFrame: " + tfName;
         }
 
         private void StandardStarter(CandleSeries series)
@@ -305,6 +381,9 @@ namespace OsEngine.Entity
                     {
                         List<Trade> allTrades = _server.GetAllTradesToSecurity(series.Security);
                         series.PreLoad(allTrades);
+
+                        // a completed preload is a legal start. The retry marker must not survive it
+                        ClearHistoryPending(series);
                     }
                 }
                 else
@@ -360,7 +439,9 @@ namespace OsEngine.Entity
                     List<Candle> candles =
                         _server.GetLastCandleHistory(series.Security, series.TimeFrameBuilder, candlesToRequestCount);
 
-                    if (candles != null)
+                    bool historyOk = candles != null && candles.Count > 0;
+
+                    if (historyOk)
                     {
                         if (series.CandlesAll != null
                             && series.CandlesAll.Count > 0)
@@ -372,6 +453,34 @@ namespace OsEngine.Entity
                             series.CandlesAll = candles;
                         }
                     }
+
+                    bool hasDataInSeries = series.CandlesAll != null && series.CandlesAll.Count > 0;
+
+                    // an empty non-null answer over a live link is a valid start. Only null rolls the attempt back
+                    if (candles == null)
+                    {
+                        series.IsSendInStandardStarter = false;
+                        MarkHistoryPending(series);
+
+                        if (hasDataInSeries == false)
+                        {
+                            // the series stays unstarted and retryable. Reconnect re-enqueues it from the pending registry
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        ClearHistoryPending(series);
+                    }
+                }
+
+                // same abort check: builder may have been destroyed during preload (bug-0077)
+                if (series.TimeFrameBuilder.CandleSeriesRealization == null)
+                {
+                    // a dead builder cannot retry. Its pending entry would re-enqueue forever on each reconnect
+                    ClearHistoryPending(series);
+                    SendLogMessage(AbortedSeriesMessage(series), LogMessageType.Error);
+                    return;
                 }
 
                 series.UpdateAllCandles();
@@ -379,7 +488,231 @@ namespace OsEngine.Entity
             }
             catch(Exception ex)
             {
+                // a failed start must leave the series retryable, as the null-request rollback does
+                series.IsSendInStandardStarter = false;
+                MarkHistoryPending(series);
+
+                // a log subscriber throwing must not leave the series stuck in-flight
                 SendLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void MarkHistoryPending(CandleSeries series)
+        {
+            try
+            {
+                // StopSeries has cleaned the registry. A rollback must not re-register a stopped series
+                if (series.IsStopped)
+                {
+                    return;
+                }
+
+                series.HistoryPending = true;
+
+                bool isNewEntry = false;
+
+                lock (_seriesListLock)
+                {
+                    bool alreadyInList = false;
+
+                    for (int i = 0; i < _historyPendingSeries.Count; i++)
+                    {
+                        if (_historyPendingSeries[i] != null && _historyPendingSeries[i].UID == series.UID)
+                        {
+                            alreadyInList = true;
+                            break;
+                        }
+                    }
+
+                    if (alreadyInList == false)
+                    {
+                        _historyPendingSeries.Add(series);
+                        isNewEntry = true;
+                    }
+                }
+
+                if (isNewEntry)
+                {
+                    SendLogMessage(HistoryPendingMessage(series), LogMessageType.System);
+                }
+            }
+            catch (Exception error)
+            {
+                SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void ClearHistoryPending(CandleSeries series)
+        {
+            series.HistoryPending = false;
+
+            lock (_seriesListLock)
+            {
+                _historyPendingSeries.RemoveAll(pendingSeries => pendingSeries != null && pendingSeries.UID == series.UID);
+            }
+        }
+
+        private static string HistoryPendingMessage(CandleSeries series)
+        {
+            string secName = "?";
+            string tfName = "?";
+
+            if (series.Security != null)
+            {
+                secName = series.Security.Name;
+            }
+
+            try { tfName = series.TimeFrame.ToString(); }
+            catch { }
+
+            return "Candle history is incomplete for series. Security: " + secName + ", TimeFrame: " + tfName
+                + ". The series is kept retryable, its history will be re-requested on reconnect.";
+        }
+
+        // raised on the server thread. Retry becomes possible once the link is back
+        private void _server_ConnectStatusChangeEvent(string status)
+        {
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            if (status != ServerConnectStatus.Connect.ToString())
+            {
+                return;
+            }
+
+            RetryPendingHistory();
+        }
+
+        // raised on the server thread. One retry enqueue per pending series
+        private void _server_NeedToReconnectEvent()
+        {
+            if (_isDisposed)
+            {
+                return;
+            }
+
+            RetryPendingHistory();
+        }
+
+        // Self-healing without a reconnect: a one-off exchange error (502, timeout, rate limit) left the series without history,
+        // while the link stays Connect. Called from the starter thread when its queue is empty.
+        // The pause grows (1, 2, 4, 8, 10, 10... minutes), so a long outage or an IP ban is not aggravated by the requests
+        private void TryRetryPendingHistoryByTimer()
+        {
+            if (_startProgram != StartProgram.IsOsTrader)
+            {
+                return;
+            }
+
+            int pendingCount;
+
+            lock (_seriesListLock)
+            {
+                pendingCount = _historyPendingSeries.Count;
+            }
+
+            if (pendingCount == 0)
+            {
+                _pendingRetryNumber = 0;
+                _nextPendingRetryTime = DateTime.MinValue;
+                return;
+            }
+
+            DateTime now = DateTime.UtcNow;
+
+            if (_nextPendingRetryTime == DateTime.MinValue)
+            {
+                _nextPendingRetryTime = now.AddMinutes(1);
+                return;
+            }
+
+            if (now < _nextPendingRetryTime)
+            {
+                return;
+            }
+
+            IServer server = _server;
+
+            if (server == null
+                || server.ServerStatus != ServerConnectStatus.Connect)
+            {
+                // the reconnect itself re-enqueues the pending series
+                return;
+            }
+
+            _pendingRetryNumber++;
+            _nextPendingRetryTime = now.AddMinutes(Math.Min(10, 1 << Math.Min(_pendingRetryNumber, 4)));
+
+            SendLogMessage("Candle history retry " + _pendingRetryNumber + ". Series without full history: " + pendingCount, LogMessageType.System);
+
+            RetryPendingHistory();
+        }
+
+        private int _pendingRetryNumber;
+
+        private DateTime _nextPendingRetryTime = DateTime.MinValue;
+
+        private void RetryPendingHistory()
+        {
+            try
+            {
+                // one lock over the registry walk and the Enqueue pair. Queue<T> is not thread safe
+                lock (_seriesListLock)
+                {
+                    for (int i = 0; i < _historyPendingSeries.Count; i++)
+                    {
+                        CandleSeries series = _historyPendingSeries[i];
+
+                        if (series == null || series.IsStopped)
+                        {
+                            continue;
+                        }
+
+                        // queue residency gates a duplicate. An in-flight attempt is rejected later by the StartOneSeries guard
+                        if (_candleSeriesNeedToStart.Contains(series))
+                        {
+                            continue;
+                        }
+
+                        _candleSeriesNeedToStart.Enqueue(series);
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void AddSeriesToActiveLists(CandleSeries series)
+        {
+            // one lock with StartSeries and the starter queue. A repeated start must not duplicate the entry
+            lock (_seriesListLock)
+            {
+                List<CandleSeries> targetList = series.CandleMarketDataType == CandleMarketDataType.MarketDepth
+                    ? _activeSeriesBasedOnMd
+                    : _activeSeriesBasedOnTrades;
+
+                for (int i = 0; targetList != null && i < targetList.Count; i++)
+                {
+                    if (targetList[i] != null && targetList[i].UID == series.UID)
+                    {
+                        return;
+                    }
+                }
+
+                if (series.CandleMarketDataType == CandleMarketDataType.MarketDepth)
+                {
+                    if (_activeSeriesBasedOnMd != null)
+                        _activeSeriesBasedOnMd.Add(series);
+                }
+                else if (series.CandleMarketDataType == CandleMarketDataType.Tick)
+                {
+                    if (_activeSeriesBasedOnTrades != null)
+                        _activeSeriesBasedOnTrades.Add(series);
+                }
             }
         }
 
@@ -596,11 +929,16 @@ namespace OsEngine.Entity
                     return;
                 }
 
+                // a stopped series must not be started anymore, even if it still sits in the start queue (bug-0077)
+                series.Stop();
+
                 series.CandleUpdateEvent -= series_CandleUpdateEvent;
                 series.CandleFinishedEvent -= series_CandleFinishedEvent;
 
                 lock (_seriesListLock)
                 {
+                    _historyPendingSeries.RemoveAll(pendingSeries => pendingSeries != null && pendingSeries.UID == series.UID);
+
                     for (int i = 0; _activeSeriesBasedOnTrades != null && i < _activeSeriesBasedOnTrades.Count; i++)
                     {
                         CandleSeries curSeries = _activeSeriesBasedOnTrades[i];
@@ -661,6 +999,8 @@ namespace OsEngine.Entity
         /// locker for concurrent access to the active series lists
         /// </summary>
         private readonly object _seriesListLock = new object();
+
+        private readonly List<CandleSeries> _historyPendingSeries = new List<CandleSeries>();
 
         /// <summary>
         /// Number of active candleSeries
@@ -1047,10 +1387,14 @@ namespace OsEngine.Entity
 
             try
             {
-                if (_candleSeriesNeedToStart != null
-               && _candleSeriesNeedToStart.Count != 0)
+                // one lock with the starter's Count+Dequeue and StartSeries Enqueue. Queue<T> is not thread safe (bug-0082)
+                lock (_seriesListLock)
                 {
-                    _candleSeriesNeedToStart.Clear();
+                    if (_candleSeriesNeedToStart != null
+                        && _candleSeriesNeedToStart.Count != 0)
+                    {
+                        _candleSeriesNeedToStart.Clear();
+                    }
                 }
             }
             catch
@@ -1123,7 +1467,7 @@ namespace OsEngine.Entity
             else if (type == LogMessageType.Error
                 && _isDisposed != true)
             {
-                MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 

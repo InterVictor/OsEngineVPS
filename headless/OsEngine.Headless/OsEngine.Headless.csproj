@@ -16,7 +16,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <DefineConstants>$(DefineConstants);HEADLESS</DefineConstants>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-    <OsEngineSrc Condition="'$(OsEngineSrc)'==''">D:\OsEngine-fork\project\OsEngine</OsEngineSrc>
+    <OsEngineSrc Condition="'$(OsEngineSrc)'==''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\project\OsEngine'))</OsEngineSrc>
     <NoWarn>$(NoWarn);CS0618;CS0162;CS0168;CS0169;CS0219;CS0414;CS0649;CS0067;CS8981;SYSLIB0014;SYSLIB0021;SYSLIB0022;SYSLIB0023;SYSLIB0045</NoWarn>
     <ErrorLog>errors.sarif</ErrorLog>
   </PropertyGroup>
@@ -27,6 +27,8 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.13.0" />
+    <PackageReference Include="Nethereum.Signer" Version="5.0.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.10" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="Google.Protobuf" Version="3.31.0" />
     <PackageReference Include="Google.Api.CommonProtos" Version="2.16.0" />

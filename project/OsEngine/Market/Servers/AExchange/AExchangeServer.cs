@@ -225,7 +225,7 @@ namespace OsEngine.Market.Servers.AE
                 }
             }
 
-            SecurityEvent!(_securities);
+            SecurityEvent?.Invoke(_securities);
 
             SendLogMessage($"Total instruments: {_securities.Count}", LogMessageType.System);
         }
@@ -306,7 +306,7 @@ namespace OsEngine.Market.Servers.AE
                 order.VolumeExecute = order.Volume - sharesRemaining;
             }
 
-            MyOrderEvent!(order);
+            MyOrderEvent?.Invoke(order);
         }
 
         DateTime _lastMDTime = DateTime.MinValue;
@@ -326,7 +326,7 @@ namespace OsEngine.Market.Servers.AE
                 data.TimeCreate = new DateTimeOffset(q.Timestamp).ToUnixTimeMilliseconds().ToString();
                 data.UnderlyingAsset = sec?.UnderlyingAsset ?? "";
 
-                AdditionalMarketDataEvent!(data);
+                AdditionalMarketDataEvent?.Invoke(data);
             }
 
             if (q.Ask != null) // orderbook DTO construction
@@ -387,7 +387,7 @@ namespace OsEngine.Market.Servers.AE
                 newTrade.Bid = q.Bid ?? 0;
                 newTrade.BidsVolume = q.BidVolume ?? 0;
 
-                NewTradesEvent!(newTrade);
+                NewTradesEvent?.Invoke(newTrade);
             }
         }
 
@@ -421,7 +421,7 @@ namespace OsEngine.Market.Servers.AE
             if (account.GuaranteeMargin != null)
                 portf.ValueBlocked = account.GuaranteeMargin ?? 0; 
 
-            PortfolioEvent!(_myPortfolios);
+            PortfolioEvent?.Invoke(_myPortfolios);
         }
 
         private void UpdateMyTrade(string message)
@@ -439,7 +439,7 @@ namespace OsEngine.Market.Servers.AE
             if (trade.TradeType != TradeType.Regular)
                 return;
 
-            MyTradeEvent!(newTrade);
+            MyTradeEvent?.Invoke(newTrade);
         }
 
 
@@ -533,7 +533,7 @@ namespace OsEngine.Market.Servers.AE
             portf!.SetNewPosition(newPosition);
             portf.UnrealizedPnl = calculateUnrealizedPnL(portf);
 
-            PortfolioEvent!(_myPortfolios);
+            PortfolioEvent?.Invoke(_myPortfolios);
         }
 
         private void UpdateAccounts(string message)
@@ -590,7 +590,7 @@ namespace OsEngine.Market.Servers.AE
                 _myPortfolios.Add(newPortfolio);
             }
 
-            PortfolioEvent!(_myPortfolios);
+            PortfolioEvent?.Invoke(_myPortfolios);
 
             // send all orders
             //foreach (var order in orders)
@@ -638,7 +638,7 @@ namespace OsEngine.Market.Servers.AE
 
         #region 6 WebSocket creation
 
-        private string _socketLocker = "webSocketLockerAE";
+        private readonly object _socketLocker = new object();
 
         private static long _messageId = 0;
         private static readonly JsonSerializerSettings _jsonSettings = new JsonSerializerSettings
@@ -746,7 +746,7 @@ namespace OsEngine.Market.Servers.AE
 
         private bool _socketDataIsActive;
 
-        private string _activationLocker = "activationLocker";
+        private readonly object _activationLocker = new object();
 
         private void CheckActivationSockets()
         {
@@ -763,7 +763,7 @@ namespace OsEngine.Market.Servers.AE
                     {
                         SendLogMessage("All sockets activated. Connect State", LogMessageType.System);
                         ServerStatus = ServerConnectStatus.Connect;
-                        ConnectEvent();
+                        ConnectEvent?.Invoke();
                     }
                 }
             }
@@ -1034,7 +1034,7 @@ namespace OsEngine.Market.Servers.AE
                 {
                     order.State = OrderStateType.Fail; // wtf?
                     
-                    MyOrderEvent!(order);
+                    MyOrderEvent?.Invoke(order);
                     SendLogMessage($"Order sending error: volume must be positive number. Volume: {order.Volume}", LogMessageType.Error);
                     return;
                 }
@@ -1219,7 +1219,28 @@ namespace OsEngine.Market.Servers.AE
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent?.Invoke(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "AExchange";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

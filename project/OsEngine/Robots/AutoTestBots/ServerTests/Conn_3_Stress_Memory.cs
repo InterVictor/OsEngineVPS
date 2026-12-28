@@ -19,39 +19,74 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             myServer.LogMessageEvent += MyServer_LogMessageEvent;
 
-            if (myServer.ServerStatus == ServerConnectStatus.Disconnect)
-            {
-                myServer.StartServer();
-            }
-            else if (myServer.ServerStatus == ServerConnectStatus.Connect)
-            {
-                myServer.StopServer();
-                Thread.Sleep(10000);
-                myServer.StartServer();
-            }
+            // bug-0281: отписка от всех подписок в finally — обработчики не утекают
+            // в переиспользуемый инстанс AServer между тестами
 
-            DateTime endWaitTime = DateTime.Now.AddMinutes(2);
-
-            while (_startSubscribe == false)
+            try
             {
-                if (endWaitTime < DateTime.Now)
+                if (myServer.ServerStatus == ServerConnectStatus.Disconnect)
                 {
-                    break;
+                    myServer.StartServer();
+                }
+                else if (myServer.ServerStatus == ServerConnectStatus.Connect)
+                {
+                    myServer.StopServer();
+                    WaitStatusChange(myServer, ServerConnectStatus.Connect, StatusChangeTimeoutMs);
+                    myServer.StartServer();
                 }
 
-                Thread.Sleep(50);
-            }
+                DateTime endWaitTime = DateTime.Now.AddMinutes(2);
 
-            if (_startSubscribe == false)
-            {
-                this.SetNewError(
-                  "Error 1. ServerStatus don`t be Connect by the 2 minutes ");
+                while (_startSubscribe == false)
+                {
+                    if (endWaitTime < DateTime.Now)
+                    {
+                        break;
+                    }
+
+                    Thread.Sleep(50);
+                }
+
+                if (_startSubscribe == false)
+                {
+                    this.SetNewError(
+                      "Error 1. ServerStatus don`t be Connect by the 2 minutes ");
+                    TestEnded();
+                    return;
+                }
+
+                Test();
                 TestEnded();
-                return;
             }
+            finally
+            {
+                myServer.ConnectStatusChangeEvent -= MyServer_ConnectStatusChangeEvent;
+                myServer.LogMessageEvent -= MyServer_LogMessageEvent;
+            }
+        }
 
-            Test();
-            TestEnded();
+        private const int StatusChangeTimeoutMs = 30000;
+
+        private static void WaitStatusChange(AServer myServer, ServerConnectStatus previousStatus, int timeoutMs)
+        {
+            int waited = 0;
+            while (myServer.ServerStatus == previousStatus && waited < timeoutMs)
+            {
+                Thread.Sleep(250);
+                waited += 250;
+            }
+        }
+
+        private static void WaitConnectWithSecurities(AServer myServer, int timeoutMs)
+        {
+            int waited = 0;
+            while (waited < timeoutMs &&
+                (myServer.ServerStatus != ServerConnectStatus.Connect ||
+                 myServer.Securities.Count == 0))
+            {
+                Thread.Sleep(250);
+                waited += 250;
+            }
         }
 
         private void MyServer_LogMessageEvent(string arg1, Logging.LogMessageType arg2)
@@ -61,16 +96,47 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                 return;
             }
 
+            // bug-0281: серверная Error считается только впервые наблюдавшейся
+            // в окне этого теста; остаток прошлого теста глушит гейт ([Isolation] пишет сам)
+
+            if (!ShouldCountServerError(arg1, out _))
+            {
+                return;
+            }
+
             this.SetNewError("Error 2. Error in Server: " + arg1);
         }
 
         private void Test()
         {
+            try
+            {
+                TestBody();
+            }
+            finally
+            {
+                // bug-0734: уборка серий в finally — досрочные выходы по Error 1/3/4/5
+                // оставляли серии живыми в переиспользуемом инстансе сервера (pollution
+                // последующих тестов); StartThisSecurity регистрирует серии в
+                // ServerCandleStorage, хранилище живёт до дизпоуза инстанса AServer
+
+                StopSubscribedSeries();
+            }
+        }
+
+        private void TestBody()
+        {
             Thread.Sleep(10000);
 
-            Process proc = System.Diagnostics.Process.GetCurrentProcess();
-            long startMemory = proc.PrivateMemorySize64;
-            this.SetNewServiceInfo("Memory on start: " + startMemory);
+            // bug-0734: база мерится той же метрикой, что и итерации (кучка после full GC);
+            // PrivateMemorySize64 — high-water маркер процесса, по нему Error 2 ловил
+            // разовый пик и FAIL-ил все итерации; справочно он остаётся в SERVICE INFO
+            // bug-0734 (G4): база не до подписки — первая подписка 30 серий грузит историю
+            // в кучу, над пустой базой прирост давал >20% и ложный Error 2 на первой же
+            // итерации.
+            // Base is captured after the heap settles, not on the first post-subscribe sample
+
+            long startMemory = 0;
 
             List<long> memoryList = new List<long>();
 
@@ -93,12 +159,29 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                 {
                     _lastStatus = ServerConnectStatus.Disconnect;
                     myServer.StartServer();
-                    Thread.Sleep(10000);
+                    WaitConnectWithSecurities(myServer, StatusChangeTimeoutMs);
                     if (SubscribeFirst30Securities())
                     {
-                        proc = System.Diagnostics.Process.GetCurrentProcess();
-                        memoryList.Add(proc.PrivateMemorySize64);
-                        this.SetNewServiceInfo("Iteration " + i + " Memory: " + proc.PrivateMemorySize64);
+                        long curMemory = GetMeasuredMemory();
+
+                        if (startMemory == 0)
+                        {
+                            // Settling waits for the async history load before the memory base is captured
+                            curMemory = WaitHeapSettled();
+
+                            if (_settleWindowExpired)
+                            {
+                                this.SetNewServiceInfo("Memory base settle window expired");
+                            }
+
+                            startMemory = curMemory;
+                            this.SetNewServiceInfo("Memory on start: " + startMemory);
+                            this.SetNewServiceInfo("Private memory on start: " + System.Diagnostics.Process.GetCurrentProcess().PrivateMemorySize64);
+                        }
+
+                        memoryList.Add(curMemory);
+                        this.SetNewServiceInfo("Iteration " + i + " Memory: " + curMemory);
+                        this.SetNewServiceInfo("Iteration " + i + " Private memory: " + System.Diagnostics.Process.GetCurrentProcess().PrivateMemorySize64);
                     }
                     else
                     {
@@ -109,8 +192,14 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                 if (myServer.ServerStatus == ServerConnectStatus.Connect)
                 {
                     _lastStatus = ServerConnectStatus.Connect;
+
+                    // bug-0734: StopThisSecurity при статусе != Connect — молчаливый no-op
+                    // (AServer.cs:2810-2814), поэтому серии останавливаются до StopServer
+
+                    StopSubscribedSeries();
+
                     myServer.StopServer();
-                    Thread.Sleep(10000);
+                    WaitStatusChange(myServer, ServerConnectStatus.Connect, StatusChangeTimeoutMs);
                 }
             }
 
@@ -152,7 +241,11 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                 {
                     this.SetNewError(
                       "Error 4. Subscribe time is over! 10 minutes");
-                    break;
+
+                    // bug-0734: раньше был break и return true — замер считался успешным
+                    // при нуле подписок; теперь тест честно останавливается
+
+                    return false;
                 }
 
                 try
@@ -162,6 +255,11 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                     if (series == null)
                     {
                         i--;
+                    }
+                    else
+                    {
+                        // bug-0734: G1 — в список остановки только non-null серии
+                        _subscribedSeries.Add(series);
                     }
                 }
                 catch (Exception ex)
@@ -173,6 +271,74 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             return true;
 
+        }
+
+        // bug-0734: G1 — StopThisSecurity(null) бросает NRE на series.Security (AServer.cs:2827,
+        // вне null-гейта), catch превращает его в серверный Error-лог, а обработчик
+        // MyServer_LogMessageEvent конвертирует любой Error в Error 2 (самоFAIL).
+        // StartThisSecurity возвращает null штатно (тест сам ретраит) — в список идут только non-null
+
+        private readonly List<CandleSeries> _subscribedSeries = new List<CandleSeries>();
+
+        /// <summary>
+        /// bug-0734: G2 — остановка серий, запущенных тестом. Вызывается перед StopServer
+        /// (при статусе != Connect остановка была бы no-op) и в finally Test()
+        /// M1: при досрочном выходе Error 1 статус переходный и StopThisSecurity из
+        /// finally — no-op, серии доживут до дизпоуза инстанса; тест уже в FAIL, ретрай
+        /// остановки после возврата в Connect не делаем — на вердикт теста не влияет
+        /// </summary>
+        private void StopSubscribedSeries()
+        {
+            for (int i = 0; i < _subscribedSeries.Count; i++)
+            {
+                Server.StopThisSecurity(_subscribedSeries[i]);
+            }
+
+            _subscribedSeries.Clear();
+        }
+
+        private static bool _settleWindowExpired;
+
+        private static long WaitHeapSettled()
+        {
+            _settleWindowExpired = false;
+
+            long prev = GetMeasuredMemory();
+            long last = prev;
+            int waited = 0;
+
+            while (waited < 120000)
+            {
+                Thread.Sleep(5000);
+                waited += 5000;
+                long cur = GetMeasuredMemory();
+                last = cur;
+                long diff = cur >= prev ? cur - prev : prev - cur;
+
+                if (diff <= prev / 20)
+                {
+                    return cur;
+                }
+
+                prev = cur;
+            }
+
+            _settleWindowExpired = true;
+            return last;
+        }
+
+        /// <summary>
+        /// bug-0734: метрика утечки — managed-кучка после полной сборки.
+        /// GetTotalMemory(true) собирает сам, Collect до него — для детерминизма отсчёта;
+        /// реальное удержание после Stop даёт по ней рост, транзиенты — нет
+        /// </summary>
+        private static long GetMeasuredMemory()
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            return GC.GetTotalMemory(true);
         }
 
         private bool _startSubscribe;

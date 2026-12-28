@@ -1,5 +1,6 @@
 ﻿using Newtonsoft.Json;
 using OsEngine.Entity;
+using OsEngine.Language;
 using OsEngine.Logging;
 using OsEngine.Market.Servers.Entity;
 using OsEngine.Market.Servers.GateIoData.Entity;
@@ -49,7 +50,7 @@ namespace OsEngine.Market.Servers.GateIoData
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
                 else
                 {
@@ -79,7 +80,7 @@ namespace OsEngine.Market.Servers.GateIoData
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -122,12 +123,31 @@ namespace OsEngine.Market.Servers.GateIoData
 
         List<Security> _securities = new List<Security>();
 
+        // reload не должен дописывать в список дубли — это бесконечная память; ключ тройной
+        // (NameId|Name|NameClass): у GateIoData spot и futures делят NameId для одного тикера,
+        // различает только NameClass. Как матчит слияние бумаг в AServer
+        private readonly HashSet<string> _knownSecurityKeys = new HashSet<string>();
+
+        private static string SecurityKey(Security security)
+        {
+            return security.NameId + "|" + security.Name + "|" + security.NameClass;
+        }
+
         public void GetSecurities()
         {
             SendLogMessage("Downloading the list of securities...", LogMessageType.System);
 
             try
             {
+                // набор ключей перестраивается от текущего списка на каждом входе, чтобы
+                // повторная загрузка не добавляла дубли
+                _knownSecurityKeys.Clear();
+
+                for (int i = 0; i < _securities.Count; i++)
+                {
+                    _knownSecurityKeys.Add(SecurityKey(_securities[i]));
+                }
+
                 GetSpotSecurities();
 
                 GetFuturesSecurities();
@@ -179,7 +199,10 @@ namespace OsEngine.Market.Servers.GateIoData
                         security.PriceStepCost = 0;
                         security.Lot = 1;
 
-                        _securities.Add(security);
+                        if (_knownSecurityKeys.Add(SecurityKey(security)))
+                        {
+                            _securities.Add(security);
+                        }
                     }
                 }
             }
@@ -227,7 +250,10 @@ namespace OsEngine.Market.Servers.GateIoData
                             security.PriceStepCost = 0;
                             security.Lot = 1;
 
-                            _securities.Add(security);
+                            if (_knownSecurityKeys.Add(SecurityKey(security)))
+                            {
+                                _securities.Add(security);
+                            }
                         }
                     }
                 }
@@ -255,7 +281,7 @@ namespace OsEngine.Market.Servers.GateIoData
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
 
@@ -284,9 +310,10 @@ namespace OsEngine.Market.Servers.GateIoData
 
             NewSecurityCheck(security.Name);
 
-            int timeRange = tfTotalMinutes * 10000;
+            // Gate.io rejects from beyond 10,000 candles back, so the clamp keeps a 10-point margin
+            int timeRange = tfTotalMinutes * (10000 - 10);
 
-            DateTime maxStartTime = DateTime.UtcNow.AddMinutes(-timeRange);
+            DateTime maxStartTime = RoundUpToTfGrid(DateTime.UtcNow.AddMinutes(-timeRange), timeFrameBuilder.TimeFrameTimeSpan);
 
             string secGroup = "";
 
@@ -325,23 +352,69 @@ namespace OsEngine.Market.Servers.GateIoData
             }
             else if (startTime < currMonthStart && endTime > currMonthStart)
             {
-                if (maxStartTime > startTime)
-                {
-                    SendLogMessage("Maximum interval is 10,000 candles from today!", LogMessageType.Error);
-
-                    startTime = maxStartTime;
-
-                }
-
                 SendLogMessage($"Atention! The loading of candles for the current month can be very long.\n" +
                    $"For fast loading, set end time to {currMonthStart.ToShortDateString()}.", LogMessageType.Error);
 
-                allCandles = GetCandlesCurrMonth(security, timeFrameBuilder.TimeFrameTimeSpan, startTime, endTime);
+                // Cross-month window is archive months through the previous month plus REST for the current month
+                string interval = GetInterval(timeFrameBuilder.TimeFrameTimeSpan);
 
-                if (allCandles != null && allCandles.Count > 0)
+                DateTime archiveStartTime = startTime;
+
+                if (archiveStartTime.Year < 2022) // archive floor 2022, as in the full-archive branch
                 {
-                    return allCandles;
+                    archiveStartTime = new DateTime(2022, 01, 01);
                 }
+
+                // AddMonths(-1): current-month archives 404 and would poison _notExistingArchives until reconnect
+                List<string> archiveDates = GetMonthsList(archiveStartTime, currMonthStart.AddMonths(-1));
+
+                for (int i = 0; i < archiveDates.Count; i++)
+                {
+                    List<Candle> archivePart = GetCandlesByMonth(security, archiveDates[i], secGroup, interval);
+
+                    if (archivePart != null && archivePart.Count > 0)
+                    {
+                        allCandles.AddRange(archivePart);
+                    }
+                }
+
+                // A clamped REST start is reported once, by the cut record below
+                DateTime restStart = maxStartTime > currMonthStart ? maxStartTime : currMonthStart;
+
+                bool restFailed;
+
+                List<Candle> restPart = GetCandlesCurrMonth(security, timeFrameBuilder.TimeFrameTimeSpan, restStart, endTime, out restFailed);
+
+                if (restPart != null) // REST error must not drop the archive part
+                {
+                    allCandles.AddRange(restPart);
+                }
+
+                if (allCandles.Count == 0)
+                {
+                    return null;
+                }
+
+                allCandles = SortAndClearDuplicateCandles(allCandles);
+
+                // Window filter by the original startTime (the floor/clamp must not widen the user window)
+                List<Candle> inWindow = allCandles.FindAll(c => c.TimeStart >= startTime && c.TimeStart < endTime);
+
+                if (inWindow.Count == 0
+                    || inWindow[0].TimeStart > startTime.AddMinutes(tfTotalMinutes)
+                    || restFailed
+                    || restStart > currMonthStart)
+                {
+                    string realStart = inWindow.Count > 0
+                        ? inWindow[0].TimeStart.ToString("yyyy-MM-dd HH:mm")
+                        : "none in window";
+
+                    SendLogMessage($"Candles result cut for {security.Name} {interval}: requested start {startTime:yyyy-MM-dd HH:mm}, " +
+                        $"real start {realStart}, REST error: {restFailed}, REST back-window start {maxStartTime:yyyy-MM-dd HH:mm}. " +
+                        $"Requested head, middle or tail may be missing.", LogMessageType.Error);
+                }
+
+                return inWindow;
             }
             else if (startTime < currMonthStart && endTime < currMonthStart) // закачиваем месячный архив
             {
@@ -421,9 +494,6 @@ namespace OsEngine.Market.Servers.GateIoData
 
         private List<Candle> GetCandlesByMonth(Security security, string archiveDate, string secGroup, string interval)
         {
-            if (_notExistingArchives.Contains(security.Name + archiveDate)) // данного архива нет на сервере
-                return null;
-
             try
             {
                 string archivePath = "https://download.gatedata.org/";
@@ -435,6 +505,12 @@ namespace OsEngine.Market.Servers.GateIoData
                 else
                 {
                     archivePath += secGroup + $"/candlesticks_{interval}/{archiveDate}/{security.Name}-{archiveDate}.csv.gz";
+                }
+
+                if (_notExistingArchives.Contains(archivePath))
+                {
+                    SendLogMessage($"Candles archive known missing, skipped: {archivePath}", LogMessageType.System);
+                    return null;
                 }
 
                 List<Candle> monthlyCandles = new List<Candle>();
@@ -540,7 +616,15 @@ namespace OsEngine.Market.Servers.GateIoData
 
         private List<Candle> GetCandlesCurrMonth(Security security, TimeSpan tf, DateTime startTime, DateTime endTime)
         {
+            bool restFailed;
+            return GetCandlesCurrMonth(security, tf, startTime, endTime, out restFailed);
+        }
+
+        private List<Candle> GetCandlesCurrMonth(Security security, TimeSpan tf, DateTime startTime, DateTime endTime, out bool restFailed)
+        {
             List<Candle> candlesResult = new List<Candle>();
+
+            restFailed = false;
 
             DateTime startTimeData = startTime;
             DateTime partEndTime = startTimeData.AddMinutes(tf.TotalMinutes * 500);
@@ -554,7 +638,15 @@ namespace OsEngine.Market.Servers.GateIoData
 
                 List<Candle> candles = GetCandlesHistory(security, interval, from, to);
 
-                if (candles == null || candles.Count == 0)
+                // A REST error is not "no data": partial chunks are kept and the lost tail is flagged
+                if (candles == null)
+                {
+                    restFailed = true;
+
+                    return candlesResult.Count > 0 ? candlesResult : null;
+                }
+
+                if (candles.Count == 0)
                 {
                     break;
                 }
@@ -591,6 +683,47 @@ namespace OsEngine.Market.Servers.GateIoData
             } while (true);
 
             return candlesResult;
+        }
+
+        // Gate.io aligns candle times to the TF grid from the Unix epoch, so a clamped start must sit on it
+        private static DateTime RoundUpToTfGrid(DateTime time, TimeSpan timeFrame)
+        {
+            long tfSeconds = (long)timeFrame.TotalSeconds;
+
+            if (tfSeconds <= 0)
+            {
+                return time;
+            }
+
+            long unixSeconds = TimeManager.GetTimeStampSecondsToDateTime(time);
+
+            long remainder = unixSeconds % tfSeconds;
+
+            if (remainder == 0)
+            {
+                return time;
+            }
+
+            return TimeManager.GetDateTimeFromTimeStampSeconds(unixSeconds - remainder + tfSeconds);
+        }
+
+        private static List<Candle> SortAndClearDuplicateCandles(List<Candle> candles)
+        {
+            candles.Sort((x, y) => x.TimeStart.CompareTo(y.TimeStart));
+
+            List<Candle> result = new List<Candle>();
+
+            for (int i = 0; i < candles.Count; i++)
+            {
+                if (result.Count > 0 && result[result.Count - 1].TimeStart == candles[i].TimeStart)
+                {
+                    continue;
+                }
+
+                result.Add(candles[i]);
+            }
+
+            return result;
         }
 
         private List<Candle> GetCandlesHistory(Security security, string interval, int from, int to)
@@ -731,8 +864,8 @@ namespace OsEngine.Market.Servers.GateIoData
 
             if (startTime.Year < 2022)
             {
+                startTime = new DateTime(2022, 01, 01);
                 startArchiveDate = "202201";
-                endArchiveDate = "202201";
             }
 
             List<string> needsDayPaths = new List<string>();
@@ -752,29 +885,58 @@ namespace OsEngine.Market.Servers.GateIoData
                     $"For fast loading, set the end time to {currMonthStart.ToShortDateString()}.", LogMessageType.Error);
 
                 allTrades = GetTradesCurrMonth(security, startTime, endTime);
+
+                if (allTrades == null)
+                {
+                    return null;
+                }
             }
             else if (startTime < currMonthStart && endTime > currMonthStart) // FTP + REST
             {
                 SendLogMessage($"Atention! The loading of trades for the current month can be very long.\n" +
                    $"For fast loading, set end time to {currMonthStart.ToShortDateString()}.", LogMessageType.Error);
 
-                List<Trade> trades = GetOneMonthArchives(security, startArchiveDate, secGroup, needsDayPaths);
+                List<string> archiveDates = GetMonthsList(startTime, currMonthStart.AddMonths(-1));
 
-                if (trades != null && trades.Count > 0)
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Trades processing_Ru:Обработка трейдов_") + " " + archiveDates.Count + " " + security.Name, LogMessageType.System);
+
+                // One read pass after all downloads: per-month reads re-delete neighbouring months' day files.
+                for (int i = 0; i < archiveDates.Count; i++)
                 {
-                    allTrades.AddRange(trades);
+                    string needDay = _dailyArchivesPaths.Find(p => p.Contains(security.Name + archiveDates[i]));
+
+                    if (needDay == null) // нет архивов за этот месяц
+                    {
+                        TryGetTradesByMonth(security, archiveDates[i], secGroup);
+                    }
                 }
 
-                allTrades.AddRange(GetTradesCurrMonth(security, currMonthStart, endTime));
+                for (int i = 0; i < needsDayPaths.Count; i++)
+                {
+                    if (File.Exists(needsDayPaths[i]))
+                    {
+                        List<Trade> dailyTrades = GetTradesByDay(needsDayPaths[i], security);
+
+                        allTrades.AddRange(dailyTrades);
+                    }
+                }
+
+                List<Trade> currMonthTrades = GetTradesCurrMonth(security, currMonthStart, endTime);
+
+                if (currMonthTrades != null) // пустой/ошибочный REST не роняет архивную часть, стиль guard'а выше (BUG-0541)
+                {
+                    allTrades.AddRange(currMonthTrades);
+                }
             }
             else if (startTime < currMonthStart && endTime < currMonthStart) // закачиваем месячный архив
             {
                 if (startArchiveDate != endArchiveDate)
                 {
-                    // взять из двух месячных архивов
-                    string[] archiveDates = [startArchiveDate, endArchiveDate];
+                    List<string> archiveDates = GetMonthsList(startTime, endTime);
 
-                    for (int i = 0; i < archiveDates.Length; i++)
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:Trades processing_Ru:Обработка трейдов_") + " " + archiveDates.Count + " " + security.Name, LogMessageType.System);
+
+                    for (int i = 0; i < archiveDates.Count; i++)
                     {
                         string needDay = _dailyArchivesPaths.Find(p => p.Contains(security.Name + archiveDates[i]));
 
@@ -943,9 +1105,6 @@ namespace OsEngine.Market.Servers.GateIoData
 
         private bool TryGetTradesByMonth(Security security, string archiveDate, string secGroup)
         {
-            if (_notExistingArchives.Contains(security.Name + archiveDate)) // данного архива нет на сервере
-                return false;
-
             try
             {
                 string archivePath = "https://download.gatedata.org/";
@@ -957,6 +1116,12 @@ namespace OsEngine.Market.Servers.GateIoData
                 else
                 {
                     archivePath += secGroup + $"/trades/{archiveDate}/{security.Name}-{archiveDate}.csv.gz";  // https://download.gatedata.org/futures_usdt/trades/202508/ADA_USDT-202508.csv.gz - ОК
+                }
+
+                if (_notExistingArchives.Contains(archivePath))
+                {
+                    SendLogMessage($"Trades archive known missing, skipped: {archivePath}", LogMessageType.System);
+                    return false;
                 }
 
                 string gzipArchivePath = DownloadGZipArchive(archivePath, archiveDate, security.Name);
@@ -1013,6 +1178,14 @@ namespace OsEngine.Market.Servers.GateIoData
                 return null;
             }
 
+            if (trades.Count == 0)
+            {
+                // HTTP 200 с пустым списком — штатный ответ на валидный запрос без данных: тот же контракт «нет данных = null», что у ошибки REST (BUG-0541)
+                SendLogMessage($"Trades no-data: server returned an empty trades list for {security.Name}. Returning null", LogMessageType.Error);
+
+                return null;
+            }
+
             List<Trade> allTrades = new List<Trade>(100000);
 
             allTrades.AddRange(trades);
@@ -1026,6 +1199,12 @@ namespace OsEngine.Market.Servers.GateIoData
                 int ts = TimeManager.GetTimeStampSecondsToDateTime(firstRange.Time);
 
                 trades = GetTickDataFrom(security, ts);
+
+                // Ошибка mid-loop запроса роняет весь ответ в null, иначе ниже читается Count на null и молчаливый частичный набор (BUG-0541)
+                if (trades == null)
+                {
+                    return null;
+                }
 
                 if (trades.Count == 0)
                 {
@@ -1307,7 +1486,12 @@ namespace OsEngine.Market.Servers.GateIoData
                 }
                 else
                 {
-                    SendLogMessage($"Error response: {response.StatusCode}-{response.Content}", LogMessageType.Error);
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе только «Error response: 0-»
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Error response: {response.StatusCode}-{response.Content}. Error: {err}. Url: {url}", LogMessageType.Error);
                     return null;
                 }
             }
@@ -1339,14 +1523,18 @@ namespace OsEngine.Market.Servers.GateIoData
                 }
                 else if (response.StatusCode == HttpStatusCode.NotFound)
                 {
-                    _notExistingArchives.Add(secName + archiveDate);
+                    _notExistingArchives.Add(path);
 
-                    SendLogMessage($"Monthly archive {secName} {archiveDate} not found. The listing date may have been later.", LogMessageType.Error);
+                    SendLogMessage($"Monthly archive {secName} {archiveDate} not found. The listing date may have been later. Url: {path}", LogMessageType.Error);
                     return null;
                 }
                 else
                 {
-                    SendLogMessage($"Сouldn't upload gzip archive. Http status: {response.StatusCode}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Сouldn't upload gzip archive. Http status: {response.StatusCode}. Error: {err}", LogMessageType.Error);
                     return null;
                 }
 
@@ -1365,7 +1553,28 @@ namespace OsEngine.Market.Servers.GateIoData
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "GateIoData";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

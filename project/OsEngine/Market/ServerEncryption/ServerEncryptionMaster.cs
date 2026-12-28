@@ -33,7 +33,9 @@ namespace OsEngine.Market.ServerEncryption
     {
         #region Constants and state
 
-        private const string StateFilePath = @"Engine\Encryption.txt";
+        private static readonly string EngineDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Engine");
+
+        private static readonly string StateFilePath = Path.Combine(EngineDir, "Encryption.txt");
 
         private const string EncPrefix = "ENC1:";
 
@@ -556,6 +558,10 @@ namespace OsEngine.Market.ServerEncryption
         private static void ShowUnlockDialog()
         {
             ServerEncryptionUi ui = new ServerEncryptionUi(true);
+
+            // это окно показано как запрос разблокировки - закрываем его, если разблокировали извне (MCP)
+            ui.AutoCloseOnExternalUnlock = true;
+
             ui.ShowDialog();
         }
 
@@ -573,12 +579,12 @@ namespace OsEngine.Market.ServerEncryption
 
             try
             {
-                if (Directory.Exists(@"Engine") == false)
+                if (Directory.Exists(EngineDir) == false)
                 {
                     return true;
                 }
 
-                string[] files = Directory.GetFiles(@"Engine", "*Params.txt");
+                string[] files = Directory.GetFiles(EngineDir, "*Params.txt");
 
                 for (int i = 0; i < files.Length; i++)
                 {
@@ -594,7 +600,7 @@ namespace OsEngine.Market.ServerEncryption
                 }
 
                 // ключ MCP API хранится в отдельном файле своего формата - обрабатываем в том же проходе
-                string mcpSettingsPath = @"Engine\McpSettings.txt";
+                string mcpSettingsPath = Path.Combine(EngineDir, "McpSettings.txt");
 
                 if (File.Exists(mcpSettingsPath))
                 {
@@ -671,27 +677,33 @@ namespace OsEngine.Market.ServerEncryption
                     }
 
                     string value = parts[2];
+                    string current = value;
 
+                    // decrypt then re-encrypt is one sequence, a key pair must not split it into branches
                     if (decryptKey != null
-                        && IsEncryptedValue(value))
+                        && IsEncryptedValue(current))
                     {
-                        if (TryDecryptWithKey(decryptKey, value, out string plain) == false)
+                        if (TryDecryptWithKey(decryptKey, current, out string plain) == false)
                         {
                             ServerMaster.SendNewLogMessage("Failed to decrypt value. File: " + filePath + ", parameter: " + parts[1], LogMessageType.Error);
                             return false;
                         }
 
-                        parts[2] = plain;
-                        changed = true;
-                    }
-                    else if (encryptKey != null
-                        && IsEncryptedValue(value) == false)
-                    {
-                        parts[2] = EncryptWithKey(encryptKey, value);
-                        changed = true;
+                        current = plain;
                     }
 
-                    result[i] = parts[0] + "^" + parts[1] + "^" + parts[2];
+                    if (encryptKey != null
+                        && IsEncryptedValue(current) == false)
+                    {
+                        current = EncryptWithKey(encryptKey, current);
+                    }
+
+                    if (current != value)
+                    {
+                        parts[2] = current;
+                        changed = true;
+                        result[i] = parts[0] + "^" + parts[1] + "^" + parts[2];
+                    }
                 }
 
                 if (changed)
@@ -724,25 +736,29 @@ namespace OsEngine.Market.ServerEncryption
                 }
 
                 string keyLine = lines[1];
-                string newKeyLine = null;
+                string current = keyLine;
 
+                // decrypt then re-encrypt is one sequence, a key pair must not split it into branches
                 if (decryptKey != null
-                    && IsEncryptedValue(keyLine))
+                    && IsEncryptedValue(current))
                 {
-                    if (TryDecryptWithKey(decryptKey, keyLine, out string plain) == false)
+                    if (TryDecryptWithKey(decryptKey, current, out string plain) == false)
                     {
                         ServerMaster.SendNewLogMessage("Failed to decrypt value. File: " + filePath + ", MCP API key", LogMessageType.Error);
                         return false;
                     }
 
-                    newKeyLine = plain;
+                    current = plain;
                 }
-                else if (encryptKey != null
-                    && IsEncryptedValue(keyLine) == false
-                    && string.IsNullOrEmpty(keyLine) == false)
+
+                if (encryptKey != null
+                    && IsEncryptedValue(current) == false
+                    && string.IsNullOrEmpty(current) == false)
                 {
-                    newKeyLine = EncryptWithKey(encryptKey, keyLine);
+                    current = EncryptWithKey(encryptKey, current);
                 }
+
+                string newKeyLine = current != keyLine ? current : null;
 
                 if (newKeyLine == null)
                 {

@@ -78,7 +78,7 @@ public final class OsApp extends Application {
         String target = null;
         String keyless = null;
         for (String id : profile.ids()) {
-            boolean wanted = TerminalKey.FIRST_VPS.equals(id) || RemoteSsh.wasConnected(id) || profile.autoConnect(id);
+            boolean wanted = profile.ids().get(0).equals(id) || RemoteSsh.wasConnected(id) || profile.autoConnect(id);
             if (!wanted || profile.host(id).isEmpty() || RemoteSsh.isConnected(id)) continue;
             if (profile.loadPrivateKey(id, profile.host(id), profile.user(id)) != null) { target = id; break; }
             if (keyless == null) keyless = id;

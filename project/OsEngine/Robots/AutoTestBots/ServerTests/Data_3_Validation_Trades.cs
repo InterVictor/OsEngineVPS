@@ -25,7 +25,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (serverPermission.DataFeedTfTickCanLoad == false)
             {
-                SetNewServiceInfo("No permission. Server can`t download trades. Test over");
+                SetTestSkipped("No permission. Server can`t download trades. Test over");
                 TestEnded();
                 return;
             }
@@ -128,7 +128,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTfTickCanLoad)
             {
-                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
         }
 
@@ -143,7 +143,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTfTickCanLoad)
             {
-                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
         }
 
@@ -157,7 +157,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTfTickCanLoad)
             {
-                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, startTime, "FutureDate");
+                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, startTime, "FutureDate", false);
             }
         }
 
@@ -171,11 +171,11 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTfTickCanLoad)
             {
-                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, startTime, "oldDate");
+                CheckTradesFakeData(TimeFrame.Tick, security, startTime, endTime, startTime, "oldDate", true);
             }
         }
 
-        private void CheckTradesFakeData(TimeFrame timeFrame, Security security, DateTime startTime, DateTime endTime, DateTime actualTime, string typeRequest)
+        private void CheckTradesFakeData(TimeFrame timeFrame, Security security, DateTime startTime, DateTime endTime, DateTime actualTime, string typeRequest, bool allowInWindowData)
         {
             //SetNewServiceInfo("Type request: " + typeRequest + ". Tf checked: " + timeFrame.ToString());
 
@@ -194,8 +194,26 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                 return;
             }
 
-            if (trades != null)
+            if (trades != null
+                && trades.Count != 0)
             {
+                // Deep archives return data; only the oldDate probe accepts trades inside the requested window.
+                if (allowInWindowData)
+                {
+                    for (int i = 0; i < trades.Count; i++)
+                    {
+                        if (trades[i].Time < startTime
+                            || trades[i].Time > endTime)
+                        {
+                            SetNewError("RequestType: " + typeRequest + ".  Error 4. Array is note null. " + timeFrame.ToString() +
+                                " Trades: " + trades.Count.ToString() + " First time: " + trades[0].Time.ToString());
+                            return;
+                        }
+                    }
+
+                    return;
+                }
+
                 SetNewError("RequestType: " + typeRequest + ".  Error 4. Array is note null. " + timeFrame.ToString());
                 return;
             }
@@ -244,6 +262,9 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
             // 3 нет ли задвоения трейдов
 
 
+            int idlessIdenticalPairs = 0;
+            DateTime idlessFirstTime = DateTime.MinValue;
+
             for (int i = 1; i < trades.Count; i++)
             {
                 Trade tradeNow = trades[i];
@@ -257,12 +278,37 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
                 if (tradeLast.Time == tradeNow.Time)
                 {
-                    if (tradeLast.Id == tradeNow.Id)
+                    bool lastHasId = !string.IsNullOrEmpty(tradeLast.Id);
+                    bool nowHasId = !string.IsNullOrEmpty(tradeNow.Id);
+
+                    if (lastHasId && nowHasId)
                     {
-                        SetNewError("Error 9. Trades time is equal!");
-                        return;
+                        if (tradeLast.Id == tradeNow.Id)
+                        {
+                            SetNewError("Error 9. Trades time is equal!");
+                            return;
+                        }
+                    }
+                    else if (!lastHasId && !nowHasId
+                        && tradeLast.Price == tradeNow.Price
+                        && tradeLast.Volume == tradeNow.Volume
+                        && tradeLast.Side == tradeNow.Side)
+                    {
+                        idlessIdenticalPairs++;
+
+                        if (idlessFirstTime == DateTime.MinValue)
+                        {
+                            idlessFirstTime = tradeNow.Time;
+                        }
                     }
                 }
+            }
+
+            // Id-less ticks cannot be proven duplicates: equal executions in one second are legitimate market data.
+            if (idlessIdenticalPairs > 0)
+            {
+                SetNewServiceInfo("Warning. Identical trades without Id. Count: " + idlessIdenticalPairs
+                    + ". First: " + idlessFirstTime.ToString("yyyy.MM.dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture) + ".");
             }
 
             for (int i = 0; i < trades.Count; i++)

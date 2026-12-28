@@ -8,7 +8,6 @@ using System.Collections.Generic;
 using System.Threading;
 using OsEngine.OsTrader.Panels.Attributes;
 using OsEngine.Language;
-using OsEngine.OsTrader.Panels.Tab;
 
 namespace OsEngine.Robots.AutoTestBots.ServerTests
 {
@@ -503,10 +502,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonDataTest1_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Data_1;
 
@@ -516,10 +512,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonDataTest2_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Data_2;
 
@@ -529,10 +522,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonDataTest3_UserClickOnButtonEvent1()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Data_3;
 
@@ -542,10 +532,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonDataTest4_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Data_4;
 
@@ -555,10 +542,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonDataTest5_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Data_5;
 
@@ -568,10 +552,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonMarketDepth_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Var_2_MarketDepth;
 
@@ -581,10 +562,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonTrades_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Var_3_Trades;
 
@@ -594,10 +572,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonSecTests_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Var_1_Securities;
 
@@ -607,10 +582,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonConnectionTest1_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Conn_1;
 
@@ -620,10 +592,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonConnectionTest2_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Conn_2;
 
@@ -633,10 +602,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonConnectionTest3_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Conn_3;
 
@@ -646,10 +612,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonConnectionTest4_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Conn_4;
 
@@ -659,10 +622,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonConnectionTest5_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Conn_5;
 
@@ -695,10 +655,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest1_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_1;
 
@@ -708,10 +665,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest2_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_2;
 
@@ -721,10 +675,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest3_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_3;
 
@@ -734,10 +685,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest4_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_4;
 
@@ -747,10 +695,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest5_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_5;
 
@@ -760,10 +705,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest6_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_6;
 
@@ -773,10 +715,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest7_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_7;
 
@@ -786,10 +725,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest8_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_8;
 
@@ -799,10 +735,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest9_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_9;
 
@@ -812,10 +745,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest10_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_10;
 
@@ -825,10 +755,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest11_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_11;
 
@@ -838,10 +765,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest12_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_12;
 
@@ -851,10 +775,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest13_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_13;
 
@@ -864,10 +785,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest14_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_14;
 
@@ -877,10 +795,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest15_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_15;
 
@@ -890,10 +805,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonOrdersTest16_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Order_16;
 
@@ -903,10 +815,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonPortfolioTest1_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.Portfolio_1;
 
@@ -916,10 +825,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonBotTabSimple1_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.BotTabSimple_1;
 
@@ -929,10 +835,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonBotTabSimple2_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.BotTabSimple_2;
 
@@ -942,10 +845,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonBotTabSimple3_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.BotTabSimple_3;
 
@@ -955,10 +855,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonBotTabSimple4_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.BotTabSimple_4;
 
@@ -968,10 +865,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonBotTabSimple5_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.BotTabSimple_5;
 
@@ -981,10 +875,7 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private void ButtonBotTabSimple6_UserClickOnButtonEvent()
         {
-            if (_threadIsWork == true)
-            {
-                return;
-            }
+            if (StartIgnoredIfBusy()) { return; }
 
             CurTestType = ServerTestType.BotTabSimple_6;
 
@@ -1604,9 +1495,21 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         private bool _threadIsWork;
 
+        // Гейд занятости: клик в занятого робота обязан быть виден в логе (харнесс матчит эту строку)
+        private bool StartIgnoredIfBusy()
+        {
+            if (_threadIsWork == true)
+            {
+                SendNewLogMessage("Test start ignored: previous test is running", LogMessageType.Error);
+                return true;
+            }
+
+            return false;
+        }
+
         List<AServerTester> _testers = new List<AServerTester>();
 
-        private string _testerLocker = "testerLocker";
+        private readonly object _testerLocker = new object();
 
         private void Tester_TestEndEvent(AServerTester serverTest)
         {
@@ -1691,6 +1594,8 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
         public void Start()
         {
+            WindowStartUtc = DateTime.UtcNow;
+            WindowClosed = false;
             Thread worker = new Thread(WorkerPlace);
             worker.Start();
         }
@@ -1716,19 +1621,22 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             report += "SERVER: " + Server.ServerType + "  \n";
 
-            if (_errors.Count == 0)
+            // bug-0358: триада FAIL > SKIPPED > OK; байты строк OK/FAIL сохранены,
+            // статус берётся из GetStatusLine(), чтобы отчёт и TEST END не разъезжались
+
+            if (_errors.Count != 0)
             {
-                report += "STATUS: OK";
-            }
-            else
-            {
-                report += "STATUS: FAIL \n";
+                report += GetStatusLine() + " \n";
                 report += "Errors: \n";
 
                 for (int i = 0; i < _errors.Count; i++)
                 {
                     report += (i + 1) + "  " + _errors[i] + "\n";
                 }
+            }
+            else
+            {
+                report += GetStatusLine();
             }
 
             if (_serviceInfo.Count != 0)
@@ -1747,6 +1655,39 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
         public void SetNewServiceInfo(string serviceInfo)
         {
             _serviceInfo.Add(serviceInfo);
+            // bug-0671: дубль в лог сразу; бросок подписчика не должен ронять тест
+            try { SendLogMessage("Service info: " + serviceInfo, LogMessageType.Error); }
+            catch { /* ignore: сбой файл-лога под нагрузкой — молчание лучше ложного FAIL */ }
+        }
+
+        /// <summary>
+        /// bug-0358: терминальный пропуск теста (permission-гейт). Без маркера такой прогон
+        /// неотличим от PASS: статус выводится только из _errors. Текст гейта сохраняется в SERVICE INFO
+        /// </summary>
+        public void SetTestSkipped(string reason)
+        {
+            _testSkipped = true;
+            SetNewServiceInfo(reason);
+        }
+
+        private bool _testSkipped;
+
+        /// <summary>
+        /// bug-0358: терминальный статус теста. Приоритет FAIL > SKIPPED > OK
+        /// </summary>
+        protected string GetStatusLine()
+        {
+            if (_errors.Count != 0)
+            {
+                return "STATUS: FAIL";
+            }
+
+            if (_testSkipped)
+            {
+                return "STATUS: SKIPPED";
+            }
+
+            return "STATUS: OK";
         }
 
         List<string> _serviceInfo = new List<string>();
@@ -1776,8 +1717,88 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
             }
         }
 
+        /// <summary>
+        /// bug-0281: начало окна теста — момент перед запуском потока тестера в Start().
+        /// Серверная Error, впервые наблюдавшаяся раньше этой границы, — остаток предыдущего теста.
+        /// </summary>
+        protected DateTime WindowStartUtc;
+
+        /// <summary>
+        /// bug-0281: окно закрыто в TestEnded(). Поздние колбэки после этой точки не считаются:
+        /// отчёт уже сформирован.
+        /// </summary>
+        protected volatile bool WindowClosed;
+
+        /// <summary>
+        /// bug-0281: атрибуция серверных Error по окну теста. true — ошибка считается текущему
+        /// тесту (первое наблюдение или повтор внутри моего окна). false на закрытом окне —
+        /// без записей, отчёт готов. false на остатке прошлого окна — ≥1 [Isolation]-строка
+        /// в SERVICE INFO и лог, по числу подавленных вызовов (единственное место их записи),
+        /// вердикт не меняется.
+        /// </summary>
+        protected bool ShouldCountServerError(string message, out string reason)
+        {
+            if (WindowClosed)
+            {
+                reason = "window closed";
+                return false;
+            }
+
+            // bug-0281 (дельта): fingerprint = ВЕСЬ payload как есть, без обрезки. Обрезка до
+            // 300 символов склеивала разные ошибки с общим префиксом в одну запись (U9).
+            // null — отдельный sentinel-ключ, различимый с "" (U14).
+
+            string fingerprint = message ?? "\u0000<null-server-payload>";
+
+            bool firstObservation;
+            (DateTime First, string Tester) entry;
+
+            lock (ServerErrorAttribution.Sync)
+            {
+                if (!ServerErrorAttribution.FirstSeen.TryGetValue(fingerprint, out entry))
+                {
+                    entry = (DateTime.UtcNow, GetType().Name);
+                    ServerErrorAttribution.FirstSeen[fingerprint] = entry;
+                    ServerErrorAttribution.Fifo.Enqueue(fingerprint);
+                    firstObservation = true;
+
+                    if (ServerErrorAttribution.FirstSeen.Count > ServerErrorAttribution.Cap)
+                    {
+                        ServerErrorAttribution.EvictOldest();
+                    }
+                }
+                else
+                {
+                    firstObservation = false;
+                }
+            }
+
+            if (firstObservation || entry.First >= WindowStartUtc)
+            {
+                reason = null;
+                return true;
+            }
+
+            reason = "first seen " + entry.First.ToString("HH:mm:ss") + " by " + entry.Tester;
+
+            string display = message == null
+                ? "<null>"
+                : (message.Length > 200 ? message.Substring(0, 200) : message);
+
+            string isolation = "[Isolation] residual server error suppressed (" + reason + "): " + display;
+
+            SetNewServiceInfo(isolation);
+            SendLogMessage(isolation, LogMessageType.System);
+            return false;
+        }
+
         public void TestEnded()
         {
+            // bug-0281: окно теста закрыто до генерации TestEndEvent,
+            // поздние серверные колбэки больше не меняют вердикт
+
+            WindowClosed = true;
+
             if (TestEndEvent != null)
             {
                 TestEndEvent(this);
@@ -1785,5 +1806,49 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
         }
 
         public event Action<AServerTester> TestEndEvent;
+
+        /// <summary>
+        /// выравнивание расчётной цены по шагу цены инструмента.
+        /// середина спреда / процентное смещение без выравнивания могут дать цену не кратную шагу (например 100.008 при шаге 0.005)
+        /// </summary>
+        public static decimal AlignPriceToStep(decimal price, Security security)
+        {
+            if (security == null || security.PriceStep <= 0)
+            {
+                return price;
+            }
+
+            price = Math.Round(price / security.PriceStep) * security.PriceStep;
+            return Math.Round(price, security.Decimals);
+        }
+    }
+
+    /// <summary>
+    /// bug-0281: реестр первого наблюдения серверных Error по процессу. Нужен, чтобы тестер
+    /// атрибутировал колбэки своему окну теста и не FAIL-ился на остатке предыдущего теста
+    /// (BUG-0056, evidence -06). Один lock — атомарный check-and-insert; cap 200 с FIFO-
+    /// вытеснением oldest — память ограничена, «забытый» остаток засчитывается (fail-safe).
+    /// </summary>
+    public static class ServerErrorAttribution
+    {
+        internal static readonly Dictionary<string, (DateTime First, string Tester)> FirstSeen =
+            new Dictionary<string, (DateTime First, string Tester)>();
+
+        internal static readonly object Sync = new object();
+
+        internal static readonly Queue<string> Fifo = new Queue<string>();
+
+        internal static readonly int Cap = 200;
+
+        /// <summary> Вызывать только под Sync. </summary>
+        internal static void EvictOldest()
+        {
+            int toRemove = Cap / 2;
+
+            while (toRemove-- > 0 && Fifo.Count > 0)
+            {
+                FirstSeen.Remove(Fifo.Dequeue());
+            }
+        }
     }
 }

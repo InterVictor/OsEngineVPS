@@ -43,7 +43,7 @@ namespace OsEngine.Market.Servers.Woo
 
         private void WooServer_ValueChange()
         {
-            ((WooServerRealization)ServerRealization).HedgeMode = ((ServerParameterBool)ServerParameters[3]).Value;
+            ((WooServerRealization)ServerRealization).HedgeMode = ((ServerParameterBool)ServerParameters[2]).Value;
         }
     }
 
@@ -73,6 +73,8 @@ namespace OsEngine.Market.Servers.Woo
 
         public void Connect(WebProxy proxy)
         {
+            _disposed = false;
+
             _apiKey = ((ServerParameterString)ServerParameters[0]).Value;
             _secretKey = ((ServerParameterPassword)ServerParameters[1]).Value;
             HedgeMode = ((ServerParameterBool)ServerParameters[2]).Value;
@@ -117,7 +119,21 @@ namespace OsEngine.Market.Servers.Woo
                 }
                 else
                 {
-                    SendLogMessage("Connection can be open. WooX. Error request", LogMessageType.Error);
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе нет причины отказа
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    if (string.IsNullOrWhiteSpace(err))
+                    {
+                        // HTTP-отказ: ответ получен, RestSharp 105 при 4xx/5xx не заполняет ErrorMessage
+                        string body = response.Content ?? string.Empty;
+                        if (!string.IsNullOrEmpty(_apiKey)) body = body.Replace(_apiKey, "***");
+                        body = body.Replace("\r", " ").Replace("\n", " ");
+                        if (body.Length > 300) body = body.Substring(0, 300) + "...";
+                        err = $"HTTP {(int)response.StatusCode} ({response.StatusCode}). Body: {body}";
+                    }
+                    SendLogMessage($"Connection can be open. WooX. Error request. Error: {err}. Url: {_baseUrl}/v3/public/systemInfo", LogMessageType.Error);
                     Disconnect();
                 }
             }
@@ -130,6 +146,8 @@ namespace OsEngine.Market.Servers.Woo
 
         public void Dispose()
         {
+            _disposed = true;
+
             try
             {
                 UnsubscribeFromAllWebSockets();
@@ -161,7 +179,7 @@ namespace OsEngine.Market.Servers.Woo
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -213,8 +231,18 @@ namespace OsEngine.Market.Servers.Woo
 
         private bool _extendedMarketData;
 
+        // bug-0637: heartbeat-тред запущен в конструкторе и переиспользуется после Dispose+Connect
+        // (AServer.PrimeThreadArea); тред гасится флагом до следующего Connect, а не убивается
+        private volatile bool _disposed;
+
         public void SetPositionMode()
         {
+            // bug-0634: после Dispose не должно остаться PUT positionMode, ждущий лок/REST-стек
+            if (_disposed)
+            {
+                return;
+            }
+
             _rateGateSendOrder.WaitToProceed();
 
             try
@@ -349,7 +377,7 @@ namespace OsEngine.Market.Servers.Woo
                             _securities.Add(newSecurity);
                         }
 
-                        SecurityEvent(_securities);
+                        SecurityEvent?.Invoke(_securities);
                     }
                     else
                     {
@@ -358,7 +386,11 @@ namespace OsEngine.Market.Servers.Woo
                 }
                 else
                 {
-                    SendLogMessage($"Securities request error. Code: {responseMessage.StatusCode}, {responseMessage.Content}", LogMessageType.Error);
+                    string err = responseMessage.ErrorException == null
+                        ? responseMessage.ErrorMessage
+                        : responseMessage.ErrorException.GetType().Name + ": " + responseMessage.ErrorException.Message;
+
+                    SendLogMessage($"Securities request error. Code: {responseMessage.StatusCode}-{responseMessage.Content}. Error: {err}. Url: {url}", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -408,7 +440,7 @@ namespace OsEngine.Market.Servers.Woo
                         portfolio.ValueCurrent = Math.Round(response.data.totalTradingValue.ToDecimal(), 5);
                         _portfolios.Add(portfolio);
 
-                        PortfolioEvent(_portfolios);
+                        PortfolioEvent?.Invoke(_portfolios);
                     }
                     else
                     {
@@ -466,7 +498,7 @@ namespace OsEngine.Market.Servers.Woo
                             portfolio.SetNewPosition(pos);
                         }
 
-                        PortfolioEvent(_portfolios);
+                        PortfolioEvent?.Invoke(_portfolios);
                     }
                     else
                     {
@@ -518,7 +550,7 @@ namespace OsEngine.Market.Servers.Woo
                             portfolio.SetNewPosition(pos);
                         }
 
-                        PortfolioEvent(_portfolios);
+                        PortfolioEvent?.Invoke(_portfolios);
                     }
                     else
                     {
@@ -736,7 +768,11 @@ namespace OsEngine.Market.Servers.Woo
                 }
                 else
                 {
-                    SendLogMessage($"Candles request error: {responseMessage.StatusCode} - {responseMessage.Content}", LogMessageType.Error);
+                    string err = responseMessage.ErrorException == null
+                        ? responseMessage.ErrorMessage
+                        : responseMessage.ErrorException.GetType().Name + ": " + responseMessage.ErrorException.Message;
+
+                    SendLogMessage($"Candles request error: {responseMessage.StatusCode}-{responseMessage.Content}. Error: {err}. Url: {url}", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -864,63 +900,71 @@ namespace OsEngine.Market.Servers.Woo
 
         private void DeleteWebSocketConnection()
         {
-            if (_webSocketPublic != null)
+            // bug-0634: teardown сериализуется с активацией (CheckSocketsActivate держит тот же лок
+            // от проверок до ConnectEvent), иначе ConnectEvent может отстрелить по уже порванному сокету
+            lock (_socketActivateLocker)
             {
-                try
+                if (_webSocketPublic != null)
                 {
-                    for (int i = 0; i < _webSocketPublic.Count; i++)
+                    try
                     {
-                        WebSocket webSocketPublic = _webSocketPublic[i];
-
-                        webSocketPublic.OnOpen -= WebSocketPublicNew_OnOpen;
-                        webSocketPublic.OnClose -= WebSocketPublicNew_OnClose;
-                        webSocketPublic.OnMessage -= WebSocketPublicNew_OnMessage;
-                        webSocketPublic.OnError -= WebSocketPublicNew_OnError;
-
-                        if (webSocketPublic.ReadyState == WebSocketState.Open)
+                        for (int i = 0; i < _webSocketPublic.Count; i++)
                         {
-                            webSocketPublic.CloseAsync();
+                            WebSocket webSocketPublic = _webSocketPublic[i];
+
+                            webSocketPublic.OnOpen -= WebSocketPublicNew_OnOpen;
+                            webSocketPublic.OnClose -= WebSocketPublicNew_OnClose;
+                            webSocketPublic.OnMessage -= WebSocketPublicNew_OnMessage;
+                            webSocketPublic.OnError -= WebSocketPublicNew_OnError;
+
+                            if (webSocketPublic.ReadyState == WebSocketState.Open)
+                            {
+                                webSocketPublic.CloseAsync();
+                            }
+
+                            webSocketPublic = null;
                         }
-
-                        webSocketPublic = null;
                     }
-                }
-                catch
-                {
-                    // ignore
+                    catch
+                    {
+                        // ignore
+                    }
+
+                    _webSocketPublic.Clear();
                 }
 
-                _webSocketPublic.Clear();
-            }
-
-            if (_webSocketPrivate != null)
-            {
-                try
+                if (_webSocketPrivate != null)
                 {
-                    _webSocketPrivate.OnOpen -= _webSocketPrivate_OnOpen;
-                    _webSocketPrivate.OnClose -= _webSocketPrivate_OnClose;
-                    _webSocketPrivate.OnMessage -= _webSocketPrivate_OnMessage;
-                    _webSocketPrivate.OnError -= _webSocketPrivate_OnError;
-                    _webSocketPrivate.CloseAsync();
-                }
-                catch
-                {
-                    // ignore
-                }
+                    try
+                    {
+                        _webSocketPrivate.OnOpen -= _webSocketPrivate_OnOpen;
+                        _webSocketPrivate.OnClose -= _webSocketPrivate_OnClose;
+                        _webSocketPrivate.OnMessage -= _webSocketPrivate_OnMessage;
+                        _webSocketPrivate.OnError -= _webSocketPrivate_OnError;
+                        _webSocketPrivate.CloseAsync();
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
 
-                _webSocketPrivate = null;
+                    _webSocketPrivate = null;
+                }
             }
         }
 
-        private string _socketActivateLocker = "socketAcvateLocker";
+        // bug-0638: был интернированный литерал "socketAcvateLocker" — один монитор на 7 коннекторов сборки
+        private readonly object _socketActivateLocker = new object();
 
         private void CheckSocketsActivate()
         {
             lock (_socketActivateLocker)
             {
+                // bug-0628: поле читаем один раз — teardown может обнулить его между двумя чтениями
+                WebSocket webSocketPrivate = _webSocketPrivate;
 
-                if (_webSocketPrivate == null
-                    || _webSocketPrivate.ReadyState != WebSocketState.Open)
+                if (webSocketPrivate == null
+                    || webSocketPrivate.ReadyState != WebSocketState.Open)
                 {
                     Disconnect();
                     return;
@@ -970,7 +1014,7 @@ namespace OsEngine.Market.Servers.Woo
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1046,7 +1090,7 @@ namespace OsEngine.Market.Servers.Woo
             {
                 if (ServerStatus == ServerConnectStatus.Disconnect)
                 {
-                    SendLogMessage("BitMartSpot WebSocket Public connection open", LogMessageType.System);
+                    SendLogMessage("Woo WebSocket Public connection open", LogMessageType.System);
                     CheckSocketsActivate();
                 }
             }
@@ -1127,7 +1171,7 @@ namespace OsEngine.Market.Servers.Woo
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1140,10 +1184,21 @@ namespace OsEngine.Market.Servers.Woo
         {
             try
             {
-                CheckSocketsActivate();
-                SendLogMessage("BitMartSpot WebSocket Private connection open", LogMessageType.System);
+                WebSocket webSocketPrivate = arg1 as WebSocket;
 
-                _webSocketPrivate.SendAsync($"{{\"id\": 1, \"cmd\": \"SUBSCRIBE\", \"params\": [\"account\",\"balance\", \"position\", \"executionreport\"]}}");
+                // OnOpen диспетчится на потоке-продолжении connect; за рукопожатие сервер могли
+                // остановить (DeleteWebSocketConnection) или переподключить. Работаем только с текущим сокетом.
+                if (webSocketPrivate == null
+                    || !ReferenceEquals(webSocketPrivate, _webSocketPrivate)
+                    || webSocketPrivate.ReadyState != WebSocketState.Open)
+                {
+                    return;
+                }
+
+                CheckSocketsActivate();
+                SendLogMessage("Woo WebSocket Private connection open", LogMessageType.System);
+
+                webSocketPrivate.SendAsync($"{{\"id\": 1, \"cmd\": \"SUBSCRIBE\", \"params\": [\"account\",\"balance\", \"position\", \"executionreport\"]}}");
             }
             catch (Exception error)
             {
@@ -1160,6 +1215,12 @@ namespace OsEngine.Market.Servers.Woo
             while (true)
             {
                 Thread.Sleep(15000);
+
+                // bug-0637: continue, не return — тред конструкторский, Connect сбросит флаг и PING оживёт
+                if (_disposed)
+                {
+                    continue;
+                }
 
                 try
                 {
@@ -1185,12 +1246,15 @@ namespace OsEngine.Market.Servers.Woo
                         }
                     }
 
-                    if (_webSocketPrivate != null &&
-                        (_webSocketPrivate.ReadyState == WebSocketState.Open ||
-                        _webSocketPrivate.ReadyState == WebSocketState.Connecting))
+                    // bug-0635: поле читаем один раз — teardown может обнулить его между чтениями (NRE-окно)
+                    WebSocket webSocketPrivate = _webSocketPrivate;
+
+                    if (webSocketPrivate != null &&
+                        (webSocketPrivate.ReadyState == WebSocketState.Open ||
+                        webSocketPrivate.ReadyState == WebSocketState.Connecting))
                     {
                         long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                        _webSocketPrivate.SendAsync($"{{ \"cmd\": \"PING\", \"ts\": {timestamp} }}");
+                        webSocketPrivate.SendAsync($"{{ \"cmd\": \"PING\", \"ts\": {timestamp} }}");
                     }
                     else
                     {
@@ -1265,6 +1329,8 @@ namespace OsEngine.Market.Servers.Woo
                         _webSocketPublic.Add(newSocket);
                         webSocketPublic = newSocket;
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
 
                 if (webSocketPublic != null)
@@ -1285,6 +1351,33 @@ namespace OsEngine.Market.Servers.Woo
             catch (Exception exception)
             {
                 SendLogMessage(exception.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= WebSocketPublicNew_OnOpen;
+                socket.OnClose -= WebSocketPublicNew_OnClose;
+                socket.OnMessage -= WebSocketPublicNew_OnMessage;
+                socket.OnError -= WebSocketPublicNew_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1325,7 +1418,11 @@ namespace OsEngine.Market.Servers.Woo
                 }
                 else
                 {
-                    SendLogMessage($"FundingHistory error. Code: {responseMessage.StatusCode} || msg: {responseMessage.Content}", LogMessageType.Error);
+                    string err = responseMessage.ErrorException == null
+                        ? responseMessage.ErrorMessage
+                        : responseMessage.ErrorException.GetType().Name + ": " + responseMessage.ErrorException.Message;
+
+                    SendLogMessage($"FundingHistory error. Code: {responseMessage.StatusCode}-{responseMessage.Content}. Error: {err}. Url: {url}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -1392,7 +1489,11 @@ namespace OsEngine.Market.Servers.Woo
                 }
                 else
                 {
-                    SendLogMessage($"FundingHistory error. Code: {responseMessage.StatusCode} || msg: {responseMessage.Content}", LogMessageType.Error);
+                    string err = responseMessage.ErrorException == null
+                        ? responseMessage.ErrorMessage
+                        : responseMessage.ErrorException.GetType().Name + ": " + responseMessage.ErrorException.Message;
+
+                    SendLogMessage($"FundingHistory error. Code: {responseMessage.StatusCode}-{responseMessage.Content}. Error: {err}. Url: {url}", LogMessageType.Error);
                 }
             }
             catch (Exception ex)
@@ -1668,7 +1769,7 @@ namespace OsEngine.Market.Servers.Woo
                     trade.OpenInterest = GetOpenInterest(trade.SecurityNameCode);
                 }
 
-                NewTradesEvent(trade);
+                NewTradesEvent?.Invoke(trade);
             }
             catch (Exception ex)
             {
@@ -1826,7 +1927,11 @@ namespace OsEngine.Market.Servers.Woo
                 }
                 else
                 {
-                    SendLogMessage($"MarketDepth snapshot request error. Code: {responseMessage.StatusCode}, {responseMessage.Content}", LogMessageType.Error);
+                    string err = responseMessage.ErrorException == null
+                        ? responseMessage.ErrorMessage
+                        : responseMessage.ErrorException.GetType().Name + ": " + responseMessage.ErrorException.Message;
+
+                    SendLogMessage($"MarketDepth snapshot request error. Code: {responseMessage.StatusCode}-{responseMessage.Content}. Error: {err}. Url: {url}", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -2092,7 +2197,7 @@ namespace OsEngine.Market.Servers.Woo
                 portfolio.ValueCurrent = Math.Round(responseBalance.data.fc.ToDecimal(), 5);
                 portfolio.ValueBlocked = responseBalance.data.tc.ToDecimal() - responseBalance.data.fc.ToDecimal();
 
-                PortfolioEvent(_portfolios);
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception ex)
             {
@@ -2122,7 +2227,7 @@ namespace OsEngine.Market.Servers.Woo
                     portfolio.SetNewPosition(pos);
                 }
 
-                PortfolioEvent(_portfolios);
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception ex)
             {
@@ -2166,7 +2271,7 @@ namespace OsEngine.Market.Servers.Woo
                     portfolio.SetNewPosition(pos);
                 }
 
-                PortfolioEvent(_portfolios);
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception ex)
             {
@@ -2237,7 +2342,7 @@ namespace OsEngine.Market.Servers.Woo
                 newOrder.ServerType = ServerType.Woo;
                 newOrder.PortfolioNumber = "WooPortfolio";
 
-                MyOrderEvent(newOrder);
+                MyOrderEvent?.Invoke(newOrder);
 
                 if (newOrder.State == OrderStateType.Done
                     || newOrder.State == OrderStateType.Partial)
@@ -2270,7 +2375,7 @@ namespace OsEngine.Market.Servers.Woo
                         myTrade.Volume = item.esx.ToDecimal();
                     }
 
-                    MyTradeEvent(myTrade);
+                    MyTradeEvent?.Invoke(myTrade);
                 }
             }
             catch (Exception ex)
@@ -2409,10 +2514,7 @@ namespace OsEngine.Market.Servers.Woo
         {
             order.State = OrderStateType.Fail;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         public void ChangeOrderPrice(Order order, decimal newPrice)
@@ -2539,10 +2641,7 @@ namespace OsEngine.Market.Servers.Woo
 
             for (int i = 0; i < ordersOnBoard.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(ordersOnBoard[i]);
-                }
+                MyOrderEvent?.Invoke(ordersOnBoard[i]);
             }
         }
 
@@ -2789,7 +2888,7 @@ namespace OsEngine.Market.Servers.Woo
                                 newTrade.Volume = item.executedQuantity.ToDecimal();
                             }
 
-                            MyTradeEvent(newTrade);
+                            MyTradeEvent?.Invoke(newTrade);
                         }
                     }
                     else
@@ -2832,6 +2931,15 @@ namespace OsEngine.Market.Servers.Woo
                 request.AddParameter("application/json", requestBody, ParameterType.RequestBody);
 
                 IRestResponse responseMessage = client.Execute(request);
+
+                // bug-0663: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; коллеры читают responseMessage.Content вслепую
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("CreatePrivateQuery error. Url: " + _baseUrl + requestPath + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 return responseMessage;
             }
@@ -2927,7 +3035,28 @@ namespace OsEngine.Market.Servers.Woo
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Woo";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

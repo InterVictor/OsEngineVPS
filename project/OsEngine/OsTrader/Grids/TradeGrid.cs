@@ -650,7 +650,8 @@ namespace OsEngine.OsTrader.Grids
                     TradeGridLine line = GridCreator.Lines[curNumber];
 
                     if (line.Position != null
-                        && line.Position.OpenActive)
+                        && line.Position.OpenActive
+                        && CanCancel(line.Position.OpenOrders[^1]))
                     {
                         Tab.CloseOrder(line.Position.OpenOrders[^1]);
                     }
@@ -972,6 +973,8 @@ namespace OsEngine.OsTrader.Grids
 
             if (StartProgram == StartProgram.IsOsTrader)
             {
+                ErrorsReaction.TryProcessCloseOrdersRecovery(DateTime.Now);
+
                 TradeGridRegime reaction = ErrorsReaction.GetReactionOnErrors(this);
 
                 if (reaction != TradeGridRegime.On)
@@ -1034,6 +1037,23 @@ namespace OsEngine.OsTrader.Grids
             {
                 DateTime serverTime = Tab.TimeServerCurrent;
 
+                if (serverTime == DateTime.MinValue)
+                {
+                    if (_serverTimeMissingLogged == false)
+                    {
+                        _serverTimeMissingLogged = true;
+
+                        string message = "Server time is not received yet. \n";
+                        message += "Grid trading is suspended until first data from the server.";
+
+                        SendNewLogMessage(message, LogMessageType.Error);
+                    }
+                }
+                else
+                {
+                    _serverTimeMissingLogged = false;
+                }
+
                 TradeGridRegime nonTradePeriodsRegime = NonTradePeriods.GetNonTradePeriodsRegime(serverTime);
 
                 if (nonTradePeriodsRegime != TradeGridRegime.On)
@@ -1073,6 +1093,15 @@ namespace OsEngine.OsTrader.Grids
                     _needToSave = true;
                     RePaintGrid();
                     FullRePaintGrid();
+                }
+
+                // sole consumer of AnchorRefreshedNeeded: the transient refresh signal is transferred
+                // into _needToSave here and reset, no Save from the checks thread
+
+                if (TrailingUp.AnchorRefreshedNeeded)
+                {
+                    TrailingUp.AnchorRefreshedNeeded = false;
+                    _needToSave = true;
                 }
             }
 
@@ -1119,7 +1148,14 @@ namespace OsEngine.OsTrader.Grids
         {
             if (_firstStopIsActivate == true)
             {
-                if (_firstStopActivateTime.AddSeconds(5) < DateTime.Now)
+                // Market hours keep the pause identical in the tester and live trading; the wall clock depends on machine load.
+                DateTime serverTimeNow = Tab.TimeServerCurrent;
+
+                // A missing server clock never advances the pause, so it is treated as expired and trading stops.
+                bool pauseIsOver = serverTimeNow == DateTime.MinValue
+                    || _firstStopActivateTime.AddSeconds(5) < serverTimeNow;
+
+                if (pauseIsOver)
                 {
                     string message = "First stop by grid is activate. \n";
                     message += "Stop trading" + "\n";
@@ -1276,12 +1312,14 @@ namespace OsEngine.OsTrader.Grids
 
         private bool _firstPositionIsOpen = false;
 
+        private bool _serverTimeMissingLogged = false;
+
         private void Tab_PositionStopActivateEvent(Position obj)
         {
             if (_firstStopIsActivate == false)
             {
                 _firstStopIsActivate = true;
-                _firstStopActivateTime = DateTime.Now;
+                _firstStopActivateTime = Tab.TimeServerCurrent;
             }
         }
 
@@ -1321,7 +1359,11 @@ namespace OsEngine.OsTrader.Grids
 
                 Order order = lines[i].Position.CloseOrders[^1];
 
-                if (order.NumberMarket != null
+                // wrong-close cycle bypassed the #2274 gate: with the п.1 frozen stamp (:1347 +5s)
+                // it re-sent into the AServer mute every cycle and starved TrySetClosingProfitOrders
+                // via the vacation return at :1316 (bug-0178, #105, REWORK path A)
+                if (CanCancel(order)
+                    && !ShouldSkipCancellingOrder(order)
                     && order.LastCancelTryLocalTime.AddSeconds(5) < DateTime.Now)
                 {
                     if (order.Price != line.Position.ProfitOrderPrice
@@ -1517,6 +1559,11 @@ namespace OsEngine.OsTrader.Grids
                 for (int i = 0; i < ordersToCancelBadPrice.Count; i++)
                 {
                     //Tab.SetNewLogMessage("Отзыв ордера по не правильной цене", LogMessageType.System);
+                    if (!CanCancel(ordersToCancelBadPrice[i]))
+                    {
+                        continue;
+                    }
+
                     Tab.CloseOrder(ordersToCancelBadPrice[i]);
                 }
 
@@ -1533,6 +1580,11 @@ namespace OsEngine.OsTrader.Grids
                 for (int i = 0; i < ordersToCancelBadLines.Count; i++)
                 {
                     //Tab.SetNewLogMessage("Отзыв ордера по количеству", LogMessageType.System);
+                    if (!CanCancel(ordersToCancelBadLines[i]))
+                    {
+                        continue;
+                    }
+
                     Tab.CloseOrder(ordersToCancelBadLines[i]);
                 }
 
@@ -1549,6 +1601,11 @@ namespace OsEngine.OsTrader.Grids
                 for (int i = 0; i < ordersToCancelOpenOrders.Count; i++)
                 {
                     //Tab.SetNewLogMessage("Отзыв ордера по дыре в сетке", LogMessageType.System);
+                    if (!CanCancel(ordersToCancelOpenOrders[i]))
+                    {
+                        continue;
+                    }
+
                     Tab.CloseOrder(ordersToCancelOpenOrders[i]);
                 }
 
@@ -1568,6 +1625,11 @@ namespace OsEngine.OsTrader.Grids
                 {
                     for (int i = 0; i < ordersToCancelCloseOrders.Count; i++)
                     {
+                        if (!CanCancel(ordersToCancelCloseOrders[i]))
+                        {
+                            continue;
+                        }
+
                         Tab.CloseOrder(ordersToCancelCloseOrders[i]);
                     }
 
@@ -1782,7 +1844,8 @@ namespace OsEngine.OsTrader.Grids
 
                 Order order = lines[i].Position.OpenOrders[^1];
 
-                if (order.NumberMarket != null)
+                if (CanCancel(order)
+                    && !ShouldSkipCancellingOrder(order))
                 {
                     Tab.CloseOrder(order);
                     cancelledOrders++;
@@ -1878,7 +1941,8 @@ namespace OsEngine.OsTrader.Grids
                     decimal volumeCloseOrder = orderToClose.Volume;
                     decimal volumeExecuteCloseOrder = orderToClose.VolumeExecute;
 
-                    if (volumePosOpen != (volumeCloseOrder - volumeExecuteCloseOrder))
+                    if (volumePosOpen != (volumeCloseOrder - volumeExecuteCloseOrder)
+                        && CanCancel(orderToClose))
                     {
                         Tab.CloseOrder(orderToClose);
                     }
@@ -1904,8 +1968,9 @@ namespace OsEngine.OsTrader.Grids
 
                 Order order = lines[i].Position.CloseOrders[^1];
 
-                if (order.NumberMarket != null
-                   && order.TypeOrder != OrderPriceType.Market)
+                if (CanCancel(order)
+                   && order.TypeOrder != OrderPriceType.Market
+                   && !ShouldSkipCancellingOrder(order))
                 {
                     Tab.CloseOrder(order);
                     cancelledOrders++;
@@ -1915,12 +1980,167 @@ namespace OsEngine.OsTrader.Grids
             return cancelledOrders;
         }
 
+        // отзыв возможен только с биржевым номером: AServer.CancelOrder безномера отклоняет с ERROR-логом каждый тик — спам;
+        // безномера приходят и как "" (null -> "" после round-trip журнала сетки), поэтому IsNullOrEmpty, а не != null
+        private static bool CanCancel(Order o) => !string.IsNullOrEmpty(o.NumberMarket);
+
+        // bug-0176 (#99): после реконнекта подтверждение снятия может быть потеряно и ордер
+        // остаётся Active c IsSendToCancel. TryCancelClosing/OpeningOrders дёргали Tab.CloseOrder
+        // каждый цикл Process — шторм отмен (живьём tr278: до 90 вызовов на ордер, с 5-го
+        // молчаливый MUTED на стороне AServer), CloseForced не завершался.
+        // LastCancelTryLocalTime выставляет AServer.CancelOrder только на реальной отправке
+        // (bug-0178 #105); подавленные счётчиком NumberOfCalls вызовы его не двигают. За окном
+        // 60 с — залипшая ветка: постоянный skip + один Error, периодических ре-отправок нет
+        private const int StuckCancelTimeoutSeconds = 60;
+
+        // NumberUser «залипших в отмене» ордеров, за которыми Error уже выдан (см. ShouldSkipCancellingOrder).
+        // Флаг поордерный: при single-slot-переменной чередование залипших ордеров (A→B→C→A)
+        // перебивает слот каждый цикл и Error деградирует в спам (живьём tr296: 207 строк на каждый NU).
+        // shortcut: запись живёт до конца жизни сетки — эпизод не заканчивается (IsSendToCancel нигде
+        // не сбрасывается, отдельный follow-up), рост = число залипших ордеров
+        private HashSet<int> _stuckCancelLoggedOrderNumbers;
+
+        // OsEngineCS: closing-ордер позиции ещё в работе — его отмена в полёте (как в ShouldSkipCancellingOrder)
+        private bool IsCloseOrderInProgress(Position position)
+        {
+            if (position.CloseOrders == null || position.CloseOrders.Count == 0)
+            {
+                return false;
+            }
+
+            Order order = position.CloseOrders[^1];
+
+            if (order == null)
+            {
+                return false;
+            }
+
+            if (order.IsSendToCancel)
+            {
+                return DateTime.Now - order.LastCancelTryLocalTime < TimeSpan.FromSeconds(StuckCancelTimeoutSeconds);
+            }
+
+            return false;
+        }
+
+        private bool ShouldSkipCancellingOrder(Order order)
+        {
+            if (order.IsSendToCancel == false)
+            {
+                return false;
+            }
+
+            // отмена в полёте: ждём событие состояния, не дёргаем
+            if (DateTime.Now - order.LastCancelTryLocalTime < TimeSpan.FromSeconds(StuckCancelTimeoutSeconds))
+            {
+                return true;
+            }
+
+            // залип: не дёргаем и дальше, но молчать нельзя — ордер может жить на бирже.
+            // Error ровно один раз на ордер за жизнь сетки
+            if (_stuckCancelLoggedOrderNumbers == null)
+            {
+                _stuckCancelLoggedOrderNumbers = new HashSet<int>();
+            }
+
+            if (!_stuckCancelLoggedOrderNumbers.Contains(order.NumberUser))
+            {
+                _stuckCancelLoggedOrderNumbers.Add(order.NumberUser);
+                SendNewLogMessage("Order is stuck in cancelling since " + StuckCancelTimeoutSeconds
+                    + " seconds. Cancel is not re-sent. NumberUser: " + order.NumberUser
+                    + ". Check order state on the exchange", LogMessageType.Error);
+            }
+
+            return true;
+        }
+
+        // bug-0493: гейты «нет рыночных данных» в TrySetOpenOrders молча останавливали сетку на неограниченное время.
+        // Только наблюдаемость: гейты по-прежнему делают return, варнинг после непрерывной блокировки
+        // BlockWarnAfterSeconds и не чаще раза в BlockWarnRepeatMinutes.
+        private DateTime _openOrdersBlockedSince = DateTime.MinValue;
+
+        private string _openOrdersBlockedGate = null;
+
+        private DateTime _openOrdersBlockWarnTime = DateTime.MinValue;
+
+        private const int BlockWarnAfterSeconds = 30;
+
+        private const int BlockWarnRepeatMinutes = 10;
+
+        private void WarnAboutOpenOrdersBlock(string gateReason)
+        {
+            if (_openOrdersBlockedGate != gateReason)
+            {
+                _openOrdersBlockedGate = gateReason;
+                _openOrdersBlockedSince = DateTime.Now;
+                _openOrdersBlockWarnTime = DateTime.MinValue;
+                return;
+            }
+
+            if ((DateTime.Now - _openOrdersBlockedSince).TotalSeconds < BlockWarnAfterSeconds)
+            {
+                return;
+            }
+
+            if (_openOrdersBlockWarnTime != DateTime.MinValue
+                && (DateTime.Now - _openOrdersBlockWarnTime).TotalMinutes < BlockWarnRepeatMinutes)
+            {
+                return;
+            }
+
+            _openOrdersBlockWarnTime = DateTime.Now;
+
+            decimal warnBid = 0;
+            decimal warnAsk = 0;
+            decimal warnLastPrice = 0;
+            int warnCandlesCount = 0;
+
+            // живой список свечей trim-ит поток сервера (AServer.cs RemoveRange), Tab может быть в teardown:
+            // читаем в локальные снапшоты под защитой — гонка не должна срывать return гейта (хвост тика после хелпера).
+            // текст тогда выйдет с нулями, но факт блока и причина обязаны дойти до лога.
+            try
+            {
+                warnBid = Tab.PriceBestBid;
+                warnAsk = Tab.PriceBestAsk;
+                List<Candle> warnCandles = Tab.CandlesAll;
+                warnCandlesCount = warnCandles == null ? 0 : warnCandles.Count;
+
+                if (warnCandlesCount > 0)
+                {
+                    warnLastPrice = warnCandles[warnCandlesCount - 1].Close;
+                }
+            }
+            catch (Exception)
+            {
+                warnBid = 0;
+                warnAsk = 0;
+                warnLastPrice = 0;
+            }
+
+            string message = "Grid open orders gate blocked for "
+                + (int)(DateTime.Now - _openOrdersBlockedSince).TotalSeconds + "s. Gate: " + gateReason
+                + ". Bid: " + warnBid + ", Ask: " + warnAsk
+                + ", LastPrice: " + warnLastPrice + ", Candles: " + warnCandlesCount
+                + ". Orders are not placed until market data arrives.";
+
+            try
+            {
+                SendNewLogMessage(message, LogMessageType.Warning);
+            }
+            catch (Exception)
+            {
+                // осознанно молчим: бросок подписчика лога не причина срывать хвост тика (TrySetStopAndProfit/TrySetLimitProfit).
+                // штамп warnTime выше уже выставлен: потеря варнинга = подавление на BlockWarnRepeatMinutes, не краш и не Error.
+            }
+        }
+
         private void TrySetOpenOrders()
         {
             List<Candle> candles = Tab.CandlesAll;
 
             if (candles == null || candles.Count == 0)
             {
+                WarnAboutOpenOrdersBlock("candles");
                 return;
             }
 
@@ -1928,14 +2148,19 @@ namespace OsEngine.OsTrader.Grids
 
             if (lastPrice == 0)
             {
+                WarnAboutOpenOrdersBlock("lastPrice");
                 return;
             }
 
             if (Tab.PriceBestAsk == 0
                 || Tab.PriceBestBid == 0)
             {
+                WarnAboutOpenOrdersBlock("bid_ask");
                 return;
             }
+
+            _openOrdersBlockedSince = DateTime.MinValue;
+            _openOrdersBlockedGate = null;
 
             List<TradeGridLine> linesAll = GridCreator.Lines;
 
@@ -2201,13 +2426,34 @@ namespace OsEngine.OsTrader.Grids
 
             bool havePositions = false;
 
+            // bug-0176 (#99): строки, пропущенные из-за залипших (после реконнекта) Active closing-ордеров
+            int stuckCloseActiveLines = 0;
+
+            // OsEngineCS: строки, чей closing-ордер ещё в работе (отмена отправлена < StuckCancelTimeoutSeconds
+            // назад) — не залипшие. Без этого CloseForced сразу
+            // после отправки отмены лимитки выхода уходил в Off с объёмом и без заявок
+            int pendingCloseActiveLines = 0;
+
             for (int i = 0; i < lines.Count; i++)
             {
                 TradeGridLine line = lines[i];
 
-                if (line.Position == null
-                    || line.Position.CloseActive == true)
+                if (line.Position == null)
                 {
+                    continue;
+                }
+
+                if (line.Position.CloseActive == true)
+                {
+                    if (IsCloseOrderInProgress(line.Position))
+                    {
+                        pendingCloseActiveLines++;
+                    }
+                    else
+                    {
+                        stuckCloseActiveLines++;
+                    }
+
                     continue;
                 }
 
@@ -2255,11 +2501,34 @@ namespace OsEngine.OsTrader.Grids
             }
 
             if (Regime == TradeGridRegime.CloseForced
+                && havePositions == false
+                && pendingCloseActiveLines > 0)
+            {
+                // ждём подтверждения отмены: на следующем проходе позиция либо освободится и уйдёт
+                // по рынку, либо закроется исполнением, либо через 60 с заявка станет залипшей (Off, как раньше)
+                return;
+            }
+
+            if (Regime == TradeGridRegime.CloseForced
                 && havePositions == false)
             {
-                string message = "Close Forced regime ended. No positions \n";
-                message += "New regime: Off";
-                SendNewLogMessage(message, LogMessageType.Signal);
+                if (stuckCloseActiveLines > 0)
+                {
+                    // bug-0176 (#99): писать «No positions» при живых позициях с фантомными
+                    // closing-ордерами — врать. Говорим правду и уходим в Off.
+                    // Тип Warning — по контракту п.4 и одобренному диффу a7502b85a (рецензия (в))
+                    string stuckMessage = "CloseForced ended with stuck orders \n";
+                    stuckMessage += "Levels with unclosable active orders: " + stuckCloseActiveLines + "\n";
+                    stuckMessage += "New regime: Off";
+                    SendNewLogMessage(stuckMessage, LogMessageType.Warning);
+                }
+                else
+                {
+                    string message = "Close Forced regime ended. No positions \n";
+                    message += "New regime: Off";
+                    SendNewLogMessage(message, LogMessageType.Signal);
+                }
+
                 Regime = TradeGridRegime.Off;
                 RePaintGrid();
                 _needToSave = true;
@@ -2366,16 +2635,24 @@ namespace OsEngine.OsTrader.Grids
                     {
                         if (string.IsNullOrEmpty(position.OpenOrders[^1].NumberMarket))
                         {
-                            if (position.OpenOrders[^1].State == OrderStateType.None
-                                && _lastNoneOrderTime == DateTime.MinValue)
+                            Order orphan = position.OpenOrders[^1];
+
+                            if (_noMarketOrderSince == null)
                             {
-                                _lastNoneOrderTime = DateTime.Now;
+                                _noMarketOrderSince = new Dictionary<int, DateTime>();
                             }
-                            else if (position.OpenOrders[^1].State == OrderStateType.None
-                                && _lastNoneOrderTime.AddMinutes(5) < DateTime.Now)
-                            {// 5ть минут висит ордер со статусом NONE. Утерян
+
+                            if (!_noMarketOrderSince.ContainsKey(orphan.NumberUser))
+                            {
+                                _noMarketOrderSince[orphan.NumberUser] = DateTime.Now;
+                            }
+                            else if (_noMarketOrderSince[orphan.NumberUser].AddMinutes(5) < DateTime.Now)
+                            {// 5ть минут висит неконечный ордер без номера биржи. Утерян (обычно обрыв связи).
+                                // Снимаем сироту из активных, иначе он блокирует Process насовсем;
+                                // события коннектора после реконнекта перепишут реальный журнал по NumberMarket
                                 position.OpenOrders.RemoveAt(position.OpenOrders.Count - 1);
-                                SendNewLogMessage("Remove NONE open order. Five minutes rule", LogMessageType.Error);
+                                _noMarketOrderSince.Remove(orphan.NumberUser);
+                                SendNewLogMessage("Remove orphan open order. Five minutes rule", LogMessageType.Error);
                                 return true;
                             }
 
@@ -2387,16 +2664,22 @@ namespace OsEngine.OsTrader.Grids
                     {
                         if (string.IsNullOrEmpty(position.CloseOrders[^1].NumberMarket))
                         {
-                            if (position.CloseOrders[^1].State == OrderStateType.None
-                                && _lastNoneOrderTime == DateTime.MinValue)
+                            Order orphan = position.CloseOrders[^1];
+
+                            if (_noMarketOrderSince == null)
                             {
-                                _lastNoneOrderTime = DateTime.Now;
+                                _noMarketOrderSince = new Dictionary<int, DateTime>();
                             }
-                            else if (position.CloseOrders[^1].State == OrderStateType.None
-                                && _lastNoneOrderTime.AddMinutes(5) < DateTime.Now)
-                            {// 5ть минут висит ордер со статусом NONE. Утерян
+
+                            if (!_noMarketOrderSince.ContainsKey(orphan.NumberUser))
+                            {
+                                _noMarketOrderSince[orphan.NumberUser] = DateTime.Now;
+                            }
+                            else if (_noMarketOrderSince[orphan.NumberUser].AddMinutes(5) < DateTime.Now)
+                            {// 5ть минут висит неконечный ордер без номера биржи. Утерян (обычно обрыв связи)
                                 position.CloseOrders.RemoveAt(position.CloseOrders.Count - 1);
-                                SendNewLogMessage("Remove NONE close order. Five minutes rule", LogMessageType.Error);
+                                _noMarketOrderSince.Remove(orphan.NumberUser);
+                                SendNewLogMessage("Remove orphan close order. Five minutes rule", LogMessageType.Error);
                                 return true;
                             }
 
@@ -2406,15 +2689,20 @@ namespace OsEngine.OsTrader.Grids
                 }
             }
 
-            if (_lastNoneOrderTime != DateTime.MinValue)
+            // сирот нет — таймеры больше не нужны
+            if (_noMarketOrderSince != null && _noMarketOrderSince.Count > 0)
             {
-                _lastNoneOrderTime = DateTime.MinValue;
+                _noMarketOrderSince.Clear();
             }
 
             return false;
         }
 
-        private DateTime _lastNoneOrderTime;
+        // bug-0176 (#99): было одно общее поле-таймер на все ордера и чистка только State==None;
+        // сирота в Wait/Active после реконнекта не чистился никогда и вечно блокировал Process.
+        // Таймер теперь per-order по NumberUser, чистка для любого неконечного состояния
+        // (OpenActive/CloseActive = Active/Pending/None/Partial)
+        private Dictionary<int, DateTime> _noMarketOrderSince;
 
         public bool HaveOrdersTryToCancelLastSecond()
         {

@@ -110,7 +110,7 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notic
 ```
 
 События по модулям:
-- `tester.test.started` / `.progress` / `.finished` / `.paused` / `.resumed` — прогон тестера;
+- `tester.test.started` / `.progress` / `.finished` / `.paused` / `.resumed` / `.stopped` — прогон тестера;
 - `optimizer.test.progress` / `optimizer.test.finished` (`is_partial` при досрочной остановке) — прогон оптимизатора;
 - `data_set_load_completed_event` / `data_set_security_load_completed_event` — загрузка сетов OsData;
 - `server_instance.status_changed` / `.security.updated` / `.portfolio.updated` / `.log` — сервера брокеров;
@@ -251,7 +251,7 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notic
 1. `osengine_bot_get_list` → взять реальное имя бота (в примерах ниже `ParabolicBollinger` — условный, подставляй своё).
 2. `osengine_bot_journal_get_summary` `{"bot_name":"..."}` — сводка (прибыль абс/%, диапазон дат, число сделок). Пустая строка `{"bot_name":""}` — по всем роботам.
 3. `osengine_bot_journal_get_equity` `{"bot_name":"...","chart_type":"DepositPercent"}`. `chart_type`: `Absolute` (абс. прибыль), `Percent1Contract` (% на сделку), `DepositPercent` (% на депозит).
-4. `osengine_bot_journal_get_statistics` `{"bot_name":"...","side":"All"}`. `side`: `All`, `Long`, `Short`. Ключевые поля: `net_profit`, `deals_count`, `profit_factor`, `max_drawdown_percent`, `sharpe`, `recovery`, `profitable_deals`/`losing_deals`.
+4. `osengine_bot_journal_get_statistics` `{"bot_name":"...","side":"All"}`. `side`: `All`, `Long`, `Short`. Ключевые поля: `net_profit`, `deals_count`, `profit_factor`, `max_drawdown_percent`, `sharpe`, `recovery`, `profitable_deals`/`losing_deals`, `capital_utilization_percent` (средневзвешенное по времени использование капитала, %).
 5. `osengine_bot_journal_get_drawdown` `{"bot_name":"..."}` — просадка.
 6. `osengine_bot_journal_get_closed_positions` `{"bot_name":"...","include_failed":false,"limit":100,"offset":0}`.
 7. `osengine_bot_journal_get_open_positions` `{"bot_name":"...","limit":100,"offset":0}`.
@@ -290,7 +290,7 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notic
 4. Проверить, что бумаги загрузились: `osengine_tester_get_securities` (имена с `.txt`).
 5. `osengine_bot_create` `{"strategy_name":"TwoTimeFramesBot"}` → вернёт `{"name":"TwoTimeFramesBot","number":N}`. Дальше используй **это точное имя** (или `number`) как `bot_id` — без суффикса `_1`.
 6. `osengine_bot_get_sources` `{"bot_id":"TwoTimeFramesBot"}` → имя вкладки (вкладок может быть несколько — настраивать все).
-7. Настроить **каждую** вкладку: `osengine_bot_set_config_tab_simple` `{"bot_id":"...","tab_name":"...","server_type":"Tester","server_name":"Tester","portfolio_name":"GodMode","emulator_is_on":true,"security_name":"SBER.txt","time_frame":"Min30"}`.
+7. Настроить **каждую** вкладку: `osengine_bot_set_config_tab_simple` `{"bot_id":"...","tab_name":"...","server_type":"Tester","server_full_name":"Tester","portfolio_name":"GodMode","emulator_is_on":true,"security_name":"SBER.txt","time_frame":"Min30"}`.
 8. Включить робота (в тестере безопасно — заявки виртуальные): `osengine_bot_set_params` `{"bot_id":"...","parameters":{"Regime":"On"}}`.
 9. **Перед стартом подождать 5–10 c** (подключение бумаг; в логе тестера «Инструмент … успешно подключен»). Ранний старт отклоняется ошибкой «идёт процедура подключения бумаг в торги» — просто повторить старт.
 10. `osengine_tester_start` `{"fast_forward":true}`.
@@ -329,14 +329,15 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notic
    - Screener: `{"tab_name":"<tab>","time_frame":"Min30","securities":[{"name":"SBER.txt"},{"name":"VTBR.txt"},{"name":"GAZP.txt"}]}` → проверить `securities_count` и `tabs_count` = числу бумаг.
 7. `osengine_optimizer_params_get`. Включить перебор хотя бы одного параметра (`on: true`), иначе `optimizer_start` откажет. Заодно включить робота:
    `osengine_optimizer_params_set` `{"parameters":[{"name":"PC length","value":20,"start":20,"stop":22,"step":1,"on":true},{"name":"Regime","value":"On"}]}`. Остальные параметры лучше `"on":false` — иначе число проходов перемножится.
-   `value` принимает число (`PC length`), строку (`Regime`, `Volume type`, `Asset in portfolio`) и булево (Bool-параметры) — по типу параметра.
+   `value` принимает число (`PC length`), строку (`Regime`, `Volume type`, `Asset in portfolio`) и булево (Bool-параметры) — по типу параметра. Для числовых `Int`/`Decimal` можно задать `step_type` (`"Absolute"`/`"Percent"` — тип приращения шага).
 8. `osengine_optimizer_phases_set` `{"time_start":"2024-01-01T00:00:00","time_end":"2024-03-31T00:00:00","iteration_count":1,"percent_on_filtration":25,"last_in_sample":false}` (`last_in_sample: false` — после каждой InSample идёт OutOfSample).
 9. `osengine_optimizer_filters_get` (лишнее выключить), `osengine_optimizer_get_pass_count` (оценить время).
-10. `osengine_optimizer_start` → `started: true`; если `started: false` — в `errors` список проблем готовности.
-11. Ждать `osengine_optimizer_get_status` (раз в 30–60 c) / SSE `optimizer.test.progress`, `.finished`. Досрочно — `osengine_optimizer_stop` (`is_partial: true`).
-12. `osengine_optimizer_get_report` → `fazes[].reports[]`: `parameters`, `total_profit`, `total_profit_percent`, `max_draw_down`, `profit_factor`, `sharp_ratio`, `positions_count`. Сохранить: `osengine_optimizer_save_report` `{"path":"..."}`.
-13. Сообщить итоги: лучший бот, параметры и метрики на InSample/OutOfSample.
-14. Вернуть изменённые настройки (сет, даты, робот, фильтры), закрыть терминал.
+10. (Опц.) Торговые/исполнительные настройки через `osengine_optimizer_trade_settings_get` / `_set`: комиссия, тип исполнения, проскальзывания, депозит, а также `clearing` (отзыв ордеров внутри дня, массив `{ time: "HH:mm", is_on }`) и `non_trade_periods` (неторговые периоды, массив `{ date_start, date_end, is_on }`). Оба списка **заменяются целиком** при `set`; `is_on` опционален, по умолчанию `false`. Кеширование индикаторов — отдельной парой `osengine_optimizer_cache_get` / `_set` (`cache_indicators_is_on`).
+11. `osengine_optimizer_start` → `started: true`; если `started: false` — в `errors` список проблем готовности.
+12. Ждать `osengine_optimizer_get_status` (раз в 30–60 c) / SSE `optimizer.test.progress`, `.finished`. Досрочно — `osengine_optimizer_stop` (`is_partial: true`).
+13. `osengine_optimizer_get_report` → `fazes[].reports[]`: `parameters`, `total_profit`, `total_profit_percent`, `max_draw_down`, `profit_factor`, `sharp_ratio`, `positions_count`, `capital_utilization_percent`. Сохранить: `osengine_optimizer_save_report` `{"path":"..."}`.
+14. Сообщить итоги: лучший бот, параметры и метрики на InSample/OutOfSample.
+15. Вернуть изменённые настройки (сет, даты, робот, фильтры), закрыть терминал.
 
 ## Сценарий 17. Запуск робота в торговлю (BotStation)
 
@@ -353,7 +354,7 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notic
 3. Настроить реальный коннектор (см. Сценарий 18): `osengine_server_management_activate` → `osengine_server_instance_set_params` (токен) → `osengine_server_instance_connect` → проверить `osengine_server_instance_get_status`/`_get_securities`/`_get_portfolios`. Без этого шага дальше не идём.
 4. `osengine_bot_create` `{"strategy_name":"TwoTimeFramesBot"}` → `bot_id`.
 5. `osengine_bot_get_sources` `{"bot_id":"..."}` → имя вкладки.
-6. Настроить **каждую** вкладку. Simple: `osengine_bot_set_config_tab_simple` `{"bot_id":"...","tab_name":"...","server_type":"TInvest","server_name":"TInvest","portfolio_name":"<портфель из шага 3>","emulator_is_on":true,"security_name":"SBER","time_frame":"Min30"}`. Screener — бумаги массивом `securities`.
+6. Настроить **каждую** вкладку. Simple: `osengine_bot_set_config_tab_simple` `{"bot_id":"...","tab_name":"...","server_type":"TInvest","server_full_name":"TInvest","portfolio_name":"<портфель из шага 3>","emulator_is_on":true,"security_name":"SBER","time_frame":"Min30"}`. Screener — бумаги массивом `securities`.
    **`emulator_is_on`:** `true` — заявки виртуальные (данные реальные, исполнение эмулируется вкладкой); `false` — реальные заявки на счёт. Для первой проверки — `true`; переход на `false` — только по явному решению пользователя вместе с `Regime: On`.
 7. (Опц.) Сопровождение позиции: `osengine_bot_set_position_support` `{"bot_id":"...","tab_name":"...","stop_is_on":true,"stop_distance":30,"profit_is_on":true,"profit_distance":15}`.
 8. `osengine_bot_set_params` `{"bot_id":"...","parameters":{"PC length":21,"Regime":"Off"}}` → проверить `osengine_bot_get_params`.
@@ -435,3 +436,10 @@ data: {"jsonrpc":"2.0","method":"notifications/message","params":{"level":"notic
 2. Включить: `osengine_encryption_enable` `{"password":"..."}` (мин. 8 символов). Работает только когда выключено; смена пароля через API недоступна.
 3. После включения хост в locked-режиме: `initialize` создаёт сессию, внутри неё — `osengine_encryption_unlock` `{"password":"..."}`; прочие инструменты до разблокировки → `401`.
 4. Выключить (деструктивно): `osengine_encryption_disable` `{"password":"..."}` — расшифрует все пароли серверов в открытый вид.
+
+## Сценарий 24. Автообновление терминала
+
+1. `osengine_update_check` → `status` (`Available`/`NoNeed`/`Disconnected`), `missedCommitsCount`, счётчики файлов, `updaterUpdateRequired`, список коммитов (до 20).
+2. Если `Available`: `osengine_update_apply` (опц. `{"restart": false}`). Модуль делает бэкап в `Engine\Updater\Builds`, качает изменённые файлы в `Engine\Updater\Temp`, запускает `Updater.exe` и по умолчанию останавливает терминал. Ответ MCP приходит до остановки; дальше `Updater.exe` подменяет файлы после завершения процесса.
+3. После перезапуска терминала при включённом шифровании — `osengine_encryption_unlock` (см. сценарий 23), затем авто-развёртывание коннекторов продолжится само.
+4. Ход обновления виден в `Engine\Log\UpdaterLog_dd-MM-yyyy.txt`; бэкап для отката — в `Engine\Updater\Builds\Build_*`.

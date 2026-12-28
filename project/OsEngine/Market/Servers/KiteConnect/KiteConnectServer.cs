@@ -80,6 +80,16 @@ namespace OsEngine.Market.Servers.KiteConnect
 
                 IRestResponse response = client.Execute(request);
 
+                // bug-0663: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; до чтения Content, иначе отказ уходит в NRE на разборе errorUser
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("Connect error. Url: " + _baseUrl + "/user/profile. ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                    return;
+                }
+
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
                     //ResponseRestKite<UserProfile> responseUserProfile = JsonConvert.DeserializeAnonymousType(response.Content, new ResponseRestKite<UserProfile>());
@@ -144,7 +154,12 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Authentication request failed. Status: {response.StatusCode}, {response.Content}", LogMessageType.Error);
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе нет причины отказа
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Authentication request failed. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {_baseUrl}", LogMessageType.Error);
                 }
 
                 return true;
@@ -167,7 +182,7 @@ namespace OsEngine.Market.Servers.KiteConnect
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -312,7 +327,7 @@ namespace OsEngine.Market.Servers.KiteConnect
 
                 if (SecurityEvent != null)
                 {
-                    SecurityEvent.Invoke(_securities);
+                    SecurityEvent?.Invoke(_securities);
                 }
             }
         }
@@ -390,7 +405,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Error requesting securities. Status: {response.StatusCode}, {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Error requesting securities. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {_baseUrl}/instruments/{exchange}", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -485,10 +504,7 @@ namespace OsEngine.Market.Servers.KiteConnect
                         holdings.ValueBlocked = 0;
                         _myPortfolios.Add(holdings);
 
-                        if (PortfolioEvent != null)
-                        {
-                            PortfolioEvent(_myPortfolios);
-                        }
+                        PortfolioEvent?.Invoke(_myPortfolios);
 
                         firstPortfolio = true;
                     }
@@ -499,7 +515,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Portfolio request error. Status: {response.StatusCode}, {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Portfolio request error. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {_baseUrl}/user/margins", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -574,10 +594,7 @@ namespace OsEngine.Market.Servers.KiteConnect
                             }
                         }
 
-                        if (PortfolioEvent != null)
-                        {
-                            PortfolioEvent(_myPortfolios);
-                        }
+                        PortfolioEvent?.Invoke(_myPortfolios);
                     }
                     else
                     {
@@ -586,7 +603,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Portfolio update request error. Status: {response.StatusCode}, {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Portfolio update request error. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {_baseUrl}/user/margins", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -656,10 +677,7 @@ namespace OsEngine.Market.Servers.KiteConnect
                             portf.SetNewPosition(sectionPoses[i]);
                         }
 
-                        if (PortfolioEvent != null)
-                        {
-                            PortfolioEvent(_myPortfolios);
-                        }
+                        PortfolioEvent?.Invoke(_myPortfolios);
                     }
                     else
                     {
@@ -668,7 +686,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Portfolio Holdings request error. Status: {response.StatusCode}, {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Portfolio Holdings request error. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {_baseUrl}/portfolio/holdings", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -746,10 +768,7 @@ namespace OsEngine.Market.Servers.KiteConnect
                             portf.SetNewPosition(sectionPoses[i]);
                         }
 
-                        if (PortfolioEvent != null)
-                        {
-                            PortfolioEvent(_myPortfolios);
-                        }
+                        PortfolioEvent?.Invoke(_myPortfolios);
                     }
                     else
                     {
@@ -758,7 +777,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Error requesting positions. Status: {response.StatusCode}, {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Error requesting positions. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {_baseUrl}/portfolio/positions", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -1025,7 +1048,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Candle request error. Status: {response.StatusCode}, {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Candle request error. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {path}", LogMessageType.Error);
                 }
                 return null;
             }
@@ -1215,7 +1242,7 @@ namespace OsEngine.Market.Servers.KiteConnect
             && _webSocket.ReadyState == WebSocketState.Open)
             {
                 ServerStatus = ServerConnectStatus.Connect;
-                ConnectEvent();
+                ConnectEvent?.Invoke();
             }
         }
 
@@ -1402,7 +1429,7 @@ namespace OsEngine.Market.Servers.KiteConnect
                         ? OrderPriceType.Limit
                         : OrderPriceType.Market;
 
-                MyOrderEvent(newOrder);
+                MyOrderEvent?.Invoke(newOrder);
 
                 if (stateType == OrderStateType.Done
                || stateType == OrderStateType.Partial)
@@ -1494,10 +1521,7 @@ namespace OsEngine.Market.Servers.KiteConnect
 
             trade.Time = LastTradeTime;
 
-            if (NewTradesEvent != null)
-            {
-                NewTradesEvent(trade);
-            }
+                NewTradesEvent?.Invoke(trade);
 
             MarketDepth depth = new MarketDepth();
 
@@ -1638,10 +1662,15 @@ namespace OsEngine.Market.Servers.KiteConnect
 
                 if (response.StatusCode != System.Net.HttpStatusCode.OK)
                 {
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
                     SendLogMessage("Order failed. Status: "
-                         + response.StatusCode + "  " + order.SecurityNameCode + ", " + response.Content, LogMessageType.Error);
+                         + response.StatusCode + "  " + order.SecurityNameCode + ", " + response.Content
+                         + ". Error: " + err + ". Url: " + _baseUrl + path, LogMessageType.Error);
                     order.State = OrderStateType.Fail;
-                    MyOrderEvent(order);
+                    MyOrderEvent?.Invoke(order);
 
                 }
             }
@@ -1668,8 +1697,13 @@ namespace OsEngine.Market.Servers.KiteConnect
 
                 if (response.StatusCode != System.Net.HttpStatusCode.OK)
                 {
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
                     SendLogMessage("Cancel order failed. Status: "
-                         + response.StatusCode + "  " + order.SecurityNameCode + ", " + response.Content, LogMessageType.Error);
+                         + response.StatusCode + "  " + order.SecurityNameCode + ", " + response.Content
+                         + ". Error: " + err + ". Url: " + _baseUrl + path, LogMessageType.Error);
                 }
                 else
                 {
@@ -1709,8 +1743,13 @@ namespace OsEngine.Market.Servers.KiteConnect
 
                 if (response.StatusCode != System.Net.HttpStatusCode.OK)
                 {
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
                     SendLogMessage("Order change failed Status: "
-                         + response.StatusCode + "  " + order.SecurityNameCode + ", " + response.Content, LogMessageType.Error);
+                         + response.StatusCode + "  " + order.SecurityNameCode + ", " + response.Content
+                         + ". Error: " + err + ". Url: " + _baseUrl + path, LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -1755,10 +1794,7 @@ namespace OsEngine.Market.Servers.KiteConnect
 
             for (int i = 0; i < orders.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -1859,7 +1895,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Error querying active orders. Status: {response.StatusCode} - {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Error querying active orders. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {path}", LogMessageType.Error);
                 }
                 return null;
             }
@@ -1906,7 +1946,7 @@ namespace OsEngine.Market.Servers.KiteConnect
                             myTrade.Side = responceMyTrade.data[i].transaction_type == "BUY" ? Side.Buy : Side.Sell;
                             myTrade.Volume = responceMyTrade.data[i].quantity.ToDecimal();
 
-                            MyTradeEvent(myTrade);
+                            MyTradeEvent?.Invoke(myTrade);
                         }
                     }
                     else
@@ -1916,7 +1956,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Error getting myTrade. Status: {response.StatusCode} - {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Error getting myTrade. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {path}", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -2002,7 +2046,11 @@ namespace OsEngine.Market.Servers.KiteConnect
                 }
                 else
                 {
-                    SendLogMessage($"Request for order status failed. Status: {response.StatusCode} - {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Request for order status failed. Status: {response.StatusCode}-{response.Content}. Error: {err}. Url: {path}", LogMessageType.Error);
                 }
                 return null;
             }
@@ -2139,7 +2187,28 @@ namespace OsEngine.Market.Servers.KiteConnect
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent?.Invoke(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "KiteConnect";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

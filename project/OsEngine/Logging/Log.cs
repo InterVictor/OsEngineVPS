@@ -10,6 +10,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.IO;
 using System.Media;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Windows.Forms.Integration;
@@ -82,15 +83,23 @@ namespace OsEngine.Logging
                 {
                     await Task.Delay(2000);
 
-                    for (int i = 0; i < Math.Min(LogsToCheck.Count, LogsToCheck.Capacity); i++)// не потокобезопасная работа с LogsToCheck приводит к Capacity<Count
+                    // снимок под LogLocker: обход без гонки с Add/Delete; save/paint вне лока, чтобы не держать LogLocker на file I/O
+                    Log[] logs = null;
+                    lock (LogLocker)
                     {
-                        if (LogsToCheck[i] == null)
+                        logs = LogsToCheck.ToArray();
+                    }
+
+                    for (int i = 0; i < logs.Length; i++)
+                    {
+                        Log log = logs[i];
+                        if (log == null)
                         {
                             continue;
                         }
 
-                        LogsToCheck[i].TrySaveLog();
-                        LogsToCheck[i].TryPaintLog();
+                        log.TrySaveLog();
+                        log.TryPaintLog();
                     }
 
                     if (!MainWindow.ProccesIsWorked)
@@ -100,7 +109,7 @@ namespace OsEngine.Logging
                 }
                 catch (Exception error)
                 {
-                    System.Windows.MessageBox.Show(error.ToString());
+                    System.Diagnostics.Debug.WriteLine("Log watcher error: " + error.ToString());
                 }
             }
         }
@@ -108,7 +117,7 @@ namespace OsEngine.Logging
         // object of log
         // объект лога
 
-        private string _starterLocker = "logStarterLocker";
+        private static readonly object _starterLocker = new object();  // bug-0654: static field guards static state, monitor must be process-wide
 
         /// <summary>
         /// constructor
@@ -192,7 +201,20 @@ namespace OsEngine.Logging
                     return;
                 }
 
-                if (_grid.InvokeRequired)
+                WindowsFormsHost host = _host;
+                if (host != null)
+                {
+                    // BUG-0282: Control.InvokeRequired лжёт на grid с несозданным handle (скрытая вкладка) —
+                    // маршалинг через Dispatcher WPF-хоста, как в StartPaint
+                    System.Windows.Threading.Dispatcher dispatcher = host.Dispatcher;
+                    if (dispatcher != null
+                        && !dispatcher.CheckAccess())
+                    {
+                        dispatcher.Invoke(new Action(Log_ThemeChangedEvent));
+                        return;
+                    }
+                }
+                else if (_grid.InvokeRequired)
                 {
                     _grid.Invoke(new Action(Log_ThemeChangedEvent));
                     return;
@@ -382,6 +404,8 @@ namespace OsEngine.Logging
                 _incomingMessages.TryDequeue(out s);
             }
 
+            ClearRecentMessagesRing();
+
             ServerMaster.LogMessageEvent -= ProcessMessage;
 
             for (int i = 0; i < _candleConverters.Count; i++)
@@ -493,8 +517,20 @@ namespace OsEngine.Logging
         /// </summary>
         public void Clear()
         {
-            if (_grid != null &&
-                _grid.InvokeRequired)
+            WindowsFormsHost host = _host;
+            if (host != null)
+            {
+                // BUG-0282: InvokeRequired лжёт на grid с несозданным handle — маршалинг через Dispatcher хоста
+                System.Windows.Threading.Dispatcher dispatcher = host.Dispatcher;
+                if (dispatcher != null
+                    && !dispatcher.CheckAccess())
+                {
+                    dispatcher.Invoke(new Action(Clear));
+                    return;
+                }
+            }
+            else if (_grid != null
+                && _grid.InvokeRequired)
             {
                 _grid.Invoke(new Action(Clear));
                 return;
@@ -518,10 +554,12 @@ namespace OsEngine.Logging
                     LogMessage s;
                     _incomingMessages.TryDequeue(out s);
                 }
+
+                ClearRecentMessagesRing();
             }
             catch (Exception error)
             {
-                System.Windows.MessageBox.Show(error.ToString());
+                System.Diagnostics.Debug.WriteLine("Log Clear error: " + error.ToString());
             }
         }
 
@@ -687,10 +725,61 @@ namespace OsEngine.Logging
 
         private ConcurrentQueue<LogMessage> _incomingMessages = new ConcurrentQueue<LogMessage>();
 
-        private readonly object _recentMessagesLocker = new object();
-        private readonly List<LogMessage> _recentMessages = new List<LogMessage>();
-
+        /// <summary>
+        /// ring of last Error messages, read-only by contract: write only through the Log.ProcessMessage Error path,
+        /// read via GetLastErrorMessagesSnapshot(). Direct enumeration is not thread-safe, direct assignment (e.g. null) breaks the snapshot with NRE
+        /// кольцо последних Error-сообщений, только для чтения по контракту: писать только через Error-путь Log.ProcessMessage,
+        /// читать через GetLastErrorMessagesSnapshot(). Прямое перечисление не потокобезопасно, прямое присваивание (например null) ломает snapshot (NRE)
+        /// </summary>
         public List<LogMessage> LastErrorMessages = new List<LogMessage>();
+
+        /// <summary>
+        /// guard for LastErrorMessages ring: ProcessMessage writes it on the publishing thread
+        /// защита кольца LastErrorMessages: ProcessMessage пишет его на потоке издателя
+        /// </summary>
+        private readonly object _lastErrorMessagesLock = new object();
+
+        private const int RecentMessagesCapacity = 1000;
+        private readonly Queue<LogMessage> _recentMessages = new Queue<LogMessage>();
+        private readonly object _recentMessagesLock = new object();
+
+        private void AddToRecentMessagesRing(LogMessage messageLog)
+        {
+            if (messageLog == null || string.IsNullOrWhiteSpace(messageLog.Message))
+            {
+                return;
+            }
+
+            lock (_recentMessagesLock)
+            {
+                _recentMessages.Enqueue(messageLog);
+
+                while (_recentMessages.Count > RecentMessagesCapacity)
+                {
+                    _recentMessages.Dequeue();
+                }
+            }
+        }
+
+        private void ClearRecentMessagesRing()
+        {
+            lock (_recentMessagesLock)
+            {
+                _recentMessages.Clear();
+            }
+        }
+
+        /// <summary>
+        /// thread-safe snapshot of the last error messages ring (shallow copy under the ring lock; items are not mutated after publishing)
+        /// потокобезопасная копия кольца последних Error-сообщений (поверхностная копия под локом кольца; элементы после публикации не мутируются)
+        /// </summary>
+        public List<LogMessage> GetLastErrorMessagesSnapshot()
+        {
+            lock (_lastErrorMessagesLock)
+            {
+                return new List<LogMessage>(LastErrorMessages);
+            }
+        }
 
         private int MaxMessagesCount
         {
@@ -726,7 +815,7 @@ namespace OsEngine.Logging
             if (_startProgram != StartProgram.IsOsOptimizer)
             {
                 LogMessage messageLog = new LogMessage { Message = message, Time = DateTime.Now, Type = type };
-                RememberRecentMessage(messageLog);
+                AddToRecentMessagesRing(messageLog);
                 _incomingMessages.Enqueue(messageLog);
 
                 if (_incomingMessages.Count > MaxMessagesCount)
@@ -740,17 +829,21 @@ namespace OsEngine.Logging
                     _messageSender.AddNewMessage(messageLog);
                 }
             }
-            if (type == LogMessageType.Error
-                && _errorLogShutDown == false)
+            if (type == LogMessageType.Error)
             {
                 LogMessage messageLog = new LogMessage { Message = message, Time = DateTime.Now, Type = type };
                 SetNewErrorMessage(messageLog);
 
-                LastErrorMessages.Add(messageLog);
-
-                while (LastErrorMessages.Count > 20)
+                // BUG-0321: кольцо пишется на потоке издателя — Add/trim под локом;
+                // SetNewErrorMessage остаётся вне лока (UI BeginInvoke, нота AB-BA BUG-0176)
+                lock (_lastErrorMessagesLock)
                 {
-                    LastErrorMessages.RemoveAt(0);
+                    LastErrorMessages.Add(messageLog);
+
+                    while (LastErrorMessages.Count > 20)
+                    {
+                        LastErrorMessages.RemoveAt(0);
+                    }
                 }
             }
         }
@@ -788,16 +881,56 @@ namespace OsEngine.Logging
                     return;
                 }
 
-                if (_grid != null
-                    && _grid.InvokeRequired)
-                {
-                    _grid.Invoke(new Action<LogMessage>(PaintMessage), messageLog);
-                    return;
-                }
-
+                // BUG-0282 R1: очередь файла вне UI-гейта — файл цел, даже если UI не стартовал
+                // или поток не UI; в grid сообщение донесёт маршалинг ниже
                 if (messageLog.Type != LogMessageType.OldSession)
                 {
                     _messagesToSaveInFile.Enqueue(messageLog);
+                }
+
+                if (_grid == null)
+                {
+                    return;
+                }
+
+                WindowsFormsHost host = _host;
+                if (host == null)
+                {
+                    // StartPaint ещё не было: на экране grid не виден и измерен быть не может,
+                    // но и лезть в него с чужого потока незачем — ждём StartPaint
+                    return;
+                }
+
+                // BUG-0282: Control.InvokeRequired лжёт на grid с несозданным handle (скрытая вкладка
+                // WindowsFormsHost) — маршалинг через Dispatcher WPF-хоста, как в StartPaint
+                System.Windows.Threading.Dispatcher dispatcher = host.Dispatcher;
+                if (dispatcher != null
+                    && !dispatcher.CheckAccess())
+                {
+                    LogMessage message = messageLog;
+                    dispatcher.Invoke(new Action(delegate ()
+                    {
+                        PaintMessageGrid(message);
+                    }));
+                    return;
+                }
+
+                PaintMessageGrid(messageLog);
+            }
+            catch (Exception error)
+            {
+                System.Diagnostics.Debug.WriteLine("Log paint error: " + error.ToString());
+            }
+        }
+
+        // BUG-0282: grid-часть вынесена, чтобы ре-ентр на UI не дублировал Enqueue в очередь файла
+        private void PaintMessageGrid(LogMessage messageLog)
+        {
+            try
+            {
+                if (_isDelete == true)
+                {
+                    return;
                 }
 
                 if (_grid != null
@@ -827,7 +960,7 @@ namespace OsEngine.Logging
             }
             catch (Exception error)
             {
-                System.Windows.MessageBox.Show(error.ToString());
+                System.Diagnostics.Debug.WriteLine("Log paint grid error: " + error.ToString());
             }
         }
 
@@ -845,6 +978,12 @@ namespace OsEngine.Logging
         /// </summary>
         public void TrySaveLog()
         {
+            // удалённый лог не должен воскресать: Delete() дренирует очереди уже после File.Delete, окно между ними закрывает этот гейт
+            if (_isDelete)
+            {
+                return;
+            }
+
             if (_startProgram == StartProgram.IsOsOptimizer)
             {
                 return;
@@ -885,7 +1024,7 @@ namespace OsEngine.Logging
             }
             catch (Exception error)
             {
-                System.Windows.MessageBox.Show(error.ToString());
+                System.Diagnostics.Debug.WriteLine("Log save to file error: " + error.ToString());
             }
         }
 
@@ -903,7 +1042,7 @@ namespace OsEngine.Logging
 
                 for (int i = 0; i < messages.Count; i++)
                 {
-                    RememberRecentMessage(messages[i]);
+                    AddToRecentMessagesRing(messages[i]);
                     _incomingMessages.Enqueue(messages[i]);
                 }
             }
@@ -985,6 +1124,115 @@ namespace OsEngine.Logging
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// Reads up to <paramref name="count"/> recent log entries from today's log file
+        /// preserving original message types and supporting semicolons inside message text.
+        /// </summary>
+        public List<LogMessage> GetLastMessagesFromFile(int count)
+        {
+            var result = new List<LogMessage>();
+
+            if (count <= 0)
+            {
+                return result;
+            }
+
+            try
+            {
+                string date = DateTime.Now.Year + "_" + DateTime.Now.Month + "_" + DateTime.Now.Day;
+                string path = @"Engine\Log\" + _uniqName + @"Log_" + date + ".txt";
+
+                if (!File.Exists(path))
+                {
+                    string altPath = Path.Combine("Engine", "Log", _uniqName + "Log_" + date + ".txt");
+                    if (!File.Exists(altPath))
+                    {
+                        return result;
+                    }
+
+                    path = altPath;
+                }
+
+                var window = new Queue<LogMessage>(Math.Min(count, 1024));
+
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (StreamReader reader = new StreamReader(stream))
+                {
+                    while (!reader.EndOfStream)
+                    {
+                        string line = reader.ReadLine();
+
+                        if (TryParseLogFileLine(line, out LogMessage parsed))
+                        {
+                            window.Enqueue(parsed);
+                            if (window.Count > count)
+                            {
+                                window.Dequeue();
+                            }
+                        }
+                    }
+                }
+
+                result.AddRange(window);
+                return result;
+            }
+            catch
+            {
+                return result;
+            }
+        }
+
+        private static bool TryParseLogFileLine(string line, out LogMessage parsed)
+        {
+            parsed = null;
+
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return false;
+            }
+
+            int firstSep = line.IndexOf(';');
+            if (firstSep <= 0)
+            {
+                return false;
+            }
+
+            int secondSep = line.IndexOf(';', firstSep + 1);
+            if (secondSep <= firstSep + 1)
+            {
+                return false;
+            }
+
+            string timePart = line.Substring(0, firstSep);
+            string typePart = line.Substring(firstSep + 1, secondSep - firstSep - 1);
+            string bodyPart = line.Substring(secondSep + 1);
+
+            if (bodyPart.EndsWith(";"))
+            {
+                bodyPart = bodyPart.Substring(0, bodyPart.Length - 1);
+            }
+
+            if (!DateTime.TryParse(timePart, CultureInfo.CurrentCulture, DateTimeStyles.None, out DateTime time)
+                && !DateTime.TryParse(timePart, CultureInfo.InvariantCulture, DateTimeStyles.None, out time))
+            {
+                return false;
+            }
+
+            if (!Enum.TryParse<LogMessageType>(typePart, true, out LogMessageType type)
+                || !Enum.IsDefined(typeof(LogMessageType), type))
+            {
+                type = LogMessageType.System;
+            }
+
+            parsed = new LogMessage
+            {
+                Time = time,
+                Type = type,
+                Message = bodyPart
+            };
+            return true;
         }
 
         // distribution
@@ -1141,7 +1389,11 @@ namespace OsEngine.Logging
             ServerMaster.SendNewLogMessage(e.ToString(), Logging.LogMessageType.Error);
         }
 
-        private static bool _errorLogShutDown = false;
+        /// <summary>
+        /// count of Error messages posted to UI dispatcher but not yet processed
+        /// страховка от наводнения очереди диспетчера при шторме ошибок
+        /// </summary>
+        private static int _errorUiPending = 0;
 
         /// <summary>
         /// send new error message
@@ -1153,30 +1405,20 @@ namespace OsEngine.Logging
             {
                 if (!MainWindow.GetDispatcher.CheckAccess())
                 {
-                    MainWindow.GetDispatcher.Invoke(new Action<LogMessage>(SetNewErrorMessage), message);
+                    // торговый поток не должен ждать очередь UI: блокирующий Invoke при зависании
+                    // диспетчера останавливает поток заявок (риск AB-BA дедлока). Переадресация — через
+                    // BeginInvoke; дроп поверх лимита гасит только строки Error-бокса, файл-лог и LastErrorMessages не затронуты
+                    if (Interlocked.Increment(ref _errorUiPending) > 1000)
+                    {
+                        Interlocked.Decrement(ref _errorUiPending);
+                        return;
+                    }
+                    MainWindow.GetDispatcher.BeginInvoke(new Action<LogMessage>(SetNewErrorMessage), message);
                     return;
                 }
 
-                if (_gridErrorLog.Rows.Count == 500)
-                {
-                    DataGridViewRow row1 = new DataGridViewRow();
-                    row1.Cells.Add(new DataGridViewTextBoxCell());
-                    row1.Cells[0].Value = DateTime.Now.ToString(OsLocalization.CurCulture);
-
-                    row1.Cells.Add(new DataGridViewTextBoxCell());
-                    row1.Cells[1].Value = LogMessageType.Error;
-
-                    row1.Cells.Add(new DataGridViewTextBoxCell());
-                    row1.Cells[2].Value = "To much ERRORS. Error log shut down.";
-                    _gridErrorLog.Rows.Insert(0, row1);
-                    _errorLogShutDown = true;
-                    return;
-                }
-                else if (_gridErrorLog.Rows.Count > 500)
-                {
-                    _errorLogShutDown = true;
-                    return;
-                }
+                // освободить слот in-flight до вставки строки
+                Interlocked.Decrement(ref _errorUiPending);
 
                 DataGridViewRow row = new DataGridViewRow();
                 row.Cells.Add(new DataGridViewTextBoxCell());
@@ -1189,20 +1431,72 @@ namespace OsEngine.Logging
                 row.Cells[2].Value = message.Message;
                 _gridErrorLog.Rows.Insert(0, row);
 
+                while (_gridErrorLog.Rows.Count > 500)
+                {
+                    _gridErrorLog.Rows.RemoveAt(_gridErrorLog.Rows.Count - 1);
+                }
+
                 if (PrimeSettingsMaster.ErrorLogMessageBoxIsActive
                     && _logErrorUi == null)
                 {
                     ShowErrorLogUi();
                 }
 
-                if (PrimeSettingsMaster.ErrorLogBeepIsActive)
-                {
-                    SystemSounds.Beep.Play();
-                }
+                RequestErrorLogBeep();
             }
             catch
             {
                 // ignore
+            }
+        }
+
+        // SystemSounds.Play blocks in user32 and can hang the UI thread without an audio endpoint.
+        private static int _beepPending = 0;
+
+        // Sticky for the process life: the CAS in RequestErrorLogBeep creates one pump thread ever.
+        private static int _pumpStarted = 0;
+
+        private static readonly ManualResetEventSlim _beepEvent = new ManualResetEventSlim(false);
+
+        // Seam so the test stand can replace real sound playback.
+        internal static Action BeepAction = () => SystemSounds.Beep.Play();
+
+        private static void RequestErrorLogBeep()
+        {
+            if (PrimeSettingsMaster.ErrorLogBeepIsActive && Interlocked.Exchange(ref _beepPending, 1) == 0)
+            {
+                if (Interlocked.CompareExchange(ref _pumpStarted, 1, 0) == 0)
+                {
+                    Thread pump = new Thread(BeepPumpLoop);
+                    pump.IsBackground = true;
+                    pump.Name = "ErrorLogBeepPump";
+                    pump.Start();
+                }
+
+                _beepEvent.Set();
+            }
+        }
+
+        private static void BeepPumpLoop()
+        {
+            while (true)
+            {
+                _beepEvent.Wait();
+                // Reset before draining pending; a stale signal would send the loop into a busy spin.
+                _beepEvent.Reset();
+                if (Interlocked.Exchange(ref _beepPending, 0) == 0)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    BeepAction();
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(error.ToString(), Logging.LogMessageType.Error);
+                }
             }
         }
 
@@ -1217,7 +1511,6 @@ namespace OsEngine.Logging
                 }
 
                 _gridErrorLog.Rows.Clear();
-                _errorLogShutDown = false;
             }
             catch
             {
@@ -1342,8 +1635,8 @@ namespace OsEngine.Logging
         }
 
         /// <summary>
-        /// Get last messages from this log instance.
-        /// Must be called from the UI thread.
+        /// Get last messages from this log instance (newest first).
+        /// Thread-safe: reads from an in-memory ring independent of UI grid state.
         /// </summary>
         public List<LogMessage> GetLastMessages(int count)
         {
@@ -1354,63 +1647,36 @@ namespace OsEngine.Logging
                 return result;
             }
 
-            lock (_recentMessagesLocker)
+            LogMessage[] snapshot;
+            lock (_recentMessagesLock)
             {
-                int takeRecent = Math.Min(count, _recentMessages.Count);
-                for (int i = _recentMessages.Count - 1; i >= _recentMessages.Count - takeRecent; i--)
+                if (_recentMessages.Count == 0)
                 {
-                    result.Add(_recentMessages[i]);
+                    return result;
                 }
+
+                snapshot = _recentMessages.ToArray();
             }
 
-            if (result.Count > 0)
+            int take = Math.Min(count, snapshot.Length);
+
+            for (int i = snapshot.Length - 1; i >= snapshot.Length - take; i--)
             {
-                return result;
-            }
-
-            if (_grid == null || _grid.Rows.Count == 0)
-            {
-                return result;
-            }
-
-            int take = Math.Min(count, _grid.Rows.Count);
-
-            for (int i = 0; i < take; i++)
-            {
-                DataGridViewRow row = _grid.Rows[i];
-                string message = row.Cells[2].Value?.ToString();
-
-                if (string.IsNullOrWhiteSpace(message))
+                LogMessage entry = snapshot[i];
+                if (entry == null || string.IsNullOrWhiteSpace(entry.Message))
                 {
                     continue;
                 }
 
                 result.Add(new LogMessage
                 {
-                    Time = ParseLogTime(row.Cells[0].Value),
-                    Type = ParseLogType(row.Cells[1].Value),
-                    Message = message
+                    Time = entry.Time,
+                    Type = entry.Type,
+                    Message = entry.Message
                 });
             }
 
             return result;
-        }
-
-        private void RememberRecentMessage(LogMessage message)
-        {
-            if (message == null)
-            {
-                return;
-            }
-
-            lock (_recentMessagesLocker)
-            {
-                _recentMessages.Add(message);
-                while (_recentMessages.Count > MaxMessagesCount)
-                {
-                    _recentMessages.RemoveAt(0);
-                }
-            }
         }
 
         private static DateTime ParseLogTime(object value)
@@ -1535,5 +1801,10 @@ namespace OsEngine.Logging
         /// Запись в логе с прошлой сессии
         /// </summary>
         OldSession,
+
+        /// <summary>
+        /// warning. Дефектов нет, но поведение нетривиальное и его не видно (заглушки методов, отказ возможностей)
+        /// </summary>
+        Warning,
     }
 }

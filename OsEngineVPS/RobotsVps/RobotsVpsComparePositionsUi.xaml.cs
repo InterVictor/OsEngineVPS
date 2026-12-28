@@ -41,7 +41,14 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             _portfolioName = portfolioName;
             Title = OsLocalization.Market.Label137;
             LabelConnectionName.Content = OsLocalization.Market.Label136 + " " + serverType + "-" + serverNumber;
-            CheckBoxAutoLogMessageOnError.Content = OsLocalization.Market.Label138;
+            CheckBoxAutoLogMessageOnError.Content = OsLocalization.ConvertToLocString("Eng:Watch this portfolio (auto log message on error)_Ru:Следить за портфелем (автоматическое сообщение об ошибке)_");
+            CheckBoxAutoLogMessageOnError.ToolTip = OsLocalization.ConvertToLocString(
+                "Eng:The terminal checks robots against the exchange for this portfolio and logs a mismatch. Without it nothing is checked or aligned for the portfolio_" +
+                "Ru:Терминал сверяет роботов с биржей по этому портфелю и пишет расхождение в лог. Без этой галочки по портфелю ничего не проверяется и не выравнивается_");
+            CheckBoxAlignRobotsToPortfolio.Content = OsLocalization.ConvertToLocString("Eng:Align robots to exchange_Ru:Выравнивать роботов под биржу_");
+            CheckBoxAlignRobotsToPortfolio.ToolTip = OsLocalization.ConvertToLocString(
+                "Eng:If the exchange position becomes smaller than robots (e.g. vault redemption), robot positions are reduced in the journal. No orders are sent. Works for watched portfolios; ticking it also puts this portfolio under watch_" +
+                "Ru:Если позиция на бирже стала меньше, чем у роботов (например, вывод из хранилища), позиции роботов уменьшаются в журнале. Ордера не отправляются. Работает для отслеживаемых портфелей; при включении этот портфель тоже ставится на отслеживание_");
             LabelVerificationPeriod.Content = OsLocalization.Market.Label139;
             LabelTimeDelaySeconds.Content = OsLocalization.Market.Label236;
             ButtonSyncAll.Content = OsLocalization.ConvertToLocString("Eng:Synchronize_Ru:Синхронизировать_");
@@ -119,6 +126,8 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
                 _watchedPortfolios = ReadStringArray(settings, "portfolios_to_watch");
                 _ignoredSecurities = ReadStringArray(settings, "ignored_securities");
                 CheckBoxAutoLogMessageOnError.IsChecked = _watchedPortfolios.Contains(_portfolioName);
+                CheckBoxAlignRobotsToPortfolio.IsChecked = settings.TryGetProperty("align_robots_to_portfolio", out JsonElement align)
+                    && align.ValueKind == JsonValueKind.True;
                 _updatingControls = false;
             }
             catch (Exception ex)
@@ -223,8 +232,52 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             {
                 if (!_watchedPortfolios.Contains(_portfolioName)) _watchedPortfolios.Add(_portfolioName);
             }
-            else _watchedPortfolios.Remove(_portfolioName);
+            else
+            {
+                // выравнивание работает только для отслеживаемых портфелей: без отслеживания оно по этому портфелю остановится
+                if (CheckBoxAlignRobotsToPortfolio.IsChecked == true && !ConfirmAction(OsLocalization.ConvertToLocString(
+                    "Eng:Aligning robots to the exchange is on and works only for watched portfolios. Stop watching this portfolio anyway? Aligning will stop for it._" +
+                    "Ru:Выравнивание роботов под биржу включено и работает только для отслеживаемых портфелей. Всё равно перестать следить за этим портфелем? Выравнивание по нему остановится._")))
+                {
+                    _updatingControls = true;
+                    CheckBoxAutoLogMessageOnError.IsChecked = true;
+                    _updatingControls = false;
+                    return;
+                }
+                _watchedPortfolios.Remove(_portfolioName);
+            }
             await SaveSettingsAsync(new { portfolios_to_watch = _watchedPortfolios });
+        }
+
+        private async void CheckBoxAlignRobotsToPortfolio_Click(object sender, RoutedEventArgs e)
+        {
+            if (_updatingControls) return;
+            bool align = CheckBoxAlignRobotsToPortfolio.IsChecked == true;
+            if (align && !ConfirmAction(OsLocalization.ConvertToLocString(
+                "Eng:Enable aligning robots to the exchange?\nWhen the exchange position of a watched portfolio becomes smaller than robots (same side), " +
+                "robot positions will be reduced in the journal at the best price. No orders are sent. Use it for vault accounts.\n" +
+                "This portfolio will also be put under watch (if it is not yet); an existing mismatch is aligned at the next check._" +
+                "Ru:Включить выравнивание роботов под биржу?\nЕсли в отслеживаемом портфеле позиция на бирже станет меньше, чем у роботов (та же сторона), " +
+                "позиции роботов будут уменьшены в журнале по лучшей цене. Ордера не отправляются. Для счетов-хранилищ (vault).\n" +
+                "Этот портфель тоже будет поставлен на отслеживание (если ещё не стоит); существующее расхождение выровняется при ближайшей проверке._")))
+            {
+                _updatingControls = true;
+                CheckBoxAlignRobotsToPortfolio.IsChecked = false;
+                _updatingControls = false;
+                return;
+            }
+
+            if (align && !_watchedPortfolios.Contains(_portfolioName))
+            {
+                _watchedPortfolios.Add(_portfolioName);
+                _updatingControls = true;
+                CheckBoxAutoLogMessageOnError.IsChecked = true;
+                _updatingControls = false;
+                await SaveSettingsAsync(new { portfolios_to_watch = _watchedPortfolios, align_robots_to_portfolio = true });
+                return;
+            }
+
+            await SaveSettingsAsync(new { align_robots_to_portfolio = align });
         }
 
         private async void ComboBoxVerificationPeriod_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -323,20 +376,63 @@ namespace OsEngine.OsTrader.Gui.RobotsVps
             return default;
         }
 
+        // Те же ордера, что строит сервер (ComparePositionsModule.GetSyncOrders): при хедж-режиме биржи
+        // (отдельные лонг и шорт, нетто-строки нет) стороны сравниваются раздельно, иначе по нетто-позиции
         private static string FormatOrder(JsonElement security)
         {
-            decimal difference = Number(security, "robots_common") - Number(security, "portfolio_common");
-            string direction = difference > 0
+            string name = Text(security, "security");
+            decimal robotsLong = Number(security, "robots_long");
+            decimal robotsShort = Number(security, "robots_short");
+            decimal robotsCommon = Number(security, "robots_common");
+            decimal portfolioLong = Number(security, "portfolio_long");
+            decimal portfolioShort = Number(security, "portfolio_short");
+            decimal portfolioCommon = Number(security, "portfolio_common");
+
+            List<string> lines = new List<string>();
+
+            if (portfolioLong != 0 || portfolioShort != 0)
+            {
+                decimal longDiff = robotsLong - portfolioLong;
+                decimal shortDiff = Math.Abs(robotsShort) - Math.Abs(portfolioShort);
+
+                if (longDiff > 0) lines.Add(FormatOrderLine(name, true, longDiff, true));
+                else if (longDiff < 0) lines.Add(FormatOrderLine(name, false, -longDiff, false));
+
+                if (shortDiff > 0) lines.Add(FormatOrderLine(name, false, shortDiff, true));
+                else if (shortDiff < 0) lines.Add(FormatOrderLine(name, true, -shortDiff, false));
+            }
+            else
+            {
+                decimal difference = robotsCommon - portfolioCommon;
+                if (difference != 0)
+                {
+                    bool open = portfolioCommon == 0
+                        || (difference > 0 && portfolioCommon > 0)
+                        || (difference < 0 && portfolioCommon < 0);
+                    lines.Add(FormatOrderLine(name, difference > 0, Math.Abs(difference), open));
+                }
+            }
+
+            if (lines.Count == 0)
+                lines.Add(name + ": " + OsLocalization.ConvertToLocString("Eng:Nothing to trade_Ru:Торговать нечего_"));
+
+            return string.Join("\n", lines)
+                + "\n(" + OsLocalization.ConvertToLocString("Eng:robots_Ru:роботы_") + " long " + robotsLong.ToString(CultureInfo.CurrentCulture)
+                + " short " + robotsShort.ToString(CultureInfo.CurrentCulture)
+                + ", " + OsLocalization.ConvertToLocString("Eng:portfolio_Ru:портфель_") + " long " + portfolioLong.ToString(CultureInfo.CurrentCulture)
+                + " short " + portfolioShort.ToString(CultureInfo.CurrentCulture)
+                + " common " + portfolioCommon.ToString(CultureInfo.CurrentCulture) + ")";
+        }
+
+        private static string FormatOrderLine(string name, bool buy, decimal volume, bool open)
+        {
+            string direction = buy
                 ? OsLocalization.ConvertToLocString("Eng:Buy_Ru:Купить_")
                 : OsLocalization.ConvertToLocString("Eng:Sell_Ru:Продать_");
-            string action = Number(security, "portfolio_common") == 0
-                || (difference > 0 && Number(security, "portfolio_common") > 0)
-                || (difference < 0 && Number(security, "portfolio_common") < 0)
-                    ? OsLocalization.ConvertToLocString("Eng:Position will be opened or increased_Ru:Позиция будет открыта или увеличена_")
-                    : OsLocalization.ConvertToLocString("Eng:Position will be reduced or closed_Ru:Позиция будет сокращена или закрыта_");
-            return Text(security, "security") + ": " + direction + " " + Math.Abs(difference).ToString(CultureInfo.CurrentCulture)
-                + ". " + action + " (robots " + Number(security, "robots_common").ToString(CultureInfo.CurrentCulture)
-                + ", portfolio " + Number(security, "portfolio_common").ToString(CultureInfo.CurrentCulture) + ")";
+            string action = open
+                ? OsLocalization.ConvertToLocString("Eng:Position will be opened or increased_Ru:Позиция будет открыта или увеличена_")
+                : OsLocalization.ConvertToLocString("Eng:Position will be reduced or closed_Ru:Позиция будет сокращена или закрыта_");
+            return name + ": " + direction + " " + volume.ToString(CultureInfo.CurrentCulture) + ". " + action;
         }
 
         private static List<string> ReadStringArray(JsonElement item, string name)

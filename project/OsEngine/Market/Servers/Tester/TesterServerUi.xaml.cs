@@ -225,6 +225,7 @@ namespace OsEngine.Market.Servers.Tester
             ButtonHelpDividends.Click += ButtonHelpDividends_Click;
             ButtonHelpMargin.Click += ButtonHelpMargin_Click;
             ButtonHelpTaxes.Click += ButtonHelpTaxes_Click;
+            ButtonHelpDataType.Click += ButtonHelpDataType_Click;
 
             // data for test
 
@@ -235,6 +236,8 @@ namespace OsEngine.Market.Servers.Tester
             ComboBoxDataType.Items.Add(TesterDataType.MarketDepthOnlyReadyCandle);
             ComboBoxDataType.SelectedItem = _server.TypeTesterData;
             ComboBoxDataType.SelectionChanged += ComboBoxDataType_SelectionChanged;
+
+            CheckDataTypeMatch();
 
             TextBoxDataPath.Text = _server.PathToFolder;
             ComboBoxDataSourceType.Items.Add(TesterSourceDataType.Folder);
@@ -431,6 +434,7 @@ namespace OsEngine.Market.Servers.Tester
                 ButtonHelpDividends.Click -= ButtonHelpDividends_Click;
                 ButtonHelpMargin.Click -= ButtonHelpMargin_Click;
                 ButtonHelpTaxes.Click -= ButtonHelpTaxes_Click;
+                ButtonHelpDataType.Click -= ButtonHelpDataType_Click;
                 CheckBoxSlippageLimitOff.Checked -= CheckBoxSlippageLimitOff_Checked;
                 CheckBoxSlippageLimitOn.Checked -= CheckBoxSlippageLimitOn_Checked;
                 CheckBoxSlippageStopOff.Checked -= CheckBoxSlippageStopOff_Checked;
@@ -523,6 +527,7 @@ namespace OsEngine.Market.Servers.Tester
             _server.TypeTesterData = type;
             _server.Save();
 
+            CheckDataTypeMatch();
             PaintGrid();
         }
 
@@ -628,6 +633,7 @@ namespace OsEngine.Market.Servers.Tester
 
         private void _server_ConnectStatusChangeEvent(string status)
         {
+            if (_uiIsClosed || _server == null) { return; }
             if (!LabelStatus.Dispatcher.CheckAccess())
             {
                 LabelStatus.Dispatcher.Invoke(new Action<string>(_server_ConnectStatusChangeEvent), status);
@@ -650,10 +656,20 @@ namespace OsEngine.Market.Servers.Tester
         private void _server_SecuritiesChangeEvent(List<Security> securities)
         {
             _needToRePaintGrid = true;
+
+            if (Label25.Dispatcher.CheckAccess() == false)
+            {
+                Label25.Dispatcher.Invoke(new Action(CheckDataTypeMatch));
+            }
+            else
+            {
+                CheckDataTypeMatch();
+            }
         }
 
         private void _server_TestingStartEvent()
         {
+            if (_uiIsClosed || _server == null) { return; }
             _chartActive = true;
             CreateChart();
             PaintPausePlayButtonByActualServerState();
@@ -666,11 +682,13 @@ namespace OsEngine.Market.Servers.Tester
 
         private void _server_TestRegimeChangeEvent(TesterRegime regime)
         {
+            if (_uiIsClosed || _server == null) { return; }
             PaintPausePlayButtonByActualServerState();
         }
 
         private void _server_TestingFastEvent()
         {
+            if (_uiIsClosed || _server == null) { return; }
             PaintPausePlayButtonByActualServerState();
         }
 
@@ -783,12 +801,26 @@ namespace OsEngine.Market.Servers.Tester
 
         private void buttonFast_Click(object sender, RoutedEventArgs e)
         {
-            _server.TestingFastOnOff();
+            try
+            {
+                _server.TestingFastOnOff();
+            }
+            catch (Exception error)
+            {
+                _server?.SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
         }
 
         private void buttonPausePlay_Click(object sender, RoutedEventArgs e)
         {
-            _server.TestingPausePlay();
+            try
+            {
+                _server.TestingPausePlay();
+            }
+            catch (Exception error)
+            {
+                _server?.SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
         }
 
         private void PaintPausePlayButtonByActualServerState()
@@ -826,12 +858,20 @@ namespace OsEngine.Market.Servers.Tester
 
         private void ButtonGoTo_Click(object sender, RoutedEventArgs e)
         {
+            DateTime timeStart = _server.TimeStart;
+            DateTime timeEnd = _server.TimeEnd;
+
+            if ((timeEnd - timeStart).TotalDays <= 0)
+            {
+                ServerMaster.SendNewLogMessage(OsLocalization.Market.Label376, LogMessageType.Error);
+                CustomMessageBoxUi ui = new CustomMessageBoxUi(OsLocalization.Market.Label376);
+                ui.ShowDialog();
+                return;
+            }
 
             if (_goToUi == null)
             {
-                _goToUi = new GoToUi(_server.TimeStart, _server.TimeEnd, _server.TimeNow);
-                _goToUi.Show();
-                _goToUi.SetLocation(this.Left + this.Width, this.Top);
+                _goToUi = new GoToUi(timeStart, timeEnd, _server.TimeNow);
 
                 _goToUi.Closing += (a, b) =>
                 {
@@ -842,6 +882,9 @@ namespace OsEngine.Market.Servers.Tester
 
                     _goToUi = null;
                 };
+
+                _goToUi.Show();
+                _goToUi.SetLocation(this.Left + this.Width, this.Top);
             }
             else
             {
@@ -954,8 +997,7 @@ namespace OsEngine.Market.Servers.Tester
             }
 
             _chartReport = new Chart();
-            HostPortfolio.Child = _chartReport;
-            HostPortfolio.Child.Show();
+            ChartHostSafety.Attach(HostPortfolio, _chartReport);
 
             _chartReport.Series.Clear();
             _chartReport.ChartAreas.Clear();
@@ -1077,54 +1119,61 @@ namespace OsEngine.Market.Servers.Tester
 
         private void PaintLastPointOnChart()
         {
-            if (_chartReport.InvokeRequired)
+            try
             {
-                _chartReport.Invoke(new Action(PaintLastPointOnChart));
-                return;
-            }
-
-            if (_server == null)
-            {
-                return;
-            }
-
-            List<decimal> portfolio = _server.ProfitArray;
-
-            if (portfolio.Count == 0)
-            {
-                return;
-            }
-
-            if (portfolio.Count != 0)
-            {
-                _chartReport.Series[0].Points.AddXY(_chartReport.Series[0].Points.Count, portfolio[portfolio.Count - 1]);
-
-                if (portfolio.Count == 1)
+                if (_chartReport.InvokeRequired)
                 {
-                    _chartReport.Series[1].Points.AddXY(_chartReport.Series[1].Points.Count, portfolio[0] - 1000000);
+                    _chartReport.Invoke(new Action(PaintLastPointOnChart));
                     return;
                 }
 
-                _chartReport.Series[1].Points.AddXY(_chartReport.Series[1].Points.Count, portfolio[portfolio.Count - 1] - portfolio[portfolio.Count - 1 - 1]);
+                if (_server == null)
+                {
+                    return;
+                }
 
-                if (portfolio[portfolio.Count - 1] - portfolio[portfolio.Count - 1 - 1] > 0)
+                List<decimal> portfolio = _server.ProfitArray;
+
+                if (portfolio.Count == 0)
                 {
-                    _chartReport.Series[1].Points[_chartReport.Series[1].Points.Count - 1].Color = Themes.ThemeManager.GetColorWinForms("ChartBarPlusColor");
+                    return;
                 }
-                else
+
+                if (portfolio.Count != 0)
                 {
-                    _chartReport.Series[1].Points[_chartReport.Series[1].Points.Count - 1].Color = Themes.ThemeManager.GetColorWinForms("ChartBarMinusColor");
+                    _chartReport.Series[0].Points.AddXY(_chartReport.Series[0].Points.Count, portfolio[portfolio.Count - 1]);
+
+                    if (portfolio.Count == 1)
+                    {
+                        _chartReport.Series[1].Points.AddXY(_chartReport.Series[1].Points.Count, portfolio[0] - 1000000);
+                        return;
+                    }
+
+                    _chartReport.Series[1].Points.AddXY(_chartReport.Series[1].Points.Count, portfolio[portfolio.Count - 1] - portfolio[portfolio.Count - 1 - 1]);
+
+                    if (portfolio[portfolio.Count - 1] - portfolio[portfolio.Count - 1 - 1] > 0)
+                    {
+                        _chartReport.Series[1].Points[_chartReport.Series[1].Points.Count - 1].Color = Themes.ThemeManager.GetColorWinForms("ChartBarPlusColor");
+                    }
+                    else
+                    {
+                        _chartReport.Series[1].Points[_chartReport.Series[1].Points.Count - 1].Color = Themes.ThemeManager.GetColorWinForms("ChartBarMinusColor");
+                    }
                 }
+
+                if (_chartReport.ChartAreas[0] != null && _chartReport.ChartAreas[0].AxisX.ScrollBar.IsVisible)
+                //if you have already selected a range/если уже выбран какой-то диапазон
+                {
+                    // shift view to the right/сдвигаем представление вправо
+                    _chartReport.ChartAreas[0].AxisX.ScaleView.Scroll(_chartReport.ChartAreas[0].AxisX.Maximum + 1);
+                }
+
+                Resize();
             }
-
-            if (_chartReport.ChartAreas[0] != null && _chartReport.ChartAreas[0].AxisX.ScrollBar.IsVisible)
-            //if you have already selected a range/если уже выбран какой-то диапазон
+            catch (Exception error)
             {
-                // shift view to the right/сдвигаем представление вправо
-                _chartReport.ChartAreas[0].AxisX.ScaleView.Scroll(_chartReport.ChartAreas[0].AxisX.Maximum + 1);
+                _server?.SendLogMessage(error.ToString(), LogMessageType.Error);
             }
-
-            Resize();
         }
 
         private bool _chartActive;
@@ -1211,8 +1260,17 @@ namespace OsEngine.Market.Servers.Tester
                     return;
                 }
 
-                area.AxisY2.Maximum = max;
-                area.AxisY2.Minimum = min;
+                double safeMin;
+                double safeMax;
+
+                if (!AxisBoundsGuard.TryFiniteBounds(min, max, out safeMin, out safeMax))
+                {
+                    _server?.SendLogMessage("TesterServerUi. Axis bounds rejected as not decimal-representable: min=" + min + " max=" + max, LogMessageType.Error);
+                    return;
+                }
+
+                area.AxisY2.Maximum = safeMax;
+                area.AxisY2.Minimum = safeMin;
             }
             catch (Exception ex)
             {
@@ -1827,8 +1885,16 @@ namespace OsEngine.Market.Servers.Tester
                 SliderFrom.ValueChanged -= SliderFrom_ValueChanged;
                 SliderTo.ValueChanged -= SliderTo_ValueChanged;
 
-                ProgressBar.Maximum = (_server.TimeMax - DateTime.MinValue).TotalMinutes;
-                ProgressBar.Minimum = (_server.TimeMin - DateTime.MinValue).TotalMinutes;
+                if (HasDataRange)
+                {
+                    ProgressBar.Maximum = (_server.TimeMax - DateTime.MinValue).TotalMinutes;
+                    ProgressBar.Minimum = (_server.TimeMin - DateTime.MinValue).TotalMinutes;
+                }
+                else
+                {
+                    ProgressBar.Minimum = ProgressBar.Maximum = 0;
+                }
+
                 ProgressBar.Value = (_server.TimeNow - DateTime.MinValue).TotalMinutes;
 
                 int displayedRow = _securitiesGrid.FirstDisplayedScrollingRowIndex;
@@ -1892,22 +1958,31 @@ namespace OsEngine.Market.Servers.Tester
                     }
                 }
 
-                TextBoxFrom.Text = _server.TimeStart.ToString(_currentCulture);
-                TextBoxTo.Text = _server.TimeEnd.ToString(_currentCulture);
-
-                SliderFrom.Minimum = (_server.TimeMin - DateTime.MinValue).TotalMinutes;
-                SliderFrom.Maximum = (_server.TimeMax - DateTime.MinValue).TotalMinutes;
-                SliderFrom.Value = (_server.TimeStart - DateTime.MinValue).TotalMinutes;
-
-                SliderTo.Minimum = (_server.TimeMin - DateTime.MinValue).TotalMinutes;
-                SliderTo.Maximum = (_server.TimeMax - DateTime.MinValue).TotalMinutes;
-                SliderTo.Value = (_server.TimeMin - DateTime.MinValue).TotalMinutes;
-
-                if (_server.TimeEnd != DateTime.MinValue &&
-                    SliderFrom.Minimum + SliderTo.Maximum - (_server.TimeEnd - DateTime.MinValue).TotalMinutes > 0)
+                if (!HasDataRange)
                 {
-                    SliderTo.Value =
-                    SliderFrom.Minimum + SliderTo.Maximum - (_server.TimeEnd - DateTime.MinValue).TotalMinutes;
+                    // no data - sliders have nothing to show. Date boxes are not touched, to not erase what user is typing
+                    SliderFrom.Minimum = SliderFrom.Maximum = SliderFrom.Value = 0;
+                    SliderTo.Minimum = SliderTo.Maximum = SliderTo.Value = 0;
+                }
+                else
+                {
+                    if (!TextBoxFrom.IsKeyboardFocusWithin)
+                    {
+                        TextBoxFrom.Text = _server.TimeStart.ToString(_currentCulture);
+                    }
+
+                    if (!TextBoxTo.IsKeyboardFocusWithin)
+                    {
+                        TextBoxTo.Text = _server.TimeEnd.ToString(_currentCulture);
+                    }
+
+                    SliderFrom.Minimum = (_server.TimeMin - DateTime.MinValue).TotalMinutes;
+                    SliderFrom.Maximum = (_server.TimeMax - DateTime.MinValue).TotalMinutes;
+                    SliderFrom.Value = (_server.TimeStart - DateTime.MinValue).TotalMinutes;
+
+                    SliderTo.Minimum = (_server.TimeMin - DateTime.MinValue).TotalMinutes;
+                    SliderTo.Maximum = (_server.TimeMax - DateTime.MinValue).TotalMinutes;
+                    SliderTo.Value = SliderValueFromDate(_server.TimeEnd);
                 }
 
                 SliderFrom.ValueChanged += SliderFrom_ValueChanged;
@@ -1988,24 +2063,69 @@ namespace OsEngine.Market.Servers.Tester
 
         #region Sliders. Setting the start and end time of testing. Slippage
 
+        /// <summary>
+        /// Bounds of loaded data are known. Without them sliders have nothing to show and dates are not trimmed
+        /// </summary>
+        private bool HasDataRange
+        {
+            get { return _server.HasTestPeriodBounds; }
+        }
+
+        /// <summary>
+        /// Date from the "To" slider position. The slider is inverted: its value counts minutes from the end of the period
+        /// </summary>
+        private DateTime DateFromSliderTo(double slider_value)
+        {
+            return _server.TimeMin.AddMinutes((_server.TimeMax - DateTime.MinValue).TotalMinutes - slider_value);
+        }
+
+        /// <summary>
+        /// Position of the inverted "To" slider for the date
+        /// </summary>
+        private double SliderValueFromDate(DateTime date)
+        {
+            return (_server.TimeMax - DateTime.MinValue).TotalMinutes - (date - _server.TimeMin).TotalMinutes;
+        }
+
+        /// <summary>
+        /// Date typed outside the loaded data. Same way as GoTo: log and window, not a silent reset of the box
+        /// </summary>
+        private void RejectDateOutsideData()
+        {
+            string message = string.Format(OsLocalization.Market.Label377,
+                _server.TimeMin.ToString(_currentCulture), _server.TimeMax.ToString(_currentCulture));
+
+            ServerMaster.SendNewLogMessage(message, LogMessageType.System);
+        }
+
         private void SliderTo_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
+            if (!HasDataRange)
+            {
+                return;
+            }
+
             TextBoxTo.TextChanged -= TextBoxTo_TextChanged;
 
-            DateTime to = DateTime.MinValue.AddMinutes(SliderFrom.Minimum + SliderFrom.Maximum - SliderTo.Value);
+            DateTime to = DateFromSliderTo(SliderTo.Value);
             _server.TimeEnd = to;
             _server.SaveSecurityTestSettings();
             TextBoxTo.Text = to.ToString(_currentCulture);
 
-            if (SliderFrom.Minimum + SliderFrom.Maximum - SliderTo.Value < SliderFrom.Value)
+            if (to < _server.TimeStart)
             {
-                SliderFrom.Value = SliderFrom.Minimum + SliderFrom.Maximum - SliderTo.Value;
+                SliderFrom.Value = (to - DateTime.MinValue).TotalMinutes;
             }
             TextBoxTo.TextChanged += TextBoxTo_TextChanged;
         }
 
         private void SliderFrom_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
+            if (!HasDataRange)
+            {
+                return;
+            }
+
             TextBoxFrom.TextChanged -= TextBoxFrom_TextChanged;
 
             DateTime from = DateTime.MinValue.AddMinutes(SliderFrom.Value);
@@ -2013,9 +2133,9 @@ namespace OsEngine.Market.Servers.Tester
             _server.SaveSecurityTestSettings();
             TextBoxFrom.Text = from.ToString(_currentCulture);
 
-            if (SliderFrom.Minimum + SliderFrom.Maximum - SliderTo.Value < SliderFrom.Value)
+            if (DateFromSliderTo(SliderTo.Value) < from)
             {
-                SliderTo.Value = SliderFrom.Minimum + SliderFrom.Maximum - SliderFrom.Value;
+                SliderTo.Value = SliderValueFromDate(from);
             }
 
             TextBoxFrom.TextChanged += TextBoxFrom_TextChanged;
@@ -2042,12 +2162,6 @@ namespace OsEngine.Market.Servers.Tester
                 _timerTextBoxTo.Stop();
 
                 to = Convert.ToDateTime(TextBoxTo.Text, _currentCulture);
-
-                if (to < _server.TimeMin ||
-                    to > _server.TimeMax)
-                {
-                    throw new Exception();
-                }
             }
             catch (Exception)
             {
@@ -2055,10 +2169,16 @@ namespace OsEngine.Market.Servers.Tester
                 return;
             }
 
+            // without the data we do not trim dates, the server will decide it on the data load
+            if (HasDataRange && (to < _server.TimeMin || to > _server.TimeMax))
+            {
+                RejectDateOutsideData();
+                TextBoxTo.Text = _server.TimeEnd.ToString(_currentCulture);
+                return;
+            }
+
             _server.TimeEnd = to;
-            // SliderTo.Value = SliderFrom.Minimum + SliderFrom.Maximum - to.Minute;
-            // SliderFrom.Minimum + SliderFrom.Maximum - SliderTo.Value
-            SliderTo.Value = SliderFrom.Minimum + SliderTo.Maximum - (to - DateTime.MinValue).TotalMinutes;
+            SliderTo.Value = SliderValueFromDate(to);
         }
 
         private void TextBoxFrom_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
@@ -2082,15 +2202,17 @@ namespace OsEngine.Market.Servers.Tester
                 _timerTextBoxFrom.Stop();
 
                 from = Convert.ToDateTime(TextBoxFrom.Text, _currentCulture);
-
-                if (from < _server.TimeMin ||
-                    from > _server.TimeMax)
-                {
-                    throw new Exception();
-                }
             }
             catch (Exception)
             {
+                TextBoxFrom.Text = _server.TimeStart.ToString(_currentCulture);
+                return;
+            }
+
+            // without the data we do not trim dates, the server will decide it on the data load
+            if (HasDataRange && (from < _server.TimeMin || from > _server.TimeMax))
+            {
+                RejectDateOutsideData();
                 TextBoxFrom.Text = _server.TimeStart.ToString(_currentCulture);
                 return;
             }
@@ -2410,6 +2532,102 @@ namespace OsEngine.Market.Servers.Tester
         #endregion
 
         #region Help buttons
+
+        private List<string> _availableDataTypes = new List<string>();
+
+        private SecurityTesterDataType? GetRequiredDataType(TesterDataType type)
+        {
+            if (type == TesterDataType.Candle)
+            {
+                return SecurityTesterDataType.Candle;
+            }
+            if (type == TesterDataType.TickAllCandleState || type == TesterDataType.TickOnlyReadyCandle)
+            {
+                return SecurityTesterDataType.Tick;
+            }
+            if (type == TesterDataType.MarketDepthAllCandleState || type == TesterDataType.MarketDepthOnlyReadyCandle)
+            {
+                return SecurityTesterDataType.MarketDepth;
+            }
+            return null;
+        }
+
+        private void CheckDataTypeMatch()
+        {
+            try
+            {
+                if (_server == null)
+                {
+                    return;
+                }
+
+                SecurityTesterDataType? required = GetRequiredDataType(_server.TypeTesterData);
+
+                bool mismatch = false;
+                List<string> available = new List<string>();
+
+                if (required.HasValue && _server.SecuritiesTester != null && _server.SecuritiesTester.Count > 0)
+                {
+                    for (int i = 0; i < _server.SecuritiesTester.Count; i++)
+                    {
+                        string name = _server.SecuritiesTester[i].DataType.ToString();
+                        if (available.Contains(name) == false)
+                        {
+                            available.Add(name);
+                        }
+                    }
+
+                    bool haveRequired = false;
+                    for (int i = 0; i < _server.SecuritiesTester.Count; i++)
+                    {
+                        if (_server.SecuritiesTester[i].DataType == required.Value)
+                        {
+                            haveRequired = true;
+                            break;
+                        }
+                    }
+
+                    mismatch = haveRequired == false;
+                }
+
+                if (mismatch)
+                {
+                    Label25.Foreground = System.Windows.Media.Brushes.Red;
+                    ComboBoxDataType.Foreground = System.Windows.Media.Brushes.Red;
+                    ButtonHelpDataType.Visibility = Visibility.Visible;
+                }
+            else
+            {
+                Label25.ClearValue(System.Windows.Controls.Control.ForegroundProperty);
+                ComboBoxDataType.ClearValue(System.Windows.Controls.Control.ForegroundProperty);
+                ButtonHelpDataType.Visibility = Visibility.Collapsed;
+            }
+
+                _availableDataTypes = available;
+            }
+            catch (Exception ex)
+            {
+                ServerMaster.SendNewLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void ButtonHelpDataType_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string available = string.Join(", ", _availableDataTypes);
+
+                string eng = "The selected transmission type " + _server.TypeTesterData + " does not match the loaded data. The data set contains " + available + ". Switch the transmission type to match the available data.";
+                string ru = "Выбранный тип трансляции " + _server.TypeTesterData + " не соответствует загруженным данным. В выбранном наборе данных есть " + available + ". Переключите тип трансляции на доступный в данных.";
+
+                CustomMessageBoxUi boxUi = new CustomMessageBoxUi(OsLocalization.ConvertToLocString("Eng:" + eng + "_Ru:" + ru + "_"));
+                boxUi.ShowDialog();
+            }
+            catch (Exception ex)
+            {
+                ServerMaster.SendNewLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+        }
 
         private void ButtonHelpDividends_Click(object sender, RoutedEventArgs e)
         {

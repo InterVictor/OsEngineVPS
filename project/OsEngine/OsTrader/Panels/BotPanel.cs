@@ -129,22 +129,42 @@ namespace OsEngine.OsTrader.Panels
         {
             try
             {
-                if (_botTabs == null
-                || _botTabs.Count == 0)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                if (tabsSnapshot.Count == 0)
                 {
                     return;
                 }
 
-                for (int i = 0; i < _botTabs.Count; i++)
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
-                    _botTabs[i].Clear();
+                    // BUG-0696: one failing tab must not leave the rest uncleaned
+                    try
+                    {
+                        tabsSnapshot[i].Clear();
+                    }
+                    catch (Exception error)
+                    {
+                        SafeLogError("BotPanel " + NameStrategyUniq + " Clear failed on tab[" + i + "] "
+                            + tabsSnapshot[i].TabType + " " + tabsSnapshot[i].TabName + ": " + error.ToString());
+                    }
                 }
-
-                Log?.Clear();
             }
             catch (Exception error)
             {
-                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                SafeLogError(error.ToString());
+            }
+            finally
+            {
+                try
+                {
+                    Log?.Clear();
+                }
+                catch (Exception error)
+                {
+                    // BUG-0696 (OdTS A3): Clear() must not throw outward from finally
+                    SafeLogError(error.ToString());
+                }
             }
         }
 
@@ -179,50 +199,118 @@ namespace OsEngine.OsTrader.Panels
                     _riskManager = null;
                 }
 
-                if (_botTabs != null)
-                {
-                    for (int i = 0; i < _botTabs.Count; i++)
-                    {
-                        _botTabs[i].StopPaint();
-                        _botTabs[i].Clear();
-                        _botTabs[i].Delete();
-                        _botTabs[i].LogMessageEvent -= SendNewLogMessage;
+                // Snapshot first, then teardown of each tab outside the locker,
+                // then the list reset under the locker (sequential, BUG-0359)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
 
-                        if (_botTabs[i].TabType == BotTabType.Screener)
+                for (int i = 0; i < tabsSnapshot.Count; i++)
+                {
+                    // BUG-0696: three phase guards per tab — a throw in one phase must not
+                    // skip the next phases of this same tab (zombie tab, 0693 fallout)
+                    try
+                    {
+                        try
                         {
-                            ((BotTabScreener)_botTabs[i]).NewTabCreateEvent -= BotPanel_NewTabCreateEvent;
+                            tabsSnapshot[i].StopPaint();
+                        }
+                        catch (Exception error)
+                        {
+                            SafeLogError("BotPanel " + NameStrategyUniq + " Delete StopPaint failed on tab[" + i + "] "
+                                + tabsSnapshot[i].TabType + " " + tabsSnapshot[i].TabName + ": " + error.ToString());
+                        }
+
+                        try
+                        {
+                            tabsSnapshot[i].Clear();
+                        }
+                        catch (Exception error)
+                        {
+                            SafeLogError("BotPanel " + NameStrategyUniq + " Delete Clear failed on tab[" + i + "] "
+                                + tabsSnapshot[i].TabType + " " + tabsSnapshot[i].TabName + ": " + error.ToString());
+                        }
+
+                        try
+                        {
+                            tabsSnapshot[i].Delete();
+                        }
+                        catch (Exception error)
+                        {
+                            SafeLogError("BotPanel " + NameStrategyUniq + " Delete Delete failed on tab[" + i + "] "
+                                + tabsSnapshot[i].TabType + " " + tabsSnapshot[i].TabName + ": " + error.ToString());
                         }
                     }
-                    _botTabs.Clear();
+                    finally
+                    {
+                        // unsubscription in finally: it runs even when a phase threw
+                        tabsSnapshot[i].LogMessageEvent -= SendNewLogMessage;
+
+                        if (tabsSnapshot[i].TabType == BotTabType.Screener)
+                        {
+                            ((BotTabScreener)tabsSnapshot[i]).NewTabCreateEvent -= BotPanel_NewTabCreateEvent;
+                        }
+                    }
+                }
+
+                lock (_botTabsLocker)
+                {
+                    if (_botTabs != null)
+                    {
+                        _botTabs.Clear();
+                    }
+
                     _botTabs = null;
                 }
 
-                if (ParamGuiSettings != null)
+                // BUG-0696: guard on the WHOLE block — a throw in File.Delete must not
+                // skip Log.Delete below (unsubscribe + null go first, order kept)
+                try
                 {
-                    ParamGuiSettings.LogMessageEvent -= SendNewLogMessage;
-                    ParamGuiSettings = null;
-
-                    if (File.Exists(@"Engine\" + NameStrategyUniq + @"Parametrs.txt"))
+                    if (ParamGuiSettings != null)
                     {
-                        File.Delete(@"Engine\" + NameStrategyUniq + @"Parametrs.txt");
+                        ParamGuiSettings.LogMessageEvent -= SendNewLogMessage;
+                        ParamGuiSettings = null;
+
+                        if (File.Exists(EnginePaths.Get(NameStrategyUniq + @"Parametrs.txt")))
+                        {
+                            File.Delete(EnginePaths.Get(NameStrategyUniq + @"Parametrs.txt"));
+                        }
                     }
                 }
-
-                if (Log != null)
+                catch (Exception error)
                 {
-                    Log.Delete();
-                    Log = null;
+                    SafeLogError(error.ToString());
                 }
 
-                if (Parameters != null)
+                try
                 {
-                    for (int i = 0; i < Parameters.Count; i++)
+                    if (Log != null)
                     {
-                        Parameters[i].ValueChange -= Parameter_ValueChange;
+                        Log.Delete();
                     }
-                    Parameters.Clear();
-                    Parameters = null;
                 }
+                catch (Exception error)
+                {
+                    SafeLogError(error.ToString());
+                }
+                Log = null;
+
+                try
+                {
+                    if (Parameters != null)
+                    {
+                        for (int i = 0; i < Parameters.Count; i++)
+                        {
+                            Parameters[i].ValueChange -= Parameter_ValueChange;
+                        }
+
+                        Parameters.Clear();
+                    }
+                }
+                catch (Exception error)
+                {
+                    SafeLogError(error.ToString());
+                }
+                Parameters = null;
 
                 if (_tabBotTab != null)
                 {
@@ -249,13 +337,13 @@ namespace OsEngine.OsTrader.Panels
                     }
                     catch (Exception ex)
                     {
-                        SendNewLogMessage(ex.ToString(), LogMessageType.Error);
+                        SafeLogError(ex.ToString());
                     }
                 }
             }
             catch (Exception error)
             {
-                SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                SafeLogError(error.ToString());
             }
         }
 
@@ -315,15 +403,25 @@ namespace OsEngine.OsTrader.Panels
         {
             List<Journal.Journal> journals = new List<Journal.Journal>();
 
-            for (int i = 0; _botTabs != null && i < _botTabs.Count; i++)
+            List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+            for (int i = 0; i < tabsSnapshot.Count; i++)
             {
-                if (_botTabs[i].TabType == BotTabType.Simple)
+                IIBotTab tab = tabsSnapshot[i];
+
+                if (tab.TabType == BotTabType.Simple)
                 {
-                    journals.Add(((BotTabSimple)_botTabs[i]).GetJournal());
+                    Journal.Journal journal = ((BotTabSimple)tab).GetJournal();
+                    // A tab deleted in parallel has no journal. A null in this list breaks every
+                    // consumer that enumerates it (RiskManager, tester/optimizer status, GPV)
+                    if (journal != null)
+                    {
+                        journals.Add(journal);
+                    }
                 }
-                else if (_botTabs[i].TabType == BotTabType.Screener)
+                else if (tab.TabType == BotTabType.Screener)
                 {
-                    List<Journal.Journal> journalsOnTab = ((BotTabScreener)_botTabs[i]).GetJournals();
+                    List<Journal.Journal> journalsOnTab = ((BotTabScreener)tab).GetJournals();
 
                     if (journalsOnTab == null ||
                         journalsOnTab.Count == 0)
@@ -333,9 +431,9 @@ namespace OsEngine.OsTrader.Panels
 
                     journals.AddRange(journalsOnTab);
                 }
-                else if (_botTabs[i].TabType == BotTabType.Pair)
+                else if (tab.TabType == BotTabType.Pair)
                 {
-                    List<Journal.Journal> journalsOnTab = ((BotTabPair)_botTabs[i]).GetJournals();
+                    List<Journal.Journal> journalsOnTab = ((BotTabPair)tab).GetJournals();
 
                     if (journalsOnTab == null ||
                         journalsOnTab.Count == 0)
@@ -345,9 +443,9 @@ namespace OsEngine.OsTrader.Panels
 
                     journals.AddRange(journalsOnTab);
                 }
-                else if (_botTabs[i].TabType == BotTabType.Polygon)
+                else if (tab.TabType == BotTabType.Polygon)
                 {
-                    List<Journal.Journal> journalsOnTab = ((BotTabPolygon)_botTabs[i]).GetJournals();
+                    List<Journal.Journal> journalsOnTab = ((BotTabPolygon)tab).GetJournals();
 
                     if (journalsOnTab == null ||
                         journalsOnTab.Count == 0)
@@ -369,68 +467,74 @@ namespace OsEngine.OsTrader.Panels
         {
             get
             {
-                for (int i = 0; TabsSimple != null && i < TabsSimple.Count; i++)
+                // Getters return a NEW snapshot per call: re-invoking them on Count/[i]
+                // is a refetch race, so each one is fetched once (BUG-0359)
+                List<BotTabSimple> simpleTabs = TabsSimple;
+                List<BotTabScreener> screenerTabs = TabsScreener;
+                List<BotTabIndex> indexTabs = TabsIndex;
+
+                for (int i = 0; simpleTabs != null && i < simpleTabs.Count; i++)
                 {
                     if (StartProgram == StartProgram.IsOsTrader)
                     {
-                        if (TabsSimple[i].IsConnected == false)
+                        if (simpleTabs[i].IsConnected == false)
                         {
                             return false;
                         }
                     }
                     else
                     {
-                        if (string.IsNullOrEmpty(TabsSimple[i].Connector.SecurityName) == false
-                          && TabsSimple[i].IsConnected == false)
+                        if (string.IsNullOrEmpty(simpleTabs[i].Connector.SecurityName) == false
+                          && simpleTabs[i].IsConnected == false)
                         {
                             return false;
                         }
                     }
                 }
 
-                for (int i = 0; TabsScreener != null && i < TabsScreener.Count; i++)
+                for (int i = 0; screenerTabs != null && i < screenerTabs.Count; i++)
                 {
                     if (StartProgram == StartProgram.IsOsTrader)
                     {
-                        if (TabsScreener[i].IsConnected == false)
+                        if (screenerTabs[i].IsConnected == false)
                         {
                             return false;
                         }
                     }
                     else
                     {
-                        if (TabsScreener[i].SecuritiesNames != null
-                         && TabsScreener[i].SecuritiesNames.Count > 0
-                         && TabsScreener[i].IsConnected == false)
+                        if (screenerTabs[i].SecuritiesNames != null
+                         && screenerTabs[i].SecuritiesNames.Count > 0
+                         && screenerTabs[i].IsConnected == false)
                         {
                             return false;
                         }
                     }
                 }
 
-                for (int i = 0; TabsIndex != null && i < TabsIndex.Count; i++)
+                for (int i = 0; indexTabs != null && i < indexTabs.Count; i++)
                 {
                     if (StartProgram == StartProgram.IsOsTrader)
                     {
-                        if (TabsIndex[i].IsConnected == false)
+                        if (indexTabs[i].IsConnected == false)
                         {
                             return false;
                         }
                     }
                     else
                     {
-                        if (TabsIndex[i].Tabs != null
-                        && TabsIndex[i].Tabs.Count > 0
-                        && TabsIndex[i].IsConnected == false)
+                        if (indexTabs[i].Tabs != null
+                        && indexTabs[i].Tabs.Count > 0
+                        && indexTabs[i].IsConnected == false)
                         {
                             return false;
                         }
                     }
                 }
 
-                if (TabsSimple == null
-                    && TabsIndex == null
-                    && TabsScreener == null)
+                if (simpleTabs == null
+                    && indexTabs == null
+                    && screenerTabs == null)
                 {
                     return false;
                 }
@@ -443,30 +547,33 @@ namespace OsEngine.OsTrader.Panels
         {
             try
             {
-                if (_botTabs == null
-                   || _botTabs.Count == 0)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                if (tabsSnapshot.Count == 0)
                 {
                     return null;
                 }
 
                 List<Security> securities = new List<Security>();
 
-                for (int i = 0; i < _botTabs.Count; i++)
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
-                    if (_botTabs[i].TabType == BotTabType.Simple)
+                    if (tabsSnapshot[i].TabType == BotTabType.Simple)
                     {
-                        BotTabSimple tab = (BotTabSimple)_botTabs[i];
+                        BotTabSimple tab = (BotTabSimple)tabsSnapshot[i];
 
                         if (tab.Security != null)
                         {
                             securities.Add(tab.Security);
                         }
                     }
-                    if (_botTabs[i].TabType == BotTabType.Screener)
+                    if (tabsSnapshot[i].TabType == BotTabType.Screener)
                     {
-                        BotTabScreener tab = (BotTabScreener)_botTabs[i];
+                        BotTabScreener tab = (BotTabScreener)tabsSnapshot[i];
 
-                        List<BotTabSimple> tabs = tab.Tabs;
+                        // .Tabs is mutated under _tabsLocker: snapshot via CopyTabsInto (2100 contract)
+                        List<BotTabSimple> tabs = new List<BotTabSimple>();
+                        tab.CopyTabsInto(tabs);
 
                         for (int j = 0; j < tabs.Count; j++)
                         {
@@ -520,9 +627,11 @@ namespace OsEngine.OsTrader.Panels
         {
             Portfolio portfolio = null;
 
-            for (int i = 0; _botTabs != null && i < _botTabs.Count; i++)
+            List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+            for (int i = 0; i < tabsSnapshot.Count; i++)
             {
-                IIBotTab tab = _botTabs[i];
+                IIBotTab tab = tabsSnapshot[i];
 
                 if (tab.TabType == BotTabType.Simple)
                 {
@@ -538,11 +647,15 @@ namespace OsEngine.OsTrader.Panels
                 {
                     BotTabScreener screener = (BotTabScreener)tab;
 
-                    for (int j = 0; j < screener.Tabs.Count; j++)
+                    // .Tabs is mutated under _tabsLocker: snapshot via CopyTabsInto (2100 contract)
+                    List<BotTabSimple> screenerTabs = new List<BotTabSimple>();
+                    screener.CopyTabsInto(screenerTabs);
+
+                    for (int j = 0; j < screenerTabs.Count; j++)
                     {
-                        if (screener.Tabs[j].Portfolio != null)
+                        if (screenerTabs[j].Portfolio != null)
                         {
-                            portfolio = screener.Tabs[j].Portfolio;
+                            portfolio = screenerTabs[j].Portfolio;
                             break;
                         }
                     }
@@ -556,17 +669,22 @@ namespace OsEngine.OsTrader.Panels
                 {
                     BotTabPair pair = (BotTabPair)tab;
 
-                    for (int j = 0; j < pair.Pairs.Count; j++)
+                    List<PairToTrade> pairs = pair.Pairs;
+
+                    if (pairs != null)
                     {
-                        if (pair.Pairs[j].Tab1.Portfolio != null)
+                        for (int j = 0; j < pairs.Count; j++)
                         {
-                            portfolio = pair.Pairs[j].Tab1.Portfolio;
-                            break;
-                        }
-                        if (pair.Pairs[j].Tab2.Portfolio != null)
-                        {
-                            portfolio = pair.Pairs[j].Tab2.Portfolio;
-                            break;
+                            if (pairs[j].Tab1.Portfolio != null)
+                            {
+                                portfolio = pairs[j].Tab1.Portfolio;
+                                break;
+                            }
+                            if (pairs[j].Tab2.Portfolio != null)
+                            {
+                                portfolio = pairs[j].Tab2.Portfolio;
+                                break;
+                            }
                         }
                     }
 
@@ -685,9 +803,11 @@ namespace OsEngine.OsTrader.Panels
                     return;
                 }
 
-                for (int i = 0; _botTabs != null && i < _botTabs.Count; i++)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
-                    _botTabs[i].StopPaint();
+                    tabsSnapshot[i].StopPaint();
                 }
 
                 try
@@ -696,7 +816,7 @@ namespace OsEngine.OsTrader.Panels
                 }
                 catch (Exception error)
                 {
-                    LogMessageEvent(error.ToString(), LogMessageType.Error);
+                    LogMessageEvent?.Invoke(error.ToString(), LogMessageType.Error);
                 }
 
                 if (_tabBotTab != null)
@@ -959,31 +1079,39 @@ namespace OsEngine.OsTrader.Panels
         {
             get
             {
-                List<Journal.Journal> journals = GetJournals();
-
-                if (journals == null ||
-                    journals.Count == 0)
+                try
                 {
-                    return 0;
-                }
+                    List<Journal.Journal> journals = GetJournals();
 
-                decimal result = 0;
-
-                for (int i = 0; i < journals.Count; i++)
-                {
-                    if (journals[i].AllPosition == null ||
-                        journals[i].AllPosition.Count == 0)
+                    if (journals == null ||
+                        journals.Count == 0)
                     {
-                        continue;
+                        return 0;
                     }
 
-                    List<Position> positions = journals[i].AllPosition.FindAll((
-position => position.State != PositionStateType.OpeningFail
-&& position.EntryPrice != 0 && position.ClosePrice != 0));
+                    decimal result = 0;
 
-                    result += PositionStatisticGenerator.GetAllProfitPercent(positions.ToArray(), false);
+                    for (int i = 0; i < journals.Count; i++)
+                    {
+                        if (journals[i].AllPosition == null ||
+                            journals[i].AllPosition.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        List<Position> positions = journals[i].AllPosition.FindAll((
+    position => position.State != PositionStateType.OpeningFail
+    && position.EntryPrice != 0 && position.ClosePrice != 0));
+
+                        result += PositionStatisticGenerator.GetAllProfitPercent(positions.ToArray(), false);
+                    }
+                    return result;
                 }
-                return result;
+                catch (Exception error)
+                {
+                    SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                    return 0;
+                }
             }
         }
 
@@ -994,31 +1122,39 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                List<Journal.Journal> journals = GetJournals();
-
-                if (journals == null ||
-                    journals.Count == 0)
+                try
                 {
-                    return 0;
-                }
+                    List<Journal.Journal> journals = GetJournals();
 
-                decimal result = 0;
-
-                for (int i = 0; i < journals.Count; i++)
-                {
-                    if (journals[i].AllPosition == null ||
-                        journals[i].AllPosition.Count == 0)
+                    if (journals == null ||
+                        journals.Count == 0)
                     {
-                        continue;
+                        return 0;
                     }
 
-                    List<Position> positions = journals[i].AllPosition.FindAll((
-position => position.State != PositionStateType.OpeningFail
-&& position.EntryPrice != 0 && position.ClosePrice != 0));
+                    decimal result = 0;
 
-                    result += PositionStatisticGenerator.GetAllProfitInAbsolute(positions.ToArray(), false);
+                    for (int i = 0; i < journals.Count; i++)
+                    {
+                        if (journals[i].AllPosition == null ||
+                            journals[i].AllPosition.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        List<Position> positions = journals[i].AllPosition.FindAll((
+    position => position.State != PositionStateType.OpeningFail
+    && position.EntryPrice != 0 && position.ClosePrice != 0));
+
+                        result += PositionStatisticGenerator.GetAllProfitInAbsolute(positions.ToArray(), false);
+                    }
+                    return result;
                 }
-                return result;
+                catch (Exception error)
+                {
+                    SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                    return 0;
+                }
             }
         }
 
@@ -1029,31 +1165,39 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                List<Journal.Journal> journals = GetJournals();
-
-                if (journals == null ||
-                    journals.Count == 0)
+                try
                 {
-                    return 0;
-                }
+                    List<Journal.Journal> journals = GetJournals();
 
-                decimal result = 0;
-
-                for (int i = 0; i < journals.Count; i++)
-                {
-                    if (journals[i].AllPosition == null ||
-                        journals[i].AllPosition.Count == 0)
+                    if (journals == null ||
+                        journals.Count == 0)
                     {
-                        continue;
+                        return 0;
                     }
 
-                    List<Position> positions = journals[i].AllPosition.FindAll((
-                    position => position.State != PositionStateType.OpeningFail
-                    && position.EntryPrice != 0 && position.ClosePrice != 0));
+                    decimal result = 0;
 
-                    result += PositionStatisticGenerator.GetMiddleProfitInPercentOneContract(positions.ToArray());
+                    for (int i = 0; i < journals.Count; i++)
+                    {
+                        if (journals[i].AllPosition == null ||
+                            journals[i].AllPosition.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        List<Position> positions = journals[i].AllPosition.FindAll((
+                        position => position.State != PositionStateType.OpeningFail
+                        && position.EntryPrice != 0 && position.ClosePrice != 0));
+
+                        result += PositionStatisticGenerator.GetMiddleProfitInPercentOneContract(positions.ToArray());
+                    }
+                    return result;
                 }
-                return result;
+                catch (Exception error)
+                {
+                    SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                    return 0;
+                }
             }
         }
 
@@ -1064,26 +1208,34 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                List<Journal.Journal> journals = GetJournals();
-
-                if (journals == null ||
-                    journals.Count == 0)
+                try
                 {
+                    List<Journal.Journal> journals = GetJournals();
+
+                    if (journals == null ||
+                        journals.Count == 0)
+                    {
+                        return 0;
+                    }
+
+                    decimal result = 0;
+
+                    for (int i = 0; i < journals.Count; i++)
+                    {
+                        if (journals[i].AllPosition == null ||
+                            journals[i].AllPosition.Count == 0)
+                        {
+                            continue;
+                        }
+                        result += PositionStatisticGenerator.GetProfitFactor(journals[i].AllPosition.ToArray());
+                    }
+                    return result;
+                }
+                catch (Exception error)
+                {
+                    SendNewLogMessage(error.ToString(), LogMessageType.Error);
                     return 0;
                 }
-
-                decimal result = 0;
-
-                for (int i = 0; i < journals.Count; i++)
-                {
-                    if (journals[i].AllPosition == null ||
-                        journals[i].AllPosition.Count == 0)
-                    {
-                        continue;
-                    }
-                    result += PositionStatisticGenerator.GetProfitFactor(journals[i].AllPosition.ToArray());
-                }
-                return result;
             }
         }
 
@@ -1094,26 +1246,34 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                List<Journal.Journal> journals = GetJournals();
-
-                if (journals == null ||
-                    journals.Count == 0)
+                try
                 {
+                    List<Journal.Journal> journals = GetJournals();
+
+                    if (journals == null ||
+                        journals.Count == 0)
+                    {
+                        return 0;
+                    }
+
+                    decimal result = 0;
+
+                    for (int i = 0; i < journals.Count; i++)
+                    {
+                        if (journals[i].AllPosition == null ||
+                            journals[i].AllPosition.Count == 0)
+                        {
+                            continue;
+                        }
+                        result += PositionStatisticGenerator.GetMaxDownPercent(journals[i].AllPosition.ToArray());
+                    }
+                    return result;
+                }
+                catch (Exception error)
+                {
+                    SendNewLogMessage(error.ToString(), LogMessageType.Error);
                     return 0;
                 }
-
-                decimal result = 0;
-
-                for (int i = 0; i < journals.Count; i++)
-                {
-                    if (journals[i].AllPosition == null ||
-                        journals[i].AllPosition.Count == 0)
-                    {
-                        continue;
-                    }
-                    result += PositionStatisticGenerator.GetMaxDownPercent(journals[i].AllPosition.ToArray());
-                }
-                return result;
             }
         }
 
@@ -1124,32 +1284,57 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                List<Journal.Journal> journals = GetJournals();
-
-                if (journals == null ||
-                    journals.Count == 0)
+                try
                 {
-                    return 0;
-                }
+                    List<Journal.Journal> journals = GetJournals();
 
-                decimal winPoses = 0;
-
-                decimal allPoses = 0;
-
-                for (int i = 0; i < journals.Count; i++)
-                {
-                    if (journals[i].AllPosition == null ||
-                        journals[i].AllPosition.Count == 0)
+                    if (journals == null ||
+                        journals.Count == 0)
                     {
-                        continue;
+                        return 0;
                     }
 
-                    allPoses += journals[i].AllPosition.Count;
-                    List<Position> winPositions = journals[i].AllPosition.FindAll(pos => pos.ProfitOperationAbs > 0);
-                    winPoses += (winPositions.Count);
+                    decimal winPoses = 0;
+
+                    decimal allPoses = 0;
+
+                    for (int i = 0; i < journals.Count; i++)
+                    {
+                        if (journals[i].AllPosition == null ||
+                            journals[i].AllPosition.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        allPoses += journals[i].AllPosition.Count;
+                        List<Position> winPositions = journals[i].AllPosition.FindAll(pos => pos.ProfitOperationAbs > 0);
+                        winPoses += (winPositions.Count);
+                    }
+                    return winPoses / allPoses;
                 }
-                return winPoses / allPoses;
+                catch (Exception error)
+                {
+                    SendNewLogMessage(error.ToString(), LogMessageType.Error);
+                    return 0;
+                }
             }
+        }
+
+        /// <summary>
+        /// Для таблиц с количеством позиций: только реальные торговые позиции,
+        /// без служебной синтетики, налогов, маржи и неуспешных попыток открытия.
+        /// </summary>
+        internal static bool IsTradingPositionForDisplay(Position position)
+        {
+            if (position == null
+                || position.State == PositionStateType.OpeningFail
+                || PositionStatisticGenerator.IsServiceDeal(position))
+            {
+                return false;
+            }
+
+            return string.IsNullOrEmpty(position.SecurityName)
+                || position.SecurityName.EndsWith("_divs", StringComparison.Ordinal) == false;
         }
 
         /// <summary>
@@ -1646,13 +1831,13 @@ position => position.State != PositionStateType.OpeningFail
         /// </summary>
         private void GetValueParameterSaveByUser(IIStrategyParameter parameter)
         {
-            if (!File.Exists(@"Engine\" + NameStrategyUniq + @"Parametrs.txt"))
+            if (!File.Exists(EnginePaths.Get(NameStrategyUniq + @"Parametrs.txt")))
             {
                 return;
             }
             try
             {
-                using (StreamReader reader = new StreamReader(@"Engine\" + NameStrategyUniq + @"Parametrs.txt"))
+                using (StreamReader reader = new StreamReader(EnginePaths.Get(NameStrategyUniq + @"Parametrs.txt")))
                 {
                     while (!reader.EndOfStream)
                     {
@@ -1668,7 +1853,7 @@ position => position.State != PositionStateType.OpeningFail
             }
             catch (Exception error)
             {
-                LogMessageEvent(error.ToString(), LogMessageType.Error);
+                LogMessageEvent?.Invoke(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1705,7 +1890,17 @@ position => position.State != PositionStateType.OpeningFail
         /// </summary>
         public void SaveParameters()
         {
-            if (_lastParamLoadTime.AddSeconds(3) > DateTime.Now)
+            SaveParameters(false);
+        }
+
+        /// <summary>
+        /// save parameter values. ignoreLoadPause: write even within 3 s after the parameters were loaded
+        /// (the pause guards a robot still being constructed; a change made from outside after construction must not be lost)
+        /// </summary>
+        public void SaveParameters(bool ignoreLoadPause)
+        {
+            if (ignoreLoadPause == false
+                && _lastParamLoadTime.AddSeconds(3) > DateTime.Now)
             {
                 return;
             }
@@ -1717,7 +1912,7 @@ position => position.State != PositionStateType.OpeningFail
             }
             try
             {
-                using (StreamWriter writer = new StreamWriter(@"Engine\" + NameStrategyUniq + @"Parametrs.txt", false)
+                using (StreamWriter writer = new StreamWriter(EnginePaths.Get(NameStrategyUniq + @"Parametrs.txt"), false)
                     )
                 {
                     for (int i = 0; i < Parameters.Count; i++)
@@ -1730,7 +1925,7 @@ position => position.State != PositionStateType.OpeningFail
             }
             catch (Exception error)
             {
-                LogMessageEvent(error.ToString(), LogMessageType.Error);
+                LogMessageEvent?.Invoke(error.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1815,9 +2010,12 @@ position => position.State != PositionStateType.OpeningFail
                 string message = OsLocalization.Trader.Label54 + NameStrategyUniq;
                 ShowMessageInNewThread(message);
 
-                for (int i = 0; i < _botTabs.Count; i++)
+                // snapshot is empty when tabs are gone: quiet no-op instead of NRE into the log
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
-                    if (_botTabs[i] is BotTabSimple bot)
+                    if (tabsSnapshot[i] is BotTabSimple bot)
                     {
                         bot.CloseAllAtMarket();
                         bot.EventsIsOn = false;
@@ -1845,9 +2043,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             try
             {
-                for (int i = 0; i < _botTabs.Count; i++)
+                // empty snapshot after Delete(): quiet no-op instead of NRE into the log
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
-                    if (_botTabs[i] is BotTabSimple bot)
+                    if (tabsSnapshot[i] is BotTabSimple bot)
                     {
                         bot.CloseAllAtMarket();
                     }
@@ -1890,6 +2091,34 @@ position => position.State != PositionStateType.OpeningFail
         /// tabbed tabs
         /// </summary>
         private List<IIBotTab> _botTabs;
+
+        /// <summary>
+        /// Blocker of multi-threaded access to _botTabs: UI mutates it (TabCreate/TabDelete),
+        /// type-filtered getters are read from screener worker and MCP paths
+        /// </summary>
+        private readonly object _botTabsLocker = new object();
+
+        /// <summary>
+        /// Atomic snapshot of _botTabs for readers outside the locker: a lockless Count/[i]
+        /// walk tears against the cross-thread mutator (MCP calls TabCreate/TabDelete under
+        /// _botTabsLocker; the screener NewTabCreateEvent chain is a reader, not a mutator).
+        /// Not a full mutator barrier: GetTabs() hands out the live list and BotTabOptions :1389 /
+        /// BotTabScreener :1777 Clear/Add through it unlocked (synthetic CandleEngine bots,
+        /// confined to the UI thread today) - a hole in the invariant. Snapshot writes are
+        /// silent no-ops (bot.TabsSimple[0] = tab at :1391/:1779).
+        /// </summary>
+        private List<IIBotTab> GetBotTabsSnapshot()
+        {
+            lock (_botTabsLocker)
+            {
+                if (_botTabs == null)
+                {
+                    return new List<IIBotTab>();
+                }
+
+                return new List<IIBotTab>(_botTabs);
+            }
+        }
 
         /// <summary>
         /// get all tabs
@@ -1943,9 +2172,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                return _botTabs != null
-                    ? _botTabs.OfType<BotTabSimple>().ToList()
-                    : new();
+                lock (_botTabsLocker)
+                {
+                    return _botTabs != null
+                        ? _botTabs.OfType<BotTabSimple>().ToList()
+                        : new();
+                }
             }
         }
 
@@ -1956,9 +2188,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                return _botTabs != null
-                    ? _botTabs.OfType<BotTabIndex>().ToList()
-                    : new();
+                lock (_botTabsLocker)
+                {
+                    return _botTabs != null
+                        ? _botTabs.OfType<BotTabIndex>().ToList()
+                        : new();
+                }
             }
         }
 
@@ -1969,9 +2204,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                return _botTabs != null
-                    ? _botTabs.OfType<BotTabCluster>().ToList()
-                    : new();
+                lock (_botTabsLocker)
+                {
+                    return _botTabs != null
+                        ? _botTabs.OfType<BotTabCluster>().ToList()
+                        : new();
+                }
             }
         }
 
@@ -1982,9 +2220,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                return _botTabs != null
-                    ? _botTabs.OfType<BotTabPair>().ToList()
-                    : new();
+                lock (_botTabsLocker)
+                {
+                    return _botTabs != null
+                        ? _botTabs.OfType<BotTabPair>().ToList()
+                        : new();
+                }
             }
         }
 
@@ -1995,9 +2236,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                return _botTabs != null
-                    ? _botTabs.OfType<BotTabScreener>().ToList()
-                    : new();
+                lock (_botTabsLocker)
+                {
+                    return _botTabs != null
+                        ? _botTabs.OfType<BotTabScreener>().ToList()
+                        : new();
+                }
             }
         }
 
@@ -2008,9 +2252,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                return _botTabs != null
-                    ? _botTabs.OfType<BotTabPolygon>().ToList()
-                    : new();
+                lock (_botTabsLocker)
+                {
+                    return _botTabs != null
+                        ? _botTabs.OfType<BotTabPolygon>().ToList()
+                        : new();
+                }
             }
         }
 
@@ -2021,9 +2268,12 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                return _botTabs != null
-                    ? _botTabs.OfType<BotTabNews>().ToList()
-                    : new();
+                lock (_botTabsLocker)
+                {
+                    return _botTabs != null
+                        ? _botTabs.OfType<BotTabNews>().ToList()
+                        : new();
+                }
             }
         }
 
@@ -2033,41 +2283,40 @@ position => position.State != PositionStateType.OpeningFail
             {
                 DateTime result = DateTime.MinValue;
 
-                if (TabsSimple != null
-                    && TabsSimple.Count > 0)
+                // snapshots only: this getter runs on bot/MCP threads while UI and screener
+                // workers mutate the tab lists
+                List<BotTabSimple> simpleTabs = TabsSimple;
+                for (int i = 0; i < simpleTabs.Count; i++)
                 {
-                    for (int i = 0; i < TabsSimple.Count; i++)
+                    if (simpleTabs[i].IsConnected == false)
                     {
-                        if (TabsSimple[i].IsConnected == false)
+                        continue;
+                    }
+
+                    if (simpleTabs[i].TimeServerCurrent > result)
+                    {
+                        result = simpleTabs[i].TimeServerCurrent;
+                    }
+                }
+
+                List<BotTabScreener> screenerTabs = TabsScreener;
+                for (int i = 0; i < screenerTabs.Count; i++)
+                {
+                    List<BotTabSimple> screenerTabsSnapshot = new List<BotTabSimple>();
+                    screenerTabs[i].CopyTabsInto(screenerTabsSnapshot);
+
+                    for (int j = 0; j < screenerTabsSnapshot.Count; j++)
+                    {
+                        BotTabSimple tab = screenerTabsSnapshot[j];
+
+                        if (tab.IsConnected == false)
                         {
                             continue;
                         }
 
-                        if (TabsSimple[i].TimeServerCurrent > result)
+                        if (tab.TimeServerCurrent > result)
                         {
-                            result = TabsSimple[i].TimeServerCurrent;
-                        }
-                    }
-                }
-
-                if (TabsScreener != null
-                    && TabsScreener.Count > 0)
-                {
-                    for (int i = 0; i < TabsScreener.Count; i++)
-                    {
-                        for (int j = 0; j < TabsScreener[i].Tabs.Count; j++)
-                        {
-                            BotTabSimple tab = TabsScreener[i].Tabs[j];
-
-                            if (tab.IsConnected == false)
-                            {
-                                continue;
-                            }
-
-                            if (tab.TimeServerCurrent > result)
-                            {
-                                result = tab.TimeServerCurrent;
-                            }
+                            result = tab.TimeServerCurrent;
                         }
                     }
                 }
@@ -2224,12 +2473,19 @@ position => position.State != PositionStateType.OpeningFail
 
         private void ActivateTab(IIBotTab newTab)
         {
-            _botTabs.Add(newTab);
+            // Add and the resulting index must be atomic: TabNum/ChangeActiveTab below
+            // must not observe a list shrunk by a concurrent TabDelete
+            int tabIndex;
+            lock (_botTabsLocker)
+            {
+                _botTabs.Add(newTab);
+                tabIndex = _botTabs.Count - 1;
+            }
 
             newTab.LogMessageEvent += SendNewLogMessage;
-            newTab.TabNum = _botTabs.Count - 1;
+            newTab.TabNum = tabIndex;
 
-            ChangeActiveTab(_botTabs.Count - 1);
+            ChangeActiveTab(tabIndex);
             ReloadTab();
 
             NewTabCreateEvent?.Invoke();
@@ -2251,23 +2507,30 @@ position => position.State != PositionStateType.OpeningFail
         {
             number = 0;
 
-            if (_botTabs != null && _botTabs.Count != 0)
-            {
-                number = _botTabs.Count;
-            }
+            // One snapshot: Count and Find on the live list tear or silently go stale
+            // against concurrent Add/Remove (net10 List.Find: SILENT-loss, not IOE)
+            List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+            number = tabsSnapshot.Count;
 
             nameTab = $"{NameStrategyUniq}tab{number}";
 
             string name = nameTab;
 
-            if (_botTabs != null && _botTabs.Find(strategy => strategy.TabName == name) != null)
+            if (tabsSnapshot.Find(strategy => strategy.TabName == name) != null)
             {
                 return false;
             }
 
             if (_botTabs == null)
             {
-                _botTabs = new List<IIBotTab>();
+                lock (_botTabsLocker)
+                {
+                    if (_botTabs == null)
+                    {
+                        _botTabs = new List<IIBotTab>();
+                    }
+                }
             }
 
             return true;
@@ -2280,16 +2543,21 @@ position => position.State != PositionStateType.OpeningFail
         {
             try
             {
-                if (ActiveTab == null)
+                IIBotTab delTab = ActiveTab;
+
+                if (delTab == null)
                 {
                     return;
                 }
 
-                ActiveTab.Delete();
+                delTab.Delete();
 
-                _botTabs.Remove(ActiveTab);
+                lock (_botTabsLocker)
+                {
+                    _botTabs.Remove(delTab);
+                }
 
-                if (_botTabs != null && _botTabs.Count != 0)
+                if (GetBotTabsSnapshot().Count != 0)
                 {
                     ChangeActiveTab(0);
                 }
@@ -2316,15 +2584,24 @@ position => position.State != PositionStateType.OpeningFail
                     return;
                 }
 
-                if (index >= _botTabs.Count)
+                IIBotTab delTab;
+                lock (_botTabsLocker)
                 {
-                    return;
+                    if (_botTabs == null || index >= _botTabs.Count)
+                    {
+                        return;
+                    }
+
+                    delTab = _botTabs[index];
                 }
 
-                _botTabs[index].Delete();
+                delTab.Delete();
 
-                _botTabs.RemoveAt(index);
-                if (_botTabs != null && _botTabs.Count != 0)
+                lock (_botTabsLocker)
+                {
+                    _botTabs.RemoveAt(index);
+                }
+                if (GetBotTabsSnapshot().Count != 0)
                 {
                     ChangeActiveTab(0);
                 }
@@ -2362,13 +2639,14 @@ position => position.State != PositionStateType.OpeningFail
                     ActiveTab.StopPaint();
                 }
 
-                if (_botTabs == null ||
-                    _botTabs.Count <= tabNumber)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                if (tabsSnapshot.Count <= tabNumber)
                 {
                     return;
                 }
 
-                ActiveTab = _botTabs[tabNumber];
+                ActiveTab = tabsSnapshot[tabNumber];
 
                 if (ActiveTab.TabType == BotTabType.Simple)
                 {
@@ -2454,18 +2732,20 @@ position => position.State != PositionStateType.OpeningFail
 
                 if (_isPainting)
                 {
-                    if (_botTabs != null && _botTabs.Count != 0)
+                    List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                    if (tabsSnapshot.Count != 0)
                     {
-                        for (int i = 0; i < _botTabs.Count; i++)
+                        for (int i = 0; i < tabsSnapshot.Count; i++)
                         {
                             _tabBotTab.Items.Add(" " + (i + 1));
 
                         }
                     }
 
-                    if (ActiveTab != null && _botTabs != null && _botTabs.Count != 0)
+                    if (ActiveTab != null && tabsSnapshot.Count != 0)
                     {
-                        int index = _botTabs.FindIndex(tab => tab.TabName == ActiveTab.TabName);
+                        int index = tabsSnapshot.FindIndex(tab => tab.TabName == ActiveTab.TabName);
 
                         if (index >= 0)
                         {
@@ -2473,7 +2753,7 @@ position => position.State != PositionStateType.OpeningFail
                         }
                     }
 
-                    if (_tabBotTab.SelectedIndex == -1 && _botTabs != null && _botTabs.Count != 0)
+                    if (_tabBotTab.SelectedIndex == -1 && tabsSnapshot.Count != 0)
                     {
                         _tabBotTab.SelectedIndex = 0;
                     }
@@ -2492,7 +2772,10 @@ position => position.State != PositionStateType.OpeningFail
         /// </summary>
         public void ClearTabs()
         {
-            _botTabs?.Clear();
+            lock (_botTabsLocker)
+            {
+                _botTabs?.Clear();
+            }
             ActiveTab = null;
             NewTabCreateEvent?.Invoke();
         }
@@ -2538,17 +2821,22 @@ position => position.State != PositionStateType.OpeningFail
             {
                 if (signal == SignalType.CloseAll)
                 {
-                    for (int i = 0; i < TabsSimple.Count; i++)
+                    // One snapshot per getter: re-fetched Count/[i] tears the loop into
+                    // the catch and aborts CloseAll halfway (BUG-0359 delta, review-20261121-018)
+                    List<BotTabSimple> simpleTabs = TabsSimple;
+                    for (int i = 0; i < simpleTabs.Count; i++)
                     {
-                        TabsSimple[i].CloseAllAtMarket();
+                        simpleTabs[i].CloseAllAtMarket();
                     }
-                    for (int i = 0; i < TabsScreener.Count; i++)
+                    List<BotTabScreener> screenerTabs = TabsScreener;
+                    for (int i = 0; i < screenerTabs.Count; i++)
                     {
-                        TabsScreener[i].CloseAllPositionAtMarket();
+                        screenerTabs[i].CloseAllPositionAtMarket();
                     }
-                    for (int i = 0; i < TabsPair.Count; i++)
+                    List<BotTabPair> pairTabs = TabsPair;
+                    for (int i = 0; i < pairTabs.Count; i++)
                     {
-                        TabsPair[i].CloseAllPositionAtMarket();
+                        pairTabs[i].CloseAllPositionAtMarket();
                     }
 
                     return;
@@ -2563,15 +2851,21 @@ position => position.State != PositionStateType.OpeningFail
 
                 BotTabSimple tabWithPosition = null;
 
-                for (int i = 0; i < TabsSimple.Count; i++)
+                // Same snapshot as the Checks below: a re-fetched [i] on the action line
+                // can hand out a different tab and misroute the command (BUG-0359 delta)
+                List<BotTabSimple> simpleTabs2 = TabsSimple;
+
+                for (int i = 0; i < simpleTabs2.Count; i++)
                 {
-                    List<Position> posOnThisTab = TabsSimple[i].PositionsAll;
+                    BotTabSimple tab = simpleTabs2[i];
+
+                    List<Position> posOnThisTab = tab.PositionsAll;
 
                     for (int i2 = 0; i2 < posOnThisTab.Count; i2++)
                     {
                         if (posOnThisTab[i2].Number == position.Number)
                         {
-                            tabWithPosition = TabsSimple[i];
+                            tabWithPosition = tab;
                         }
                     }
 
@@ -2583,9 +2877,11 @@ position => position.State != PositionStateType.OpeningFail
 
                 if (tabWithPosition == null)
                 {
-                    for (int i = 0; i < TabsScreener.Count; i++)
+                    List<BotTabScreener> screenerTabs2 = TabsScreener;
+
+                    for (int i = 0; i < screenerTabs2.Count; i++)
                     {
-                        tabWithPosition = TabsScreener[i].GetTabWithThisPosition(position.Number);
+                        tabWithPosition = screenerTabs2[i].GetTabWithThisPosition(position.Number);
 
                         if (tabWithPosition != null)
                         {
@@ -2596,9 +2892,11 @@ position => position.State != PositionStateType.OpeningFail
 
                 if (tabWithPosition == null)
                 {
-                    for (int i = 0; i < TabsPair.Count; i++)
+                    List<BotTabPair> pairTabs2 = TabsPair;
+
+                    for (int i = 0; i < pairTabs2.Count; i++)
                     {
-                        tabWithPosition = TabsPair[i].GetTabWithThisPosition(position.Number);
+                        tabWithPosition = pairTabs2[i].GetTabWithThisPosition(position.Number);
 
                         if (tabWithPosition != null)
                         {
@@ -2646,19 +2944,22 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                if (_botTabs == null
-                    || _botTabs.Count == 0)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                if (tabsSnapshot.Count == 0)
                 {
                     return false;
                 }
 
-                return _botTabs[0].EventsIsOn;
+                return tabsSnapshot[0].EventsIsOn;
             }
             set
             {
-                for (int i = 0; _botTabs != null && i < _botTabs.Count; i++)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
-                    _botTabs[i].EventsIsOn = value;
+                    tabsSnapshot[i].EventsIsOn = value;
                 }
             }
         }
@@ -2670,16 +2971,18 @@ position => position.State != PositionStateType.OpeningFail
         {
             get
             {
-                for (int i = 0; _botTabs != null && i < _botTabs.Count; i++)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
 
-                    if (_botTabs[i].TabType == BotTabType.Index
-                        || _botTabs[i].TabType == BotTabType.Cluster)
+                    if (tabsSnapshot[i].TabType == BotTabType.Index
+                        || tabsSnapshot[i].TabType == BotTabType.Cluster)
                     {
                         continue;
                     }
 
-                    return _botTabs[i].EmulatorIsOn;
+                    return tabsSnapshot[i].EmulatorIsOn;
                 }
 
                 return false;
@@ -2691,9 +2994,11 @@ position => position.State != PositionStateType.OpeningFail
                     return;
                 }
 
-                for (int i = 0; _botTabs != null && i < _botTabs.Count; i++)
+                List<IIBotTab> tabsSnapshot = GetBotTabsSnapshot();
+
+                for (int i = 0; i < tabsSnapshot.Count; i++)
                 {
-                    _botTabs[i].EmulatorIsOn = value;
+                    tabsSnapshot[i].EmulatorIsOn = value;
                 }
             }
         }
@@ -2717,7 +3022,24 @@ position => position.State != PositionStateType.OpeningFail
             }
             else if (type == LogMessageType.Error)
             {
-                MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
+            }
+        }
+
+        /// <summary>
+        /// log an error without letting a failing log pipeline escape the caller:
+        /// Clear()/Delete() catch-handlers must stay non-throwing (BUG-0770)
+        /// </summary>
+        private void SafeLogError(string message)
+        {
+            try
+            {
+                SendNewLogMessage(message, LogMessageType.Error);
+            }
+            catch (Exception logError)
+            {
+                // печать ОБЕ ошибки: исходную и сбой её доставки
+                System.Diagnostics.Debug.WriteLine(message + " | log delivery failed: " + logError);
             }
         }
 
@@ -2795,7 +3117,7 @@ position => position.State != PositionStateType.OpeningFail
             }
             else if (type == LogMessageType.Error)
             {
-                MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 

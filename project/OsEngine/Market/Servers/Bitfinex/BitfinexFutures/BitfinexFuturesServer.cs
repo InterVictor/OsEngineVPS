@@ -116,14 +116,14 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                 {
                     SendLogMessage($"No connection to Bitfinex server. Code:{response.StatusCode}, Error:{response.Content}", LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception exception)
             {
                 SendLogMessage("Connection cannot be open Bitfinex. exception:" + exception.ToString(), LogMessageType.Error);
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -156,7 +156,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -273,10 +273,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                             securities.Add(newSecurity);
                         }
                     }
-                    if (SecurityEvent != null)
-                    {
-                        SecurityEvent(securities);
-                    }
+                    SecurityEvent?.Invoke(securities);
                 }
                 else
                 {
@@ -529,7 +526,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     }
                     if (_portfolios != null && _portfolios.Count > 0)
                     {
-                        PortfolioEvent.Invoke(_portfolios);
+                        PortfolioEvent?.Invoke(_portfolios);
                     }
                 }
                 else
@@ -1003,7 +1000,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
 
         private string _webSocketPrivateUrl = "wss://api.bitfinex.com/ws/2";
 
-        private string _lockerCheckActivateionSockets = "lockerCheckActivateionSockets";
+        private readonly object _lockerCheckActivateionSockets = new object();
 
         private List<WebSocket> _webSocketPublicMarketDepths = new List<WebSocket>();
 
@@ -1026,7 +1023,14 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     FIFOListWebSocketPublicMarketDepthsMessage = new ConcurrentQueue<string>();
                 }
 
-                _webSocketPublicMarketDepths.Add(CreateNewPublicMarketDepthsSocket());
+                WebSocket webSocketPublicMarketDepthsNew = CreateNewPublicMarketDepthsSocket();
+
+                if (webSocketPublicMarketDepthsNew == null)
+                {
+                    return;
+                }
+
+                _webSocketPublicMarketDepths.Add(webSocketPublicMarketDepthsNew);
             }
             catch (Exception ex)
             {
@@ -1065,7 +1069,14 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     FIFOListWebSocketPublicTradesMessage = new ConcurrentQueue<string>();
                 }
 
-                _webSocketPublicTrades.Add(CreateNewPublicTradesSocket());
+                WebSocket webSocketPublicTradesNew = CreateNewPublicTradesSocket();
+
+                if (webSocketPublicTradesNew == null)
+                {
+                    return;
+                }
+
+                _webSocketPublicTrades.Add(webSocketPublicTradesNew);
             }
             catch (Exception ex)
             {
@@ -1130,6 +1141,11 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     {
                         WebSocket webSocketPublicMarketDepthsNew = _webSocketPublicMarketDepths[i];
 
+                        if (webSocketPublicMarketDepthsNew == null)
+                        {
+                            continue;
+                        }
+
                         webSocketPublicMarketDepthsNew.OnOpen -= WebSocketPublicMarketDepthsNew_OnOpen;
                         webSocketPublicMarketDepthsNew.OnClose -= WebSocketPublicMarketDepthsNew_OnClose;
                         webSocketPublicMarketDepthsNew.OnMessage -= WebSocketPublicMarketDepthsNew_OnMessage;
@@ -1157,6 +1173,11 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     for (int i = 0; i < _webSocketPublicTrades.Count; i++)
                     {
                         WebSocket webSocketPublicTradesNew = _webSocketPublicTrades[i];
+
+                        if (webSocketPublicTradesNew == null)
+                        {
+                            continue;
+                        }
 
                         webSocketPublicTradesNew.OnOpen -= WebSocketPublicTradesNew_OnOpen;
                         webSocketPublicTradesNew.OnClose -= WebSocketPublicTradesNew_OnClose;
@@ -1423,7 +1444,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1573,7 +1594,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     if (ServerStatus != ServerConnectStatus.Connect)
                     {
                         ServerStatus = ServerConnectStatus.Connect;
-                        ConnectEvent();
+                        ConnectEvent?.Invoke();
                     }
 
                     SendLogMessage("All sockets activated.", LogMessageType.System);
@@ -1687,13 +1708,15 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     }
                 }
 
-                _subscribedSecurities.Add(security.Name);
-
                 if (_webSocketPublicMarketDepths.Count == 0
-                    || _webSocketPublicTrades.Count == 0)
+                    || _webSocketPublicTrades.Count == 0
+                    || _webSocketPublicMarketDepths[_webSocketPublicMarketDepths.Count - 1] == null
+                    || _webSocketPublicTrades[_webSocketPublicTrades.Count - 1] == null)
                 {
                     return;
                 }
+
+                _subscribedSecurities.Add(security.Name);
 
                 WebSocket webSocketPublicMarketDepths = _webSocketPublicMarketDepths[_webSocketPublicMarketDepths.Count - 1];
                 WebSocket webSocketPublicTrades = _webSocketPublicTrades[_webSocketPublicTrades.Count - 1];
@@ -1707,38 +1730,44 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                     WebSocket newSocketMarketDepths = CreateNewPublicMarketDepthsSocket();
                     WebSocket newSocketTrades = CreateNewPublicTradesSocket();
 
-                    DateTime timeEndMarketDepths = DateTime.Now.AddSeconds(10);
-                    while (newSocketMarketDepths.ReadyState != WebSocketState.Open)
+                    if (newSocketMarketDepths != null)
                     {
-                        Thread.Sleep(500);
-
-                        if (timeEndMarketDepths < DateTime.Now)
+                        DateTime timeEndMarketDepths = DateTime.Now.AddSeconds(10);
+                        while (newSocketMarketDepths.ReadyState != WebSocketState.Open)
                         {
-                            break;
+                            Thread.Sleep(500);
+
+                            if (timeEndMarketDepths < DateTime.Now)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (newSocketMarketDepths.ReadyState == WebSocketState.Open)
+                        {
+                            _webSocketPublicMarketDepths.Add(newSocketMarketDepths);
+                            webSocketPublicMarketDepths = newSocketMarketDepths;
                         }
                     }
 
-                    if (newSocketMarketDepths.ReadyState == WebSocketState.Open)
+                    if (newSocketTrades != null)
                     {
-                        _webSocketPublicMarketDepths.Add(newSocketMarketDepths);
-                        webSocketPublicMarketDepths = newSocketMarketDepths;
-                    }
-
-                    DateTime timeEndTrades = DateTime.Now.AddSeconds(10);
-                    while (newSocketTrades.ReadyState != WebSocketState.Open)
-                    {
-                        Thread.Sleep(500);
-
-                        if (timeEndTrades < DateTime.Now)
+                        DateTime timeEndTrades = DateTime.Now.AddSeconds(10);
+                        while (newSocketTrades.ReadyState != WebSocketState.Open)
                         {
-                            break;
-                        }
-                    }
+                            Thread.Sleep(500);
 
-                    if (newSocketTrades.ReadyState == WebSocketState.Open)
-                    {
-                        _webSocketPublicTrades.Add(newSocketTrades);
-                        webSocketPublicTrades = newSocketTrades;
+                            if (timeEndTrades < DateTime.Now)
+                            {
+                                break;
+                            }
+                        }
+
+                        if (newSocketTrades.ReadyState == WebSocketState.Open)
+                        {
+                            _webSocketPublicTrades.Add(newSocketTrades);
+                            webSocketPublicTrades = newSocketTrades;
+                        }
                     }
                 }
 
@@ -2007,7 +2036,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                         else
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                             SendLogMessage($"WebSocket authentication error: Invalid public or secret key: {authResponse.Msg}", LogMessageType.Error);
                         }
                     }
@@ -2359,7 +2388,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
 
                 if (root == null && root.Count < 2)
                 {
-                    SendLogMessage("UpdateTrade> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateTrade> Root json empty or too short", LogMessageType.Error);
                     return;
                 }
 
@@ -2369,7 +2398,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
 
                 if (tradeData == null && tradeData.Count < 4)
                 {
-                    SendLogMessage("UpdateTrade> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateTrade> Trade payload json empty or too short", LogMessageType.Error);
                     return;
                 }
 
@@ -2419,7 +2448,7 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
 
                 if (tradeData == null)
                 {
-                    SendLogMessage("UpdateMyTrade> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateMyTrade> Trade payload json is null", LogMessageType.Error);
                     return;
                 }
 
@@ -2465,17 +2494,17 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
             {
                 List<object> rootArray = JsonConvert.DeserializeObject<List<object>>(message);
 
-                if (rootArray == null)
+                if (rootArray == null || rootArray.Count < 3)
                 {
-                    SendLogMessage("UpdateOrder> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateOrder> Root json is null", LogMessageType.Error);
                     return;
                 }
 
                 List<object> orderDataList = JsonConvert.DeserializeObject<List<object>>(rootArray[2].ToString());
 
-                if (orderDataList == null)
+                if (orderDataList == null || orderDataList.Count < 17)
                 {
-                    SendLogMessage("UpdateOrder> Received empty json", LogMessageType.Error);
+                    SendLogMessage("UpdateOrder> Order payload json is null", LogMessageType.Error);
                     return;
                 }
 
@@ -3239,6 +3268,15 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                 request.AddHeader("accept", "application/json");
                 IRestResponse response = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePublicQuery error. Url: " + _baseUrl + path + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 return response;
             }
             catch (Exception ex)
@@ -3270,6 +3308,15 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
                 }
 
                 IRestResponse response = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePrivateQuery error. Url: " + _baseUrl + path + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 return response;
             }
@@ -3304,7 +3351,28 @@ namespace OsEngine.Market.Servers.Bitfinex.BitfinexFutures
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "BitfinexFutures";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
 
         }
 

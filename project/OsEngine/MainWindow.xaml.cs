@@ -59,12 +59,16 @@ namespace OsEngine
 
         public MainWindow()
         {
-            Process ps = Process.GetCurrentProcess();
-            ps.PriorityClass = ProcessPriorityClass.RealTime;
-
             InitializeComponent();
+
+            Logging.StartupCrashGuard.Detach();
+
+            // BUG-0544: метка штатного выхода — отсутствие метки при смерти процесса = Kill/смерть
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => { try { Logging.StartupCrashGuard.LogStartup("ProcessExit: normal shutdown"); } catch { } };
+
             AppDomain.CurrentDomain.UnhandledException += CurrentDomain_UnhandledException;
             TaskScheduler.UnobservedTaskException += TaskScheduler_UnobservedTaskException;
+            System.Windows.Forms.Application.ThreadException += WinForms_ThreadException; // BUG-0202, см. хендлер
             Application.Current.DispatcherUnhandledException += App_DispatcherUnhandledException;
 
             this.Closing += MainWindow_Closing;
@@ -80,33 +84,33 @@ namespace OsEngine
                 if (winVersion < 6)
                 {
                     MessageBox.Show(OsLocalization.MainWindow.Message1);
-                    AbortStartup();
+                    AbortStartup(1);
                     return;
                 }
                 if (!CheckDotNetVersion())
                 {
-                    AbortStartup();
+                    AbortStartup(2);
                     return;
                 }
 
                 if (!CheckWorkWithDirectory())
                 {
                     MessageBox.Show(OsLocalization.MainWindow.Message2);
-                    AbortStartup();
+                    AbortStartup(3);
                     return;
                 }
 
                 if (!CheckOutSomeLibrariesNearby())
                 {
                     MessageBox.Show(OsLocalization.MainWindow.Message6);
-                    AbortStartup();
+                    AbortStartup(4);
                     return;
                 }
 
                 if (!CheckAlreadyWorkEngine())
                 {
                     MessageBox.Show(OsLocalization.MainWindow.Message7);
-                    AbortStartup();
+                    AbortStartup(5);
                     return;
                 }
 
@@ -114,7 +118,7 @@ namespace OsEngine
             catch (Exception)
             {
                 MessageBox.Show(OsLocalization.MainWindow.Message3);
-                AbortStartup();
+                AbortStartup(6);
                 return;
             }
 
@@ -123,12 +127,26 @@ namespace OsEngine
                 DebuggerIsWork = true;
             }
 
+            // A dead network share behind Engine must not hang the UI thread at start
+            Task.Run(() =>
+            {
+                try
+                {
+                    OsEngine.Market.Servers.AServer.SweepOrphanedParamTempFiles(@"Engine");
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(error.ToString(), OsEngine.Logging.LogMessageType.Error);
+                }
+            });
+
             AlertMessageManager.TextBoxFromStaThread = new TextBox();
 
             ProccesIsWorked = true;
             _window = this;
 
             ServerMaster.Activate();
+            TrySetRealTimePriority();
             SystemUsageAnalyzeMaster.Activate();
 
             Thread.CurrentThread.CurrentCulture = OsLocalization.CurCulture;
@@ -183,26 +201,101 @@ namespace OsEngine
             StartButtonBlinkAnimation();
         }
 
+        // PriorityClass=RealTime без try/catch ронял запуск через XamlParseException (ACCESS_DENIED
+        // в ограниченных средах). Ставится после ServerMaster.Activate(): к этой точке лог жив.
+        private void TrySetRealTimePriority()
+        {
+            try
+            {
+                Process ps = Process.GetCurrentProcess();
+                TryApplyPriorityChain(
+                    p => ps.PriorityClass = p,
+                    () => ps.PriorityClass,
+                    ServerMaster.SendNewLogMessage,
+                    out _);
+            }
+            catch (Exception)
+            {
+                // страховка: сбой установки приоритета не должен рождать краш
+            }
+        }
+
+        // Pure-цепочка с инъектируемыми делегатами (unit-тестируемость): RealTime → High → AboveNormal,
+        // Normal не пробуем — при отказе процесс остаётся в запущенном классе. lastError при успехе
+        // не обнулять: System-текст деградации требует причину.
+        internal static bool TryApplyPriorityChain(
+            Action<ProcessPriorityClass> setPriority,
+            Func<ProcessPriorityClass> getPriority,
+            Action<string, Logging.LogMessageType> log,
+            out Exception lastError)
+        {
+            ProcessPriorityClass[] chain =
+            {
+                ProcessPriorityClass.RealTime,
+                ProcessPriorityClass.High,
+                ProcessPriorityClass.AboveNormal
+            };
+            lastError = null;
+            ProcessPriorityClass? applied = null;
+            for (int i = 0; i < chain.Length; i++)
+            {
+                try
+                {
+                    setPriority(chain[i]);
+                    applied = chain[i];
+                    break;
+                }
+                catch (Exception e)
+                {
+                    lastError = e;
+                }
+            }
+            if (applied == ProcessPriorityClass.RealTime)
+            {
+                return true; // штатный путь — тихо
+            }
+            if (applied != null)
+            {
+                log("Process priority degraded to " + applied + ". " + lastError, Logging.LogMessageType.System);
+                return true;
+            }
+            string actual = "unknown";
+            try { actual = getPriority().ToString(); }
+            catch (Exception) { }
+            log("Process priority could not be set, running as launched (" + actual + "). " + lastError, Logging.LogMessageType.Error);
+            return false;
+        }
+
         private int _shutdownRequested;
         private int _shutdownCompleted;
+        private int _mcpShutdownFinalized;
         private bool _applicationShutdownRequested;
 
         private void MainWindow_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            if (_applicationShutdownRequested || Dispatcher.HasShutdownStarted)
-            { // завершение инициировано извне (Application.Shutdown) — окна не показываем
-                TerminateNow();
-                return;
-            }
+            try
+            {
+                _aiAdTimer?.Stop();
 
-            if (_shutdownRequested != 0)
-            { // повторный Closing во время уже идущего завершения
-                e.Cancel = true;
-                return;
-            }
+                if (_applicationShutdownRequested || Dispatcher.HasShutdownStarted)
+                { // завершение инициировано извне (Application.Shutdown) — окна не показываем
+                    TerminateNow("closing");
+                    return;
+                }
 
-            e.Cancel = true; // завершаемся сами по сторожу (немодально, с досохранением)
-            BeginGracefulShutdown(false);
+                if (_shutdownRequested != 0)
+                { // повторный Closing во время уже идущего завершения
+                    e.Cancel = true;
+                    return;
+                }
+
+                e.Cancel = true; // завершаемся сами по сторожу (немодально, с досохранением)
+                BeginGracefulShutdown(false);
+            }
+            catch (Exception ex)
+            {
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
+            }
         }
 
         /// <summary>Приложение уже завершается извне — MainWindow_Closing не должен показывать окна. UI-поток.</summary>
@@ -217,23 +310,50 @@ namespace OsEngine
             _applicationShutdownRequested = true;
         }
 
-        /// <summary>Немедленное завершение: из любого потока, без WPF-операций, Kill не ждёт UI-диспетчер.</summary>
-        private void TerminateNow()
+        /// <summary>
+        /// Программный грациозный выход. Заменил Application.Shutdown() в путях обновления:
+        /// Shutdown асинхронно перечисляет окна и кидает VerifyNotClosing, если окно уже в Closing.
+        /// Идемпотенен через сторож BeginGracefulShutdown; programmatic=true гасит модные подтверждения закрытия.
+        /// </summary>
+        public void RequestProgrammaticShutdown()
         {
+            try
+            {
+                if (!Dispatcher.CheckAccess())
+                {
+                    Dispatcher.Invoke(() => RequestProgrammaticShutdown());
+                    return;
+                }
+
+                _applicationShutdownRequested = true;
+                BeginGracefulShutdown(true);
+            }
+            catch (Exception ex)
+            {
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
+            }
+        }
+
+        /// <summary>Завершение уже инициировано любым путём. Зонд для вызывающих до spawn/Show-операций UI-потока.</summary>
+        public bool ShutdownInProgress => Interlocked.CompareExchange(ref _shutdownRequested, 0, 0) != 0;
+
+        /// <summary>Немедленное завершение: из любого потока, без WPF-операций, Kill не ждёт UI-диспетчер.</summary>
+        private void TerminateNow(string caller)
+        {
+            // BUG-0544: след ДО reentry-guard — повторный вход тоже виден; Kill иначе неотличим от внешнего TerminateProcess
+            try { Logging.StartupCrashGuard.LogStartup("TerminateNow caller=" + caller); } catch { }
+
             if (Interlocked.CompareExchange(ref _shutdownRequested, 1, 0) != 0)
             {
                 return;
             }
 
-            // ссылку захватываем ДО StopMcpHost (он обнуляет _mcpMaster), уведомление — best-effort, не блокирует Kill
-            McpMaster mcp = _mcpMaster;
-
             try { ProccesIsWorked = false; } catch { }
             try { GlobalGUILayout.IsClosed = true; } catch { }
 
-            try { Task.Run(() => { try { mcp?.SendTerminalStopped("shutting_down"); } catch { } }); } catch { }
-
-            try { StopMcpHost(); } catch { }
+            // reboot and terminal_launch free the port instantly; kill and closing wait for a bounded send
+            int sendBudgetMs = (caller == "terminal_kill" || caller == "closing") ? 1500 : 0;
+            try { StopMcpForShutdown(sendBudgetMs); } catch { }
             try { Process.GetCurrentProcess().Kill(); } catch { }
         }
 
@@ -253,6 +373,9 @@ namespace OsEngine
                     return;
                 }
 
+                // S-01: штатный graceful завершается watchdog-Kill, ProcessExit на нём не горит — след на входе, чтобы отличать его от внешнего kill
+                try { Logging.StartupCrashGuard.LogStartup("BeginGracefulShutdown programmatic=" + programmatic); } catch { }
+
                 if (programmatic)
                 {
                     _isProgrammaticClose = true;
@@ -264,13 +387,20 @@ namespace OsEngine
                     try { await Task.Delay(12000).ConfigureAwait(false); } catch { }
                     if (Interlocked.Exchange(ref _shutdownCompleted, 1) == 0)
                     {
+                        // finalizer before Kill: after the kill nothing can run
+                        try { StopMcpForShutdown(1500); } catch { }
                         try { Process.GetCurrentProcess().Kill(); } catch { }
                     }
                 });
 
                 ProccesIsWorked = false;
-                _mcpMaster?.SendTerminalStopped("shutting_down");
-                StopMcpHost();
+
+                // отключаем все коннекторы до остановки MCP: иначе gRPC-стримы (TInvest и др.)
+                // остаются живыми после завершения и «глючат» токен на сервере биржи
+                try { ServerMaster.AbortAll(); }
+                catch (Exception ex) { ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error); }
+
+                // MCP is finalized at the Kill sites: teardown and the await window must keep answering commands
                 GlobalGUILayout.IsClosed = true;
 
                 try { _activeModeWindow?.Close(); } catch (Exception ex) { ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error); }
@@ -288,8 +418,10 @@ namespace OsEngine
         }
 
         /// <summary>Явный выход при неудачной инициализации (OnExplicitShutdown не завершит процесс по последнему окну).</summary>
-        private void AbortStartup()
+        private void AbortStartup(int point)
         {
+            // BUG-0544: 1=OS<6, 2=.NET, 3=каталог, 4=библиотеки, 5=уже_работает, 6=catch конструктора
+            try { Logging.StartupCrashGuard.LogStartup("AbortStartup point=" + point); } catch { }
             try { Process.GetCurrentProcess().Kill(); } catch { }
         }
 
@@ -333,18 +465,19 @@ namespace OsEngine
 
             ButtonTesterLight.Content = OsLocalization.MainWindow.OsTesterLiteName;
             ButtonRobotLight.Content = OsLocalization.MainWindow.OsBotStationLiteName;
+            ButtonCapitalAllocation.Content = OsLocalization.MainWindow.OsCapitalAllocationName;
 
             ChangeButtonCommits();
 
             if (OsLocalization.CurLocalization == OsLocalization.OsLocalType.Ru)
             {
                 VideoGrid.Visibility = Visibility.Visible;
-                this.Height = 430;
+                this.Height = 460;
                 GifT.Play();
             }
             else
             {
-                this.Height = 315;
+                this.Height = 345;
                 VideoGrid.Visibility = Visibility.Collapsed;
             }
         }
@@ -353,8 +486,14 @@ namespace OsEngine
         {
             if (e.ExceptionObject is OutOfMemoryException)
             { // фатальное исключение: не строим отчёт, лог и UI-диалог под OOM
+                try { Logging.StartupCrashGuard.LogStartup("AppDomain THREAD OOM (not reported)."); } catch { }
                 return;
             }
+
+            Logging.StartupCrashGuard.LogStartup("THREAD unhandled exception: " + e.ExceptionObject);
+
+            string sig = Logging.CrashReportThrottle.Signature(e.ExceptionObject as Exception, "THREAD");
+            if (PrimeSettingsMaster.ReportCriticalErrors != false && !Logging.CrashReportThrottle.Shared.ShouldReport(sig)) return;
 
             string message = OsLocalization.MainWindow.Message5 + " THREAD " + e.ExceptionObject;
 
@@ -362,18 +501,55 @@ namespace OsEngine
 
             message = System.Reflection.Assembly.GetExecutingAssembly() + "\n" + message;
 
-            _messageToCrashServer = "Crash% " + message;
             Thread worker = new Thread(SendMessageInCrashServer);
-            worker.Start();
+            worker.Start("Crash% " + message);
+
+            ServerMaster.SendNewLogMessage(message, Logging.LogMessageType.Error);
 
             if (PrimeSettingsMaster.RebootTradeUiLight == true &&
                 RobotUiLite.IsRobotUiLightStart)
             {
                 Reboot(message);
             }
-            else
+        }
+
+        // ThreadExceptionEventArgs lives in System.Threading; System.Windows.Forms has no such type on net10.
+        void WinForms_ThreadException(object sender, System.Threading.ThreadExceptionEventArgs e)
+        {
+            try
             {
-                MessageBox.Show(message);
+                Exception ex = e.Exception;
+                if (ex is OutOfMemoryException)
+                { // фатальное: Crash%-отчёт не строим, след по образцу записей гварда в CrashStart.log, затем
+                  // мгновенная смерть: Kill — дом-примитив (:339/:369/:401); Exit не используем — он гоняет
+                  // финализаторы/ProcessExit (риск зависания под OOM), а его бросок CatchException проглотил бы (зомби)
+                    Logging.StartupCrashGuard.LogStartup("WinForms THREAD OOM (not reported), exiting.");
+                    try { Process.GetCurrentProcess().Kill(); } catch { }
+                    return;
+                }
+                if (ex != null && ex.ToString().Contains("(995)"))
+                { // игнорируем прерывания потока за делом по кансел токену
+                    return;
+                }
+                string sig = Logging.CrashReportThrottle.Signature(ex, "WINFORMS");
+                if (PrimeSettingsMaster.ReportCriticalErrors != false && !Logging.CrashReportThrottle.Shared.ShouldReport(sig)) return;
+                string error = ex.ToString();
+                if (error.Length > 32768)
+                { // хардканим канал: гигантская строка рвёт отчёт (и сам дефолтный диалог до фикса)
+                    int dropped = error.Length - 32768;
+                    error = error.Substring(0, 32768) + " ...[TRUNCATED " + dropped + " chars]";
+                }
+                string message = OsLocalization.MainWindow.Message5 + " WinForms THREAD " + error;
+                message = _startProgram + "  " + message;
+                message = System.Reflection.Assembly.GetExecutingAssembly() + "\n" + message;
+                Thread worker = new Thread(SendMessageInCrashServer);
+                worker.Start("Crash% " + message);
+                ServerMaster.SendNewLogMessage(message, Logging.LogMessageType.Error);
+                return; // политика «продолжить»: дефолтного диалога Continue/Quit больше нет
+            }
+            catch (Exception error2)
+            { // хендлер не бросает никогда: фолбэк на файловый лог, реентранса в диалог нет
+                Logging.StartupCrashGuard.LogStartup("WinForms ThreadException report failed. " + error2);
             }
         }
 
@@ -392,24 +568,24 @@ namespace OsEngine
                 return;
             }
 
+            string sig = Logging.CrashReportThrottle.Signature(e.Exception, "TASK");
+            if (PrimeSettingsMaster.ReportCriticalErrors != false && !Logging.CrashReportThrottle.Shared.ShouldReport(sig)) return;
+
             string message = OsLocalization.MainWindow.Message5 + " TASK " + e.Exception.ToString();
 
             message = _startProgram + "  " + message;
 
             message = System.Reflection.Assembly.GetExecutingAssembly() + "\n" + message;
 
-            _messageToCrashServer = "Crash% " + message;
             Thread worker = new Thread(SendMessageInCrashServer);
-            worker.Start();
+            worker.Start("Crash% " + message);
+
+            ServerMaster.SendNewLogMessage(message, Logging.LogMessageType.Error);
 
             if (PrimeSettingsMaster.RebootTradeUiLight == true &&
                 RobotUiLite.IsRobotUiLightStart)
             {
                 Reboot(message);
-            }
-            else
-            {
-                MessageBox.Show(message);
             }
         }
 
@@ -417,9 +593,19 @@ namespace OsEngine
         {
             try
             {
+                // HasShutdownStarted одного недостаточен: при броске из DoShutdown он всё ещё false (замерено), сторож начала завершения в условии тоже.
+                if (Dispatcher.HasShutdownStarted || ShutdownInProgress)
+                { // завершение уже идёт: Crash%-отчёт и Reboot не нужны; Handled обязателен —
+                  // иначе WPF перебросит исключение в живой диспетчер уже начатого завершения
+                    e.Handled = true;
+                    ServerMaster.SendNewLogMessage(_startProgram + " Shutdown-phase exception suppressed: " + e.Exception?.Message, Logging.LogMessageType.System);
+                    return;
+                }
+
                 if (e.Exception is OutOfMemoryException)
                 { // фатальное исключение: не строим отчёт, лог и UI-диалог (под OOM это само по себе
                   // рискованно), не выставляем e.Handled и даём процессу завершиться штатным крашем
+                    try { Logging.StartupCrashGuard.LogStartup("Dispatcher UI OOM (not reported)."); } catch { }
                     return;
                 }
 
@@ -430,9 +616,20 @@ namespace OsEngine
                     return;
                 }
 
+                if (IsDispatcherSuspendedInterop(e.Exception))
+                { // транзиент WPF/WinForms interop: сообщение пришло в оконный колбэк при приостановленной
+                  // обработке Dispatcher; сообщение теряется, WPF работает дальше. Поглощаем без Crash%-отчёта и Reboot
+                    e.Handled = true;
+                    ServerMaster.SendNewLogMessage(_startProgram + " Dispatcher suspended transient suppressed (BUG-0050): " + e.Exception.Message, Logging.LogMessageType.System);
+                    return;
+                }
+
                 // исключение не фатальное: помечаем обработанным сразу, до отчёта и диалога,
                 // чтобы ошибка внутри отчёта/Reboot/MessageBox не привела к повторному крашу
                 e.Handled = true;
+
+                string sig = Logging.CrashReportThrottle.Signature(e.Exception, "UI");
+                if (PrimeSettingsMaster.ReportCriticalErrors != false && !Logging.CrashReportThrottle.Shared.ShouldReport(sig)) return;
 
                 string message = OsLocalization.MainWindow.Message5 + " UI " + e.Exception;
 
@@ -440,9 +637,8 @@ namespace OsEngine
 
                 message = System.Reflection.Assembly.GetExecutingAssembly() + "\n" + message;
 
-                _messageToCrashServer = "Crash% " + message;
                 Thread worker = new Thread(SendMessageInCrashServer);
-                worker.Start();
+                worker.Start("Crash% " + message);
 
                 ServerMaster.SendNewLogMessage(message, Logging.LogMessageType.Error);
 
@@ -451,15 +647,32 @@ namespace OsEngine
                 {
                     Reboot(message);
                 }
-                else
-                {
-                    MessageBox.Show(message);
-                }
             }
             catch
             {
                 // ошибка в самом обработчике: не зацикливаемся, пусть процесс завершится штатно
             }
+        }
+
+        // Подавляем ровно benign-транзиент DispatcherProcessingDisabledButStillPumping из WindowsBase:
+        // EN «Dispatcher processing has been suspended, but messages are still being processed» (RU-локализация — текст репорта).
+        // Конъюнкция трёх групп ключей; третья («still being processed»/«по-прежнему») намеренно не пускает сюда
+        // соседний ресурс DispatcherProcessingDisabled («Cannot perform this operation while dispatcher processing
+        // is suspended» — запрещённая операция поверх DisableProcessing, возможен реальный дефект кода):
+        // он остаётся на обычном пути отчёта. Локализацию текста учитываем парами ключей, полным текстом не зависим.
+        private static bool IsDispatcherSuspendedInterop(Exception ex)
+        {
+            if (!(ex is InvalidOperationException) || string.IsNullOrEmpty(ex.Message))
+            {
+                return false;
+            }
+
+            return (ex.Message.IndexOf("suspended", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ex.Message.IndexOf("приостановлена", StringComparison.OrdinalIgnoreCase) >= 0)
+                && (ex.Message.IndexOf("Dispatcher", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ex.Message.IndexOf("диспетчер", StringComparison.OrdinalIgnoreCase) >= 0)
+                && (ex.Message.IndexOf("still being processed", StringComparison.OrdinalIgnoreCase) >= 0
+                    || ex.Message.IndexOf("по-прежнему", StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
         #region MCP Host
@@ -520,6 +733,13 @@ namespace OsEngine
         {
             try
             {
+                // restart must not re-bind the port between the finalizer and the kill
+                if (ShutdownInProgress)
+                {
+                    ServerMaster.SendNewLogMessage("MCP host restart rejected: shutdown in progress", Logging.LogMessageType.Warning);
+                    return;
+                }
+
                 StopMcpHost();
                 StartMcpHost();
             }
@@ -533,6 +753,12 @@ namespace OsEngine
         {
             try
             {
+                if (ShutdownInProgress)
+                {
+                    ServerMaster.SendNewLogMessage("terminal_launch rejected: shutdown in progress", Logging.LogMessageType.Warning);
+                    return;
+                }
+
                 StopMcpHost();
 
                 string arguments = GetLaunchArguments(mode);
@@ -574,7 +800,7 @@ namespace OsEngine
 
                 // новый процесс уже стартовал; старый завершается немедленно (Immediate).
                 // Вне обработки отказа Start, чтобы не «воскрешать» MCP при уже начатом завершении.
-                TerminateNow();
+                TerminateNow("terminal_launch");
             }
             catch (Exception ex)
             {
@@ -600,6 +826,8 @@ namespace OsEngine
                     return "-optimizer";
                 case "converter":
                     return "-converter";
+                case "allocation":
+                    return "-allocation";
                 default:
                     return string.Empty;
             }
@@ -609,6 +837,12 @@ namespace OsEngine
         {
             try
             {
+                if (ShutdownInProgress)
+                {
+                    ServerMaster.SendNewLogMessage("terminal_stop rejected: shutdown in progress", Logging.LogMessageType.Warning);
+                    return;
+                }
+
                 if (Dispatcher.CheckAccess())
                 {
                     StopTerminalProgramInternal();
@@ -635,7 +869,7 @@ namespace OsEngine
             try
             {
                 // контракт terminal_kill — немедленное убийство без grace
-                TerminateNow();
+                TerminateNow("terminal_kill");
             }
             catch (Exception ex)
             {
@@ -647,6 +881,12 @@ namespace OsEngine
         {
             try
             {
+                if (ShutdownInProgress)
+                {
+                    ServerMaster.SendNewLogMessage("terminal_open_mode rejected: shutdown in progress", Logging.LogMessageType.Warning);
+                    return;
+                }
+
                 if (Dispatcher.CheckAccess())
                 {
                     OpenMode(mode);
@@ -695,6 +935,9 @@ namespace OsEngine
                     case "converter":
                         ButtonConverter_Click(null, null);
                         break;
+                    case "allocation":
+                        ButtonCapitalAllocation_Click(null, null);
+                        break;
                     default:
                         ServerMaster.SendNewLogMessage($"Unknown mode for terminal_open_mode: {mode}", Logging.LogMessageType.Error);
                         break;
@@ -717,6 +960,34 @@ namespace OsEngine
             {
                 ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
             }
+        }
+
+        private void StopMcpForShutdown(int sendBudgetMs)
+        {
+            if (Interlocked.CompareExchange(ref _mcpShutdownFinalized, 1, 0) != 0)
+            {
+                return;
+            }
+
+            McpMaster mcp = _mcpMaster;
+
+            if (sendBudgetMs > 0 && mcp != null)
+            {
+                try
+                {
+                    Task send = Task.Run(() => mcp.SendTerminalStopped("shutting_down"));
+                    if (!send.Wait(sendBudgetMs))
+                    {
+                        ServerMaster.SendNewLogMessage("Shutdown: terminal.stopped send exceeded budget " + sendBudgetMs + " ms", Logging.LogMessageType.Warning);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ServerMaster.SendNewLogMessage("Shutdown: terminal.stopped send failed: " + ex.Message, Logging.LogMessageType.Warning);
+                }
+            }
+
+            StopMcpHost();
         }
 
         private McpTerminalStatus GetTerminalStatusForMcp()
@@ -798,7 +1069,7 @@ namespace OsEngine
 
             // новый процесс стартует ДО TerminateNow(): старый убивает себя последним
             Process process = new Process();
-            process.StartInfo.FileName = Directory.GetCurrentDirectory() + "\\OsEngine.exe";
+            process.StartInfo.FileName = Path.Combine(EnginePaths.Root, "OsEngine.exe");
             process.StartInfo.Arguments = " -error " + message;
 
             bool started;
@@ -819,7 +1090,7 @@ namespace OsEngine
                 return;
             }
 
-            TerminateNow();
+            TerminateNow("reboot");
         }
 
         #region Block and Unblock interface
@@ -846,6 +1117,7 @@ namespace OsEngine
             ButtonOptimizer.IsEnabled = false;
             ButtonTesterLight.IsEnabled = false;
             ButtonRobotLight.IsEnabled = false;
+            ButtonCapitalAllocation.IsEnabled = false;
             ButtonLocal_Ru.IsEnabled = false;
             ButtonLocal_Eng.IsEnabled = false;
             ButtonNewCommits.IsEnabled = false;
@@ -901,6 +1173,7 @@ namespace OsEngine
             ButtonOptimizer.IsEnabled = true;
             ButtonTesterLight.IsEnabled = true;
             ButtonRobotLight.IsEnabled = true;
+            ButtonCapitalAllocation.IsEnabled = true;
             ButtonLocal_Ru.IsEnabled = true;
             ButtonLocal_Eng.IsEnabled = true;
             ButtonNewCommits.IsEnabled = true;
@@ -995,7 +1268,7 @@ namespace OsEngine
         {
             try
             {
-                string myProgramPath = Directory.GetCurrentDirectory() + "\\OsEngine.exe";
+                string myProgramPath = Path.Combine(EnginePaths.Root, "OsEngine.exe");
                 int myId = Process.GetCurrentProcess().Id;
 
                 // После рестарта старый процесс убивается немедленно — ждём его исчезновения (<=3 с).
@@ -1076,7 +1349,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 
@@ -1096,7 +1369,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 
@@ -1116,7 +1389,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 
@@ -1136,7 +1409,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 
@@ -1157,7 +1430,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 
@@ -1176,7 +1449,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 
@@ -1198,7 +1471,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 
@@ -1257,7 +1530,50 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
+            }
+        }
+
+        private void ButtonCapitalAllocation_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                _startProgram = StartProgram.IsOsCapitalAllocation;
+                Hide();
+                _mcpMaster?.SendTerminalModeChanged(_startProgram);
+                OsCapitalAllocation.CapitalAllocationUi ui = new OsCapitalAllocation.CapitalAllocationUi();
+                _activeModeWindow = ui;
+                _mcpMaster?.SetCapitalAllocationMaster(ui.Master);
+                ui.ShowDialog();
+                _activeModeWindow = null;
+                _mcpMaster?.SetCapitalAllocationMaster(null);
+                BeginGracefulShutdown(false);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(error.ToString(), Logging.LogMessageType.Error);
+            }
+        }
+
+        // Enqueue log may drop; LogStartup is the only sync trace that survives process death.
+        // A rethrow from the dialog loses the primary error; under OOM the process must die.
+        private static void ReportModeStartFailure(Exception error)
+        {
+            try { Logging.StartupCrashGuard.LogStartup("Mode start failed. " + error); } catch (Exception) { }
+            try { ServerMaster.SendNewLogMessage("Mode start failed (Error channel). " + error, Logging.LogMessageType.Error); } catch (Exception) { }
+            if (error is OutOfMemoryException)
+            {
+                try { Process.GetCurrentProcess().Kill(); } catch (Exception) { }
+                return;
+            }
+            try { MessageBox.Show(error.ToString()); }
+            catch (Exception dialogError)
+            {
+                try { Logging.StartupCrashGuard.LogStartup("Mode start dialog failed. " + error + " dialog: " + dialogError); } catch (Exception) { }
+                if (dialogError is OutOfMemoryException)
+                {
+                    try { Process.GetCurrentProcess().Kill(); } catch (Exception) { }
+                }
             }
         }
 
@@ -1300,6 +1616,10 @@ namespace OsEngine
                 {
                     ButtonConverter_Click(this, default);
                 }
+                else if (Array.Exists(args, a => a.Equals("-allocation")))
+                {
+                    ButtonCapitalAllocation_Click(this, default);
+                }
                 else if (Array.Exists(args, a => a.Equals("-error")) && PrimeSettingsMaster.RebootTradeUiLight)
                 {
                     CriticalErrorHandler.ErrorInStartUp = true;
@@ -1315,7 +1635,7 @@ namespace OsEngine
                             messageError += args[i];
                         }
 
-                        MessageBox.Show(messageError);
+                        ServerMaster.SendNewLogMessage(messageError, Logging.LogMessageType.Error);
 
                     }).Start();
 
@@ -1365,9 +1685,14 @@ namespace OsEngine
 
         #region Crash server
 
-        string _messageToCrashServer;
+        /// <summary> Crash-server: единые endpoint-константы для зрелого рутина и StartupCrashGuard (C2) </summary>
+        internal const string CrashServerHost = "45.137.152.144";
 
-        private void SendMessageInCrashServer()
+        internal const int CrashServerPort = 11000;
+
+        private const int CrashReportTimeoutMs = 3000;
+
+        private void SendMessageInCrashServer(object messageToCrashServer)
         {
             try
             {
@@ -1376,12 +1701,28 @@ namespace OsEngine
                     return;
                 }
 
-                TcpClient newClient = new TcpClient();
-                newClient.Connect("45.137.152.144", 11000);
-                NetworkStream tcpStream = newClient.GetStream();
-                byte[] sendBytes = Encoding.UTF8.GetBytes(_messageToCrashServer);
-                tcpStream.Write(sendBytes, 0, sendBytes.Length);
-                newClient.Close();
+                // Payload arrives by parameter; a shared field races across concurrent handlers.
+                string payload = messageToCrashServer as string;
+                if (string.IsNullOrWhiteSpace(payload))
+                {
+                    return;
+                }
+
+                using (TcpClient newClient = new TcpClient())
+                {
+                    IAsyncResult connectResult = newClient.BeginConnect(CrashServerHost, CrashServerPort, null, null);
+
+                    if (!connectResult.AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(CrashReportTimeoutMs)))
+                    {
+                        return;
+                    }
+
+                    newClient.EndConnect(connectResult);
+                    newClient.SendTimeout = CrashReportTimeoutMs;
+                    byte[] sendBytes = Encoding.UTF8.GetBytes(payload);
+                    NetworkStream tcpStream = newClient.GetStream();
+                    tcpStream.Write(sendBytes, 0, sendBytes.Length);
+                }
             }
             catch
             {
@@ -1484,16 +1825,60 @@ namespace OsEngine
             }
         }
 
+        private bool _aiVideoIsCurrent = false;
+
+        private System.Windows.Threading.DispatcherTimer _aiAdTimer;
+
         private void GifT_MediaEnded(object sender, RoutedEventArgs e)
         {
-            GifT.Pause(); // останавливаем на последнем кадре
+            try
+            {
+                GifT.Pause(); // останавливаем на последнем кадре
+
+                if (_aiVideoIsCurrent == false)
+                { // после заставки Т-Банк, через паузу, показываем рекламу курса
+                    if (_aiAdTimer == null)
+                    {
+                        _aiAdTimer = new System.Windows.Threading.DispatcherTimer();
+                        _aiAdTimer.Interval = TimeSpan.FromSeconds(2);
+                        _aiAdTimer.Tick += AiAdTimer_Tick;
+                    }
+
+                    _aiAdTimer.Stop();
+                    _aiAdTimer.Start();
+                }
+            }
+            catch (Exception ex)
+            {
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
+            }
+        }
+
+        private void AiAdTimer_Tick(object sender, EventArgs e)
+        {
+            try
+            {
+                _aiAdTimer.Stop();
+
+                _aiVideoIsCurrent = true;
+                GifT.Source = new Uri(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"Images\MainWIndow\ai.mp4"));
+                GifT.Play();
+            }
+            catch (Exception ex)
+            {
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
+            }
         }
 
         private void VideoGrid_MouseDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
         {
             try
             {
-                Process.Start(new ProcessStartInfo("https://www.tbank.ru/invest") { UseShellExecute = true });
+                string url = _aiVideoIsCurrent
+                    ? "https://o-s-a.net/course-ai-robots.html"
+                    : "https://www.tbank.ru/invest";
+
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
             }
             catch
             {
@@ -1503,37 +1888,64 @@ namespace OsEngine
 
         private void ButtonLocal_Click(object sender, RoutedEventArgs e)
         {
-            OsLocalization.OsLocalType newType;
-
-            if (ButtonLocal_Ru.Background is System.Windows.Media.SolidColorBrush ruBrush
-                && ruBrush.Color == Themes.ThemeManager.GetColor("ControlForeground"))
+            try
             {
-                return;
+                OsLocalization.OsLocalType newType;
+
+                if (ButtonLocal_Ru.Background is System.Windows.Media.SolidColorBrush ruBrush
+                    && ruBrush.Color == Themes.ThemeManager.GetColor("ControlForeground"))
+                {
+                    return;
+                }
+
+                if (Enum.TryParse("Ru", out newType))
+                {
+                    OsLocalization.CurLocalization = newType;
+                    Thread.CurrentThread.CurrentCulture = OsLocalization.CurCulture;
+
+                    ButtonLocal_Ru.Background = Themes.ThemeManager.GetBrush("ControlForeground");
+                    ButtonLocal_Eng.Background = Themes.ThemeManager.GetBrush("ControlBackgroundNormal");
+
+                    if (_aiAdTimer != null)
+                    {
+                        _aiAdTimer.Stop();
+                    }
+
+                    _aiVideoIsCurrent = false;
+                    GifT.Source = new Uri(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @"Images\MainWIndow\tbank.mp4"));
+                    GifT.Position = TimeSpan.Zero;
+                    GifT.Play();
+                }
             }
-
-            if (Enum.TryParse("Ru", out newType))
+            catch (Exception ex)
             {
-                OsLocalization.CurLocalization = newType;
-                Thread.CurrentThread.CurrentCulture = OsLocalization.CurCulture;
-
-                ButtonLocal_Ru.Background = Themes.ThemeManager.GetBrush("ControlForeground");
-                ButtonLocal_Eng.Background = Themes.ThemeManager.GetBrush("ControlBackgroundNormal");
-                GifT.Position = TimeSpan.Zero;
-                GifT.Play();
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
             }
         }
 
         private void ButtonLocal_Eng_Click(object sender, RoutedEventArgs e)
         {
-            OsLocalization.OsLocalType newType;
-
-            if (Enum.TryParse("Eng", out newType))
+            try
             {
-                OsLocalization.CurLocalization = newType;
-                Thread.CurrentThread.CurrentCulture = OsLocalization.CurCulture;
+                OsLocalization.OsLocalType newType;
 
-                ButtonLocal_Eng.Background = Themes.ThemeManager.GetBrush("ControlForeground");
-                ButtonLocal_Ru.Background = Themes.ThemeManager.GetBrush("ControlBackgroundNormal");
+                if (Enum.TryParse("Eng", out newType))
+                {
+                    OsLocalization.CurLocalization = newType;
+                    Thread.CurrentThread.CurrentCulture = OsLocalization.CurCulture;
+
+                    if (_aiAdTimer != null)
+                    {
+                        _aiAdTimer.Stop();
+                    }
+
+                    ButtonLocal_Eng.Background = Themes.ThemeManager.GetBrush("ControlForeground");
+                    ButtonLocal_Ru.Background = Themes.ThemeManager.GetBrush("ControlBackgroundNormal");
+                }
+            }
+            catch (Exception ex)
+            {
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
             }
         }
 
@@ -1682,19 +2094,19 @@ namespace OsEngine
 
                 DateTime insideVersionDate = File.GetLastWriteTimeUtc(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "OsEngine.exe"));
 
-                if (!File.Exists(@"Engine\Updater\LastUpdatesInfo.txt")) // модуль запустили первый раз, значит сборка актуальная
+                if (!File.Exists(EnginePaths.Get(@"Updater\LastUpdatesInfo.txt"))) // модуль запустили первый раз, значит сборка актуальная
                 {
-                    Directory.CreateDirectory(@"Engine\Updater");
+                    Directory.CreateDirectory(EnginePaths.Get(@"Updater"));
 
                     Directory.CreateDirectory(@"Engine\Log");
 
                     //записываем дату сборки, далее ориентир будет по ней
-                    File.WriteAllText(@"Engine\Updater\LastUpdatesInfo.txt", insideVersionDate.ToUniversalTime().ToString("O"));
+                    File.WriteAllText(EnginePaths.Get(@"Updater\LastUpdatesInfo.txt"), insideVersionDate.ToUniversalTime().ToString("O"));
                 }
                 else
                 {
                     // взять из файла время последнего обновления
-                    string time = File.ReadAllText(@"Engine\Updater\LastUpdatesInfo.txt");
+                    string time = File.ReadAllText(EnginePaths.Get(@"Updater\LastUpdatesInfo.txt"));
 
                     DateTime parsedDate;
 
@@ -1739,7 +2151,7 @@ namespace OsEngine
                                 {
                                     _updServerResp = firstResponse;
 
-                                    if (!File.Exists(@"Engine\Updater\FilesVersionsTime.txt"))
+                                    if (!File.Exists(EnginePaths.Get(@"Updater\FilesVersionsTime.txt")))
                                     {
                                         WriteFilesVersionsTime(insideVersionDate); // при первом запуске проекта с обновлятором записываем время версии файлов в Debug
                                     }
@@ -1792,12 +2204,12 @@ namespace OsEngine
 
                 }
 
-                File.WriteAllText(@"Engine\Updater\FilesVersionsTime.txt", sb.ToString());
+                File.WriteAllText(EnginePaths.Get(@"Updater\FilesVersionsTime.txt"), sb.ToString());
 
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.ToString());
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
             }
         }
 
@@ -1827,7 +2239,7 @@ namespace OsEngine
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.ToString());
+                ServerMaster.SendNewLogMessage(ex.ToString(), Logging.LogMessageType.Error);
             }
         }
 
@@ -1852,7 +2264,7 @@ namespace OsEngine
             }
             catch (Exception error)
             {
-                MessageBox.Show(error.ToString());
+                ReportModeStartFailure(error);
             }
         }
 

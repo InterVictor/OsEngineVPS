@@ -7,6 +7,7 @@ using OsEngine.Alerts;
 using OsEngine.Charts.CandleChart;
 using OsEngine.Charts.CandleChart.Elements;
 using OsEngine.Entity;
+using OsEngine.IndicatorMarketDepth;
 using OsEngine.Indicators;
 using OsEngine.Language;
 using OsEngine.Logging;
@@ -84,6 +85,8 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                 _chartMaster = new ChartCandleMaster(TabName, StartProgram);
                 _chartMaster.LogMessageEvent += SetNewLogMessage;
+
+                _marketDepthIndicatorsMaster = new MarketDepthIndicatorsMaster(TabName, StartProgram);
 
                 if (_connector.SecurityName != null && _connector.PortfolioName != null && _connector.ServerFullName != null)
                 {
@@ -366,6 +369,64 @@ namespace OsEngine.OsTrader.Panels.Tab
 
         private bool _isDelete;
 
+        // OsEngineCS (2026-12-09): заявки позиций, восстановленных из журнала, при первом обновлении цены после старта
+        // возвращаются эмулятору (его список заявок живёт только в памяти). Один раз за запуск: если эмулятор
+        // включат позже, реальные заявки биржи ему не передаются
+        private bool _emulatorOrdersRestored;
+
+        private void RestoreEmulatorOrders()
+        {
+            try
+            {
+                if (StartProgram != StartProgram.IsOsTrader
+                    || _connector == null
+                    || _connector.EmulatorIsOn == false)
+                {
+                    return;
+                }
+
+                List<Position> positions = PositionsOpenAll;
+
+                if (positions == null || positions.Count == 0)
+                {
+                    return;
+                }
+
+                List<Order> orders = new List<Order>();
+
+                for (int i = 0; i < positions.Count; i++)
+                {
+                    Position pos = positions[i];
+
+                    if (pos == null)
+                    {
+                        continue;
+                    }
+
+                    if (pos.OpenOrders != null)
+                    {
+                        orders.AddRange(pos.OpenOrders);
+                    }
+
+                    if (pos.CloseOrders != null)
+                    {
+                        orders.AddRange(pos.CloseOrders);
+                    }
+                }
+
+                int count = _connector.EmulatorRestoreOrders(orders);
+
+                if (count > 0)
+                {
+                    SetNewLogMessage("Emulator: restored active orders after restart: " + count, LogMessageType.System);
+                }
+            }
+            catch (Exception error)
+            {
+                SetNewLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
         /// <summary>
         /// Remove tab and all child structures
         /// </summary>
@@ -393,11 +454,15 @@ namespace OsEngine.OsTrader.Panels.Tab
                     _connector.FundingChangedEvent -= _connector_FundingChangedEvent;
                     _connector.NewVolume24hChangedEvent -= _connector_NewVolume24hChangedEvent;
 
-                    if (_connector.TimeFrameBuilder != null)
-                        _connector.TimeFrameBuilder.Delete();
+                    // StopSeries lives inside connector.Delete(). The TFB must die only after it:
+                    // otherwise the async candle starter sitting in PreLoad dereferences a deleted realization (NRE)
+                    TimeFrameBuilder tfb = _connector.TimeFrameBuilder;
 
                     _connector.Delete();
                     _connector.LogMessageEvent -= SetNewLogMessage;
+
+                    if (tfb != null)
+                        tfb.Delete();
 
                     _connector = null;
                 }
@@ -458,6 +523,12 @@ namespace OsEngine.OsTrader.Panels.Tab
                     _marketDepthPainter = null;
                 }
 
+                if (_marketDepthIndicatorsMaster != null)
+                {
+                    _marketDepthIndicatorsMaster.Delete();
+                    _marketDepthIndicatorsMaster = null;
+                }
+
                 if (PositionOpenerToStop != null)
                 {
                     PositionOpenerToStop.Clear();
@@ -471,9 +542,9 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                 if (StartProgram != StartProgram.IsOsOptimizer)
                 {
-                    if (File.Exists(@"Engine\" + TabName + @"SettingsBot.txt"))
+                    if (File.Exists(EnginePaths.Get(TabName + @"SettingsBot.txt")))
                     {
-                        File.Delete(@"Engine\" + TabName + @"SettingsBot.txt");
+                        File.Delete(EnginePaths.Get(TabName + @"SettingsBot.txt"));
                     }
                 }
 
@@ -614,7 +685,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             }
             else if (messageType == LogMessageType.Error)
             {
-                System.Windows.MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, LogMessageType.Error);
             }
         }
 
@@ -678,7 +749,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             var parameterDigits = indicator.ParametersDigit;
 
             if (parametersDigitCount != parameters.Length)
-                MessageBox.Show($"Count of parameters ({parameters.Length}) must be equal to the count of indicator parameters ({parametersDigitCount})");
+                SetNewLogMessage($"Count of parameters ({parameters.Length}) must be equal to the count of indicator parameters ({parametersDigitCount})", LogMessageType.Error);
 
             for (int i = 0; i < parametersDigitCount; i++)
                 parameterDigits[i].Value = parameters[i];
@@ -874,6 +945,31 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// Class drawing a marketDepth
         /// </summary>
         private MarketDepthPainter _marketDepthPainter;
+
+        private MarketDepthIndicatorsMaster _marketDepthIndicatorsMaster;
+
+        /// <summary>
+        /// Мастер стаканных индикаторов (доступ к индикаторам и их значениям из робота).
+        /// </summary>
+        public MarketDepthIndicatorsMaster MarketDepthIndicators
+        {
+            get { return _marketDepthIndicatorsMaster; }
+        }
+
+        /// <summary>
+        /// Creates a market depth indicator of the specified type, adds it to the стакан tab
+        /// and returns it for parameter binding. Mirrors the candle CreateIndicator method.
+        /// </summary>
+        /// <param name="bot">Current bot</param>
+        /// <param name="typeName">Indicator type (e.g. "Spread", "Iceberg"). Must match the indicator class name.</param>
+        /// <param name="canDelete">Whether the user can remove the indicator from the стакан tab.</param>
+        public AMarketDepth CreateMarketDepthIndicator(BotPanel bot, string typeName, bool canDelete)
+        {
+            string baseName = $"{bot.NameStrategyUniq}{typeName}";
+            string indicatorName = GetNextIndicatorName(baseName);
+
+            return MarketDepthIndicators.CreateIndicator(typeName, indicatorName, canDelete);
+        }
 
         /// <summary>
         /// Transaction creation wizard
@@ -1170,6 +1266,32 @@ namespace OsEngine.OsTrader.Panels.Tab
         }
 
         /// <summary>
+        /// Commission for limit (maker) orders, below zero - not set and limit orders use CommissionValue.
+        /// OsEngineCS patch (2026-12-06, FS200); not saved, the robot assigns it at start.
+        /// </summary>
+        public decimal CommissionValueLimit
+        {
+            get
+            {
+                if (_journal == null)
+                {
+                    return -1;
+                }
+
+                return _journal.CommissionValueLimit;
+            }
+            set
+            {
+                if (_journal == null)
+                {
+                    return;
+                }
+
+                _journal.CommissionValueLimit = value;
+            }
+        }
+
+        /// <summary>
         /// All positions are owned by bot. Open, closed and with errors
         /// </summary>
         public List<Position> PositionsAll
@@ -1443,6 +1565,18 @@ namespace OsEngine.OsTrader.Panels.Tab
                 {
                     return 0;
                 }
+
+                if (_connector.BestAsk == 0
+                    || _connector.BestBid == 0)
+                { // нет одной из сторон - цены нет. Отрицательные котировки валидны (спреды/комби FORTS)
+                    return 0;
+                }
+
+                if (_connector.BestBid >= _connector.BestAsk)
+                { // перевёрнутый стакан - середина невалидна (как в MarketDepth.CentrePrice)
+                    return 0;
+                }
+
                 return (decimal)(_connector.BestAsk + _connector.BestBid) / 2;
             }
         }
@@ -2686,6 +2820,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">the opening signal. It will be written to the position as SignalTypeOpen</param>
         public void BuyAtMarketToPosition(Position position, decimal volume, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeOpen = signalType;
             BuyAtMarketToPosition(position, volume);
         }
@@ -3891,6 +4029,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">the opening signal. It will be written to the position as SignalTypeOpen</param>
         public void SellAtMarketToPosition(Position position, decimal volume, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeOpen = signalType;
             SellAtMarketToPosition(position, volume);
         }
@@ -4291,6 +4433,10 @@ namespace OsEngine.OsTrader.Panels.Tab
                 {
                     for (int i = 0; i < positions.Count; i++)
                     {
+                        if (positions[i] == null)
+                        {
+                            continue;
+                        }
                         CloseAtMarket(positions[i], positions[i].OpenVolume, signalType);
                     }
                 }
@@ -4309,6 +4455,11 @@ namespace OsEngine.OsTrader.Panels.Tab
         {
             try
             {
+                if (position == null)
+                {
+                    return;
+                }
+
                 if (_connector.IsConnected == false
                     || _connector.IsReadyToTrade == false)
                 {
@@ -4317,11 +4468,6 @@ namespace OsEngine.OsTrader.Panels.Tab
                 }
 
                 if (volume <= 0 || position.OpenVolume <= 0)
-                {
-                    return;
-                }
-
-                if (position == null)
                 {
                     return;
                 }
@@ -4471,6 +4617,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name. Will be written to position property: SignalTypeClose</param>
         public void CloseAtMarket(Position position, decimal volume, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeClose = signalType;
             CloseAtMarket(position, volume);
         }
@@ -4518,6 +4668,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name. Will be written to position property: SignalTypeClose</param>
         public void CloseAtLimit(Position position, decimal priceLimit, decimal volume, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeClose = signalType;
             CloseAtLimit(position, priceLimit, volume);
         }
@@ -4599,6 +4753,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtIceberg(Position position, decimal priceLimit, decimal volume, int ordersCount, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeClose = signalType;
             CloseAtIceberg(position, priceLimit, volume, ordersCount);
         }
@@ -4649,6 +4807,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtIcebergMarket(Position position, decimal volume, int ordersCount, int minMillisecondsDistance, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeClose = signalType;
             CloseAtIcebergMarket(position, volume, ordersCount, minMillisecondsDistance);
         }
@@ -4673,6 +4835,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtStop(Position position, decimal priceActivation, decimal priceOrder, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeStop = signalType;
             CloseAtStop(position, priceActivation, priceOrder);
         }
@@ -4854,6 +5020,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtStopMarket(Position position, decimal priceActivation, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeStop = signalType;
             CloseAtStopMarket(position, priceActivation);
         }
@@ -4934,6 +5104,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="priceOrder">order price</param>
         public void CloseAtTrailingStop(Position position, decimal priceActivation, decimal priceOrder)
         {
+            if (position == null)
+            {
+                return;
+            }
             if (position.Direction == Side.Buy &&
                 position.StopOrderRedLine > priceActivation)
             {
@@ -4961,6 +5135,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtTrailingStop(Position position, decimal priceActivation, decimal priceOrder, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeStop = signalType;
             CloseAtTrailingStop(position, priceActivation, priceOrder);
         }
@@ -4972,6 +5150,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="priceActivation">the price of the stop order, after reaching which the order is placed</param>
         public void CloseAtTrailingStopMarket(Position position, decimal priceActivation)
         {
+            if (position == null)
+            {
+                return;
+            }
             if (position.Direction == Side.Buy &&
                 position.StopOrderRedLine > priceActivation)
             {
@@ -5014,6 +5196,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtTrailingStopMarket(Position position, decimal priceActivation, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeStop = signalType;
             CloseAtTrailingStopMarket(position, priceActivation);
         }
@@ -5038,6 +5224,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtProfit(Position position, decimal priceActivation, decimal priceOrder, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeProfit = signalType;
             CloseAtProfit(position, priceActivation, priceOrder);
         }
@@ -5105,6 +5295,10 @@ namespace OsEngine.OsTrader.Panels.Tab
         /// <param name="signalType">close position signal name</param>
         public void CloseAtProfitMarket(Position position, decimal priceActivation, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeProfit = signalType;
             CloseAtProfitMarket(position, priceActivation);
         }
@@ -5165,7 +5359,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                     return;
                 }
 
-                position.SignalTypeStop = signalType;
+                position.SignalTypeProfit = signalType;
                 position.ProfitIsIceberg = true;
                 position.ProfitIcebergOrdersCount = icebergOrdersCount;
                 position.ProfitIcebergMillisecondsDistance = icebergMillisecondsDistance;
@@ -5229,53 +5423,68 @@ namespace OsEngine.OsTrader.Panels.Tab
         }
 
         /// <summary>
+        /// Whether the order is working: registered in the order book with a remaining volume
+        /// (State is Active or Partial). Pending and None are consciously NOT working orders:
+        /// the order is not registered in the book yet. Do not confuse with the "still in the
+        /// system" check in BotManualControl, which counts Pending as well
+        /// </summary>
+        public static bool IsWorkingOrder(Order order)
+        {
+            if (order == null)
+            {
+                return false;
+            }
+
+            return order.State == OrderStateType.Active
+                || order.State == OrderStateType.Partial;
+        }
+
+        /// <summary>
+        /// Cancel every order from the given list that passes the working filter. It is the
+        /// single cancellation point of the position-order-cancel loop; workingFilter decides
+        /// which orders go to cancel. Null list, null filter and null orders are skipped
+        /// </summary>
+        protected virtual void CancelWorkingOrders(List<Order> orders, Func<Order, bool> workingFilter)
+        {
+            if (orders == null || workingFilter == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < orders.Count; i++)
+            {
+                Order order = orders[i];
+
+                if (order == null)
+                {
+                    continue;
+                }
+
+                if (workingFilter(order))
+                {
+                    _connector.OrderCancel(order);
+                }
+            }
+        }
+
+        /// <summary>
         /// Withdraw all orders from the system associated with this transaction
         /// </summary>
         public void CloseAllOrderToPosition(Position position)
         {
+            if (position == null)
+            {
+                return;
+            }
             try
             {
                 position.StopOrderIsActive = false;
                 position.ProfitOrderIsActive = false;
 
 
-                if (position.OpenOrders != null &&
-                   position.OpenOrders.Count > 0)
-                {
-                    for (int i = 0; i < position.OpenOrders.Count; i++)
-                    {
-                        Order order = position.OpenOrders[i];
+                CancelWorkingOrders(position.OpenOrders, IsWorkingOrder);
 
-                        if (order == null)
-                        {
-                            continue;
-                        }
-
-                        if (order.State == OrderStateType.Active)
-                        {
-                            _connector.OrderCancel(position.OpenOrders[i]);
-                        }
-                    }
-                }
-
-
-                if (position.CloseOrders != null)
-                {
-                    for (int i = 0; i < position.CloseOrders.Count; i++)
-                    {
-                        Order closeOrder = position.CloseOrders[i];
-
-                        if (closeOrder == null)
-                        {
-                            continue;
-                        }
-
-                        if (closeOrder.State == OrderStateType.Active)
-                        {
-                            _connector.OrderCancel(closeOrder);
-                        }
-                    }
-                }
+                CancelWorkingOrders(position.CloseOrders, IsWorkingOrder);
             }
             catch (Exception error)
             {
@@ -5289,6 +5498,10 @@ namespace OsEngine.OsTrader.Panels.Tab
 		/// <param name = "signalType" > close position signal name. Will be written to position property: SignalTypeClose</param>
         public void CloseAllOrderToPosition(Position position, string signalType)
         {
+            if (position == null)
+            {
+                return;
+            }
             position.SignalTypeClose = signalType;
             CloseAllOrderToPosition(position);
         }
@@ -5999,6 +6212,10 @@ namespace OsEngine.OsTrader.Panels.Tab
                     continue;
                 }
 
+                // Deliberately broader than the cancel loop below: Pending/None orders are not
+                // in the order book yet, so cancelling them would be premature and the whole
+                // run is a no-op while only such orders are alive. Do not symmetrise the
+                // cancel loop to this state set, see IsWorkingOrder
                 if (order.State == OrderStateType.Active ||
                     order.State == OrderStateType.Pending ||
                     order.State == OrderStateType.None ||
@@ -6014,20 +6231,8 @@ namespace OsEngine.OsTrader.Panels.Tab
                 return;
             }
 
-            for (int i = 0; i < position.CloseOrders.Count; i++)
-            {
-                Order order = position.CloseOrders[i];
-
-                if (order == null)
-                {
-                    continue;
-                }
-
-                if (IsServerStopOrder(order) && order.State == OrderStateType.Active)
-                {
-                    _connector.OrderCancel(order);
-                }
-            }
+            CancelWorkingOrders(position.CloseOrders,
+                order => IsServerStopOrder(order) && IsWorkingOrder(order));
         }
 
         #endregion
@@ -6966,6 +7171,13 @@ namespace OsEngine.OsTrader.Panels.Tab
                             break;
                     }
 
+                    // Коннектор без гарантий по сроку сам отказывает исходному
+                    // значению; молча подменять его на Specified нельзя
+                    if (perm.SilentFallbackToSpecified == false)
+                    {
+                        return selectedType;
+                    }
+
                     // Fallback to Specified if selected type not supported
                     if (perm.SpecifiedIsReady)
                     {
@@ -7078,9 +7290,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                         }
 
                         SetNewLogMessage(
-                            "Close Position at Stop. StopPrice: " +
-                            position.StopOrderRedLine
-                            + " LastMarketPrice: " + lastTrade,
+                            BuildPositionSupportCloseMessage(position, true, position.StopOrderRedLine, lastTrade),
                             LogMessageType.System);
 
                         if (position.StopIsIceberg == true
@@ -7117,9 +7327,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                         }
 
                         SetNewLogMessage(
-                            "Close Position at Stop. StopPrice: " +
-                            position.StopOrderRedLine
-                            + " LastMarketPrice: " + lastTrade,
+                            BuildPositionSupportCloseMessage(position, true, position.StopOrderRedLine, lastTrade),
                             LogMessageType.System);
 
                         if (position.StopIsIceberg == true
@@ -7159,9 +7367,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                         }
 
                         SetNewLogMessage(
-                            "Close Position at Profit. ProfitPrice: " +
-                            position.ProfitOrderRedLine
-                            + " LastMarketPrice: " + lastTrade,
+                            BuildPositionSupportCloseMessage(position, false, position.ProfitOrderRedLine, lastTrade),
                             LogMessageType.System);
 
                         if (position.ProfitIsIceberg == true
@@ -7198,9 +7404,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                         }
 
                         SetNewLogMessage(
-                            "Close Position at Profit. ProfitPrice: " +
-                            position.ProfitOrderRedLine
-                            + " LastMarketPrice: " + lastTrade,
+                            BuildPositionSupportCloseMessage(position, false, position.ProfitOrderRedLine, lastTrade),
                             LogMessageType.System);
 
                         if (position.ProfitIsIceberg == true
@@ -7231,6 +7435,17 @@ namespace OsEngine.OsTrader.Panels.Tab
                 SetNewLogMessage(error.ToString(), LogMessageType.Error);
             }
             return false;
+        }
+
+        /// <summary>
+        /// Position support message for stop or profit activate. Keeps the original message text unchanged,
+        /// adds the "Security: " prefix so a single log line identifies the security
+        /// </summary>
+        private static string BuildPositionSupportCloseMessage(Position position, bool isStop, decimal redLine, decimal lastMarketPrice)
+        {
+            return "Security: " + position.SecurityName + ". " + (isStop
+                ? "Close Position at Stop. StopPrice: " + redLine + " LastMarketPrice: " + lastMarketPrice
+                : "Close Position at Profit. ProfitPrice: " + redLine + " LastMarketPrice: " + lastMarketPrice);
         }
 
         /// <summary>
@@ -7805,6 +8020,11 @@ namespace OsEngine.OsTrader.Panels.Tab
                 _marketDepthPainter.ProcessMarketDepth(marketDepth);
             }
 
+            if (_marketDepthIndicatorsMaster != null)
+            {
+                _marketDepthIndicatorsMaster.Process(marketDepth);
+            }
+
             if (MarketDepthUpdateEvent != null)
             {
                 MarketDepthUpdateEvent(marketDepth);
@@ -8263,6 +8483,11 @@ namespace OsEngine.OsTrader.Panels.Tab
                 return;
             }
 
+            if (_marketDepthIndicatorsMaster != null)
+            {
+                _marketDepthIndicatorsMaster.ProcessTrade(trade);
+            }
+
             if (_journal == null)
             {
                 return;
@@ -8399,10 +8624,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                 return;
             }
 
-            if (MyTradeEvent != null)
-            {
-                MyTradeEvent(trade);
-            }
+            MyTradeEvent?.Invoke(trade);
 
             if (StartProgram == StartProgram.IsOsTrader)
             {
@@ -8477,10 +8699,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                 ManualPositionSupport.ServerTime = time;
             }
 
-            if (ServerTimeChangeEvent != null)
-            {
-                ServerTimeChangeEvent(time);
-            }
+            ServerTimeChangeEvent?.Invoke(time);
         }
 
         /// <summary>
@@ -8603,10 +8822,7 @@ namespace OsEngine.OsTrader.Panels.Tab
                 return;
             }
 
-            if (CancelOrderFailEvent != null)
-            {
-                CancelOrderFailEvent(orderInJournal);
-            }
+            CancelOrderFailEvent?.Invoke(orderInJournal);
         }
 
         /// <summary>
@@ -8617,6 +8833,12 @@ namespace OsEngine.OsTrader.Panels.Tab
             if (_isDelete)
             {
                 return;
+            }
+
+            if (_emulatorOrdersRestored == false)
+            {
+                _emulatorOrdersRestored = true;
+                RestoreEmulatorOrders();
             }
             _journal?.SetNewBidAsk(bid, ask);
             _marketDepthPainter?.ProcessBidAsk(bid, ask);

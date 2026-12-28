@@ -96,6 +96,37 @@ namespace OsEngine.Market.Connectors
         }
 
         /// <summary>
+        /// OsEngineCS (2026-12-09): вернуть на виртуальную биржу заявку, восстановленную из журнала после перезапуска.
+        /// Список заявок эмулятора живёт только в памяти: без этого заявки, выставленные до рестарта (тейки и уровни
+        /// сеток, лимитки входа), числятся активными в позициях, но никогда не исполняются. Номер на бирже и имя
+        /// бумаги (с " TestPaper") сохраняются; исполнение проверяется на следующем обновлении цены
+        /// </summary>
+        public bool RestoreOrder(Order order)
+        {
+            if (order == null
+                || string.IsNullOrEmpty(order.NumberMarket)
+                || order.VolumeExecute != 0)
+            {
+                return false;
+            }
+
+            lock (_executorLocker)
+            {
+                for (int i = 0; i < ordersOnBoard.Count; i++)
+                {
+                    if (ordersOnBoard[i].NumberUser == order.NumberUser)
+                    {
+                        return false;
+                    }
+                }
+
+                ordersOnBoard.Add(order);
+            }
+
+            return true;
+        }
+
+        /// <summary>
         /// change the order price on the virtual exchange
         /// </summary>
         /// <param name="order">an order that will have a new price</param>
@@ -203,7 +234,17 @@ namespace OsEngine.Market.Connectors
 
                 if (OrderChangeEvent != null)
                 {
-                    OrderChangeEvent(order);
+                    try
+                    {
+                        OrderChangeEvent(order);
+                    }
+                    catch (Exception e)
+                    {
+                        // A subscriber error must not drop the rest of the batch
+                        // (the order is already dequeued), BUG-0291
+                        ServerMaster.SendNewLogMessage("Error on OrderChangeEvent in paper mode. NumberUser "
+                            + order.NumberUser + ". " + e.ToString(), Logging.LogMessageType.Error);
+                    }
                 }
             }
 
@@ -231,7 +272,7 @@ namespace OsEngine.Market.Connectors
 
         private List<Order> ordersOnBoard;
 
-        private string _executorLocker = "lockerOrderExecutor";
+        private readonly object _executorLocker = new object();
 
         private bool CheckExecution(bool isFirstTime, Order order)
         {

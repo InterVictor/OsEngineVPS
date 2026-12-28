@@ -68,7 +68,7 @@ namespace OsEngine.Market.Servers.Pionex
             if (string.IsNullOrEmpty(_publicKey) ||
                 string.IsNullOrEmpty(_secretKey))
             {
-                SendLogMessage("Can`t run Bitget Spot connector. No keys",
+                SendLogMessage("Can`t run Pionex Spot connector. No keys",
                     LogMessageType.Error);
                 return;
             }
@@ -86,7 +86,21 @@ namespace OsEngine.Market.Servers.Pionex
                 }
                 else
                 {
-                    SendLogMessage("Connection cannot be open. Pionex Spot. Error request", LogMessageType.Error);
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе нет причины отказа
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    if (string.IsNullOrWhiteSpace(err))
+                    {
+                        // HTTP-отказ: ответ получен, RestSharp 105 при 4xx/5xx не заполняет ErrorMessage
+                        string body = response.Content ?? string.Empty;
+                        if (!string.IsNullOrEmpty(_secretKey)) body = body.Replace(_secretKey, "***");
+                        body = body.Replace("\r", " ").Replace("\n", " ");
+                        if (body.Length > 300) body = body.Substring(0, 300) + "...";
+                        err = $"HTTP {(int)response.StatusCode} ({response.StatusCode}). Body: {body}";
+                    }
+                    SendLogMessage($"Connection cannot be open. Pionex Spot. Error request. Error: {err}. Url: {_baseUrl}{_prefix}common/symbols?symbol=BTC_USDT", LogMessageType.Error);
                     Disconnect();
                 }
             }
@@ -131,7 +145,7 @@ namespace OsEngine.Market.Servers.Pionex
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -232,7 +246,7 @@ namespace OsEngine.Market.Servers.Pionex
                             _securities.Add(newSecurity);
                         }
 
-                        SecurityEvent(_securities);
+                        SecurityEvent?.Invoke(_securities);
                     }
                     else
                     {
@@ -242,7 +256,11 @@ namespace OsEngine.Market.Servers.Pionex
                 }
                 else
                 {
-                    SendLogMessage($"Securities request error. Code: {response.StatusCode} || {response.Content}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Securities request error. Code: {response.StatusCode}-{response.Content}. Error: {err}. Url: {_baseUrl}{_prefix}common/symbols?symbol=BTC_USDT", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -286,6 +304,12 @@ namespace OsEngine.Market.Servers.Pionex
                 }
                 else
                 {
+                    // bug-0663: RestSharp не бросает сетевые сбои — иначе отказ уходит молчаливым return false
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"CandlesOnSecurities error. Code: {response.StatusCode}. Error: {err}. Url: {_baseUrl}{endPoint}", LogMessageType.Error);
                     return false;
                 }
             }
@@ -339,7 +363,7 @@ namespace OsEngine.Market.Servers.Pionex
                             portfolio.SetNewPosition(newPortf);
                         }
 
-                        PortfolioEvent(new List<Portfolio> { portfolio });
+                        PortfolioEvent?.Invoke(new List<Portfolio> { portfolio });
                     }
                     else
                     {
@@ -349,7 +373,13 @@ namespace OsEngine.Market.Servers.Pionex
                 }
                 else
                 {
-                    SendLogMessage($"Portfolio error. {json.StatusCode}", LogMessageType.Error);
+                    // HTTP-отказ: причина в теле ответа (code/message); логируем маскированно, однострочно, с обрезкой
+                    string body = json.Content ?? string.Empty;
+                    if (!string.IsNullOrEmpty(_secretKey)) body = body.Replace(_secretKey, "***");
+                    if (!string.IsNullOrEmpty(_publicKey)) body = body.Replace(_publicKey, "***");
+                    body = body.Replace("\r", " ").Replace("\n", " ");
+                    if (body.Length > 300) body = body.Substring(0, 300) + "...";
+                    SendLogMessage($"Portfolio error. {json.StatusCode}. Body: {body}", LogMessageType.Error);
                 }
             }
             catch (Exception exception)
@@ -470,7 +500,11 @@ namespace OsEngine.Market.Servers.Pionex
                 }
                 else
                 {
-                    SendLogMessage($"Candles request error: {response.StatusCode} || {response.StatusCode}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Candles request error: {response.StatusCode} || {response.Content}. Error: {err}. Url: {_baseUrl}{endPoint}", LogMessageType.Error);
                     return null;
                 }
             }
@@ -659,7 +693,7 @@ namespace OsEngine.Market.Servers.Pionex
             }
         }
 
-        private string _socketActivateLocker = "socketAcvateLocker";
+        private readonly object _socketActivateLocker = new object();
 
         private void CheckSocketsActivate()
         {
@@ -715,7 +749,7 @@ namespace OsEngine.Market.Servers.Pionex
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -890,7 +924,7 @@ namespace OsEngine.Market.Servers.Pionex
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -904,7 +938,7 @@ namespace OsEngine.Market.Servers.Pionex
             try
             {
                 CheckSocketsActivate();
-                SendLogMessage("BitMartSpot WebSocket Private connection open", LogMessageType.System);
+                SendLogMessage("PionexSpot WebSocket Private connection open", LogMessageType.System);
 
                 _webSocketPrivate.SendAsync("{\"op\": \"SUBSCRIBE\", \"topic\": \"BALANCE\"}");
             }
@@ -974,6 +1008,8 @@ namespace OsEngine.Market.Servers.Pionex
                         _webSocketPublic.Add(newSocket);
                         webSocketPublic = newSocket;
                     }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
 
                 if (webSocketPublic != null)
@@ -991,6 +1027,33 @@ namespace OsEngine.Market.Servers.Pionex
             catch (Exception exception)
             {
                 SendLogMessage(exception.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= WebSocketPublicNew_OnOpen;
+                socket.OnClose -= WebSocketPublicNew_OnClose;
+                socket.OnMessage -= WebSocketPublicNew_OnMessage;
+                socket.OnError -= WebSocketPublicNew_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -1247,7 +1310,7 @@ namespace OsEngine.Market.Servers.Pionex
                 trade.Volume = responseTrade.data[0].size.ToDecimal();
                 trade.Side = responseTrade.data[0].side.Equals("BUY") ? Side.Buy : Side.Sell;
 
-                NewTradesEvent(trade);
+                NewTradesEvent?.Invoke(trade);
             }
             catch (Exception ex)
             {
@@ -1299,7 +1362,7 @@ namespace OsEngine.Market.Servers.Pionex
                     return;
                 }
 
-                MarketDepthEvent(marketDepth);
+                MarketDepthEvent?.Invoke(marketDepth);
             }
             catch (Exception ex)
             {
@@ -1328,7 +1391,7 @@ namespace OsEngine.Market.Servers.Pionex
                     portfolio.SetNewPosition(newPortf);
                 }
 
-                PortfolioEvent(new List<Portfolio> { portfolio });
+                PortfolioEvent?.Invoke(new List<Portfolio> { portfolio });
             }
             catch (Exception ex)
             {
@@ -1373,7 +1436,7 @@ namespace OsEngine.Market.Servers.Pionex
                     newTrade.Volume = item.size.ToDecimal();
                 }
 
-                MyTradeEvent(newTrade);
+                MyTradeEvent?.Invoke(newTrade);
             }
             catch (Exception ex)
             {
@@ -1434,7 +1497,7 @@ namespace OsEngine.Market.Servers.Pionex
                 newOrder.ServerType = ServerType.PionexSpot;
                 newOrder.PortfolioNumber = "PionexSpotPortfolio";
 
-                MyOrderEvent(newOrder);
+                MyOrderEvent?.Invoke(newOrder);
             }
             catch (Exception ex)
             {
@@ -1547,10 +1610,7 @@ namespace OsEngine.Market.Servers.Pionex
         {
             order.State = OrderStateType.Fail;
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(order);
-            }
+            MyOrderEvent?.Invoke(order);
         }
 
         public void CancelAllOrdersToSecurity(Security security)
@@ -1677,10 +1737,7 @@ namespace OsEngine.Market.Servers.Pionex
 
             for (int i = 0; i < ordersOnBoard.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(ordersOnBoard[i]);
-                }
+                MyOrderEvent?.Invoke(ordersOnBoard[i]);
             }
         }
 
@@ -1916,7 +1973,7 @@ namespace OsEngine.Market.Servers.Pionex
                                 newTrade.Volume = item.size.ToDecimal();
                             }
 
-                            MyTradeEvent(newTrade);
+                            MyTradeEvent?.Invoke(newTrade);
                         }
                     }
                     else
@@ -2088,7 +2145,18 @@ namespace OsEngine.Market.Servers.Pionex
                     request.AddParameter("application/json", body, ParameterType.RequestBody);
                 }
 
-                return client.Execute(request);
+                IRestResponse response = client.Execute(request);
+
+                // bug-0663: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; коллеры читают json.Content вслепую
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("CreatePrivateRequest error. Url: " + _baseUrl + _prefix + pathUrl + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
+                return response;
             }
             catch (Exception ex)
             {
@@ -2105,7 +2173,28 @@ namespace OsEngine.Market.Servers.Pionex
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Pionex";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

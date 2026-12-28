@@ -18,7 +18,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using TradeResponse = OsEngine.Market.Servers.Binance.Spot.BinanceSpotEntity.TradeResponse;
 
@@ -77,10 +79,26 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
         public void Connect(WebProxy proxy = null)
         {
+            _disposed = false;
+            _timeSynced = false;
+            _clockDriftWarned = false;
+            _syncRetryAfterTickMs = 0;
+
+            // Migration state is re-evaluated per connection: the first listenToken call or logon outcome decides the path again
+            _marginUdsMigrated = false;
+            _marginMigratedWarned = false;
+
             _myProxy = proxy;
 
             ApiKey = ((ServerParameterString)ServerParameters[0]).Value;
             SecretKey = ((ServerParameterPassword)ServerParameters[1]).Value;
+
+            // Broken Ed25519 key material is a config error. Fail before any exchange traffic
+            if (DetectSecretKind(SecretKey) == 2 && !TryImportEd25519Secret(SecretKey))
+            {
+                SendLogMessage("Can`t run Binance Spot connector. Ed25519 key cannot be imported. Paste the secret exactly as Binance issues it (base64 PKCS#8 or PEM)", LogMessageType.Error);
+                return;
+            }
 
             if (string.IsNullOrEmpty(ApiKey) ||
                 string.IsNullOrEmpty(SecretKey))
@@ -115,6 +133,9 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 return;
             }
 
+            // The signed time base is primed once against the live endpoint before any socket or signed call
+            SyncServerTime("connect-probe");
+
             if (((ServerParameterBool)ServerParameters[2]).Value == true)
             {
                 _extendedMarketData = true;
@@ -129,6 +150,11 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
         public void Dispose()
         {
+            // bug-0790: флаг первым — любой поздний путь публикации, вошедший после этой строки,
+            // уже подавляется; мусор состояний — под publishLock, чтобы не разминуться с in-flight UpdatePairs
+            _disposed = true;
+            _timeSynced = false;
+
             try
             {
                 DisposeSockets();
@@ -138,10 +164,13 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 SendLogMessage(exception.ToString(), LogMessageType.Error);
             }
 
-            _subscribedSecurities.Clear();
-            _newMessagePrivate = new ConcurrentQueue<BinanceUserMessage>();
-            _newMessagePublic = new ConcurrentQueue<string>();
-            _newMessagePublicMarketDepth = new ConcurrentQueue<string>();
+            lock (_securitiesPublishLock)
+            {
+                _subscribedSecurities.Clear();
+                _newMessagePrivate = new ConcurrentQueue<BinanceUserMessage>();
+                _newMessagePublic = new ConcurrentQueue<string>();
+                _newMessagePublicMarketDepth = new ConcurrentQueue<string>();
+            }
 
             Disconnect();
         }
@@ -151,7 +180,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -186,6 +215,13 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
         private bool _notMargineAccount;
 
+        private int _marginListenKeyFailures;
+
+        // Binance -3086 is a permanent account state: REST listenKey never works on a migrated Margin UDS account. The flag routes margin auth to the WS-API logon path until reconnect
+        private volatile bool _marginUdsMigrated;
+
+        private bool _marginMigratedWarned;
+
         private bool _extendedMarketData;
 
         #endregion
@@ -194,6 +230,11 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
         public void GetSecurities()
         {
+            // bug-0790: гейт до CreateQuery — после Dispose запрос не отправляем и не публикуем
+            if (_disposed)
+            {
+                return;
+            }
 
             try
             {
@@ -203,14 +244,30 @@ namespace OsEngine.Market.Servers.Binance.Spot
             }
             catch (Exception ex)
             {
-                if (LogMessageEvent != null)
+                try
                 {
-                    LogMessageEvent(ex.ToString(), LogMessageType.Error);
+                    LogMessageEvent?.Invoke(ex.ToString(), LogMessageType.Error);
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(BuildLogParkLine(ex.ToString(), LogMessageType.Error, error), LogMessageType.Error);
                 }
             }
         }
 
         private Dictionary<string, Security> _securitiesDict = new Dictionary<string, Security>();
+
+        // bug-0790: disposal-gate публикации реестра бумаг (как в bug-0398 для Binance Futures).
+        // RestSharp-запрос в GetSecurities синхронный и не отменяем, поздний колбэк UpdatePairs
+        // не должен публиковаться поверх состоявшегося Dispose.
+        // Под _securitiesPublishLock только повторный чек _disposed, мерж в _securitiesDict и рейз
+        // SecurityEvent; построение набора и OrderBy остаются снаружи, методов коннектора из-под
+        // замка не вызываем. Порядок владения AServer._securitiesLoadLock -> замок коннектора ->
+        // AServer._securitiesMergeLock (AServer.cs, комментарий над _securitiesLoadLock) обратного
+        // ребра не имеет: этот замок ниже loadLock и выше merge-замка.
+        private volatile bool _disposed;
+
+        private readonly object _securitiesPublishLock = new object();
 
         private void UpdatePairs(SecurityResponce pairs)
         {
@@ -293,14 +350,22 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 securities = securities.OrderBy(s => s.Name).ToList();
             }
 
-            foreach (Security sec in securities)
+            // bug-0790: публикация под publishLock. Чек _disposed обязательно внутри замка:
+            // Dispose выставляет флаг до входа в замок, поэтому чек до замка не закрывал
+            // окно «мерж начат, Dispose уже прошёл»
+            lock (_securitiesPublishLock)
             {
-                _securitiesDict[sec.Name] = sec;
-            }
+                if (_disposed)
+                {
+                    return;
+                }
 
-            if (SecurityEvent != null)
-            {
-                SecurityEvent(securities);
+                foreach (Security sec in securities)
+                {
+                    _securitiesDict[sec.Name] = sec;
+                }
+
+                SecurityEvent?.Invoke(securities);
             }
         }
 
@@ -398,10 +463,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     myPortfolio.SetNewPosition(newPortf);
                 }
 
-                if (PortfolioEvent != null)
-                {
-                    PortfolioEvent(_portfolios);
-                }
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception error)
             {
@@ -451,10 +513,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     myPortfolio.SetNewPosition(newPortf);
                 }
 
-                if (PortfolioEvent != null)
-                {
-                    PortfolioEvent(_portfolios);
-                }
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception error)
             {
@@ -1104,15 +1163,24 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
                 var res2 = CreateQuery(BinanceExchangeType.SpotExchange, Method.GET, endPoint, param, false);
 
+                if (string.IsNullOrEmpty(res2))
+                {
+                    // null/пустое тело = отказ REST, не «нет данных»: на null Newtonsoft кидает, на "" возвращает null без броска — без гейта отказ молчал бы через null-воронку (BUG-0396)
+
+                    SendLogMessage("Binance Spot: tick history request failed (see prior error). Symbol/" + security + ", from: " + startTime, LogMessageType.Error);
+
+                    return null;
+                }
+
                 AgregatedHistoryTrade[] tradeHistory = JsonConvert.DeserializeObject<AgregatedHistoryTrade[]>(res2);
 
                 var oldTrades = CreateTradesFromJson(security, tradeHistory);
 
                 return oldTrades;
             }
-            catch
+            catch (Exception error)
             {
-                SendLogMessage(OsLocalization.Market.Message95 + security, LogMessageType.Error);
+                SendLogMessage("Binance Spot: tick history parse error. Symbol/" + security + ", from: " + startTime + ". " + error.ToString(), LogMessageType.Error);
 
                 return null;
             }
@@ -1122,8 +1190,26 @@ namespace OsEngine.Market.Servers.Binance.Spot
         {
             List<Trade> trades = new List<Trade>();
 
+            int rejectedCount = 0;
+            string firstBadP = null;
+            string firstBadQ = null;
+
             foreach (var jtTrade in binTrades)
             {
+                // BUG-0412: тот же гейт, что и в UpdateTrades. q<=0 отбраковывается до Math.Abs —
+                // у исполненной сделки quantity > 0, нулевой/битый p/q = порча payload, не трейд.
+                if (!TryParsePositiveDecimal(jtTrade.p, out _) || !TryParsePositiveDecimal(jtTrade.q, out _))
+                {
+                    if (rejectedCount == 0)
+                    {
+                        firstBadP = jtTrade.p;
+                        firstBadQ = jtTrade.q;
+                    }
+
+                    rejectedCount++;
+                    continue;
+                }
+
                 var trade = new Trade();
 
                 trade.Time = new DateTime(1970, 1, 1).AddMilliseconds(Convert.ToDouble(jtTrade.T));
@@ -1152,6 +1238,14 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 }
 
                 trades.Add(trade);
+            }
+
+            if (rejectedCount > 0)
+            {
+                SendLogMessage("Binance Spot. aggTrades response: rejected " + rejectedCount
+                    + " trade(s) with invalid price or quantity. Symbol: " + secName
+                    + ", first invalid p/q: " + TruncateRaw(firstBadP) + "/" + TruncateRaw(firstBadQ),
+                    LogMessageType.Error);
             }
 
             return trades;
@@ -1311,7 +1405,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
             }
         }
 
-        private string _socketActivateLocker = "socketActivateLocker";
+        private readonly object _socketActivateLocker = new object();
 
         private void CheckSocketsActivate()
         {
@@ -1346,15 +1440,154 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
         private void CreateAuthMessageWebSocektSpot()
         {
+            // session.logon is Ed25519-only. HMAC signs each subscribe.signature frame (web-socket-api.md)
+            if (DetectSecretKind(SecretKey) == 1)
+            {
+                SendHmacUserDataSubscribe();
+                return;
+            }
+
             _rateGateCreateDisposeSockets.WaitToProceed();
 
+            if (TrySendSessionLogon())
+            {
+                return;
+            }
+
+            // A missing time base invalidates the logon timestamp; one forced resync revives private feeds without a socket reconnect.
+            lock (_queryHttpLocker)
+            {
+                SyncServerTime("forced-logon");
+            }
+
+            TrySendSessionLogon();
+        }
+
+        // False = logon not sent; the caller decides whether a forced-resync retry is due.
+        private bool TrySendSessionLogon()
+        {
             try
             {
-                long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                // BUG-0496: timestamp подписи берётся из кэша серверного времени, как в REST-пути CreateQuery.
+                // Локальный UtcNow при скосе часов >= serverTime+1s отбрасывается до проверки подписи
+                // и логон не завершался никогда (docs web-socket-api.md: session.logon, General API Information).
+                // Замки синхронизации времени — под общим _queryHttpLocker (инвариант bug-0432).
+                string timestamp;
+                lock (_queryHttpLocker)
+                {
+                    timestamp = GetNonce();
+                }
+
                 string payload = $"apiKey={ApiKey}&timestamp={timestamp}";
                 string signature = SignEd25519(payload);
 
-                _spotSocketClient.SendAsync($"{{\"id\": \"1\",\"method\": \"session.logon\",\"params\": {{\"apiKey\": \"{ApiKey}\",\"signature\": \"{signature}\",\"timestamp\": {timestamp}}}}}");
+                _spotSocketClient.SendAsync(BuildSessionLogonFrame("1", ApiKey, timestamp, signature));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.Message, LogMessageType.Error);
+                return false;
+            }
+        }
+
+        private void CreateAuthMessageWebSocektMarginLogon()
+        {
+            try
+            {
+                string timestamp;
+                lock (_queryHttpLocker)
+                {
+                    timestamp = GetNonce();
+                }
+
+                string payload = $"apiKey={ApiKey}&timestamp={timestamp}";
+                string signature = SignEd25519(payload);
+
+                _marginSocketClient.SendAsync(BuildSessionLogonFrame("6", ApiKey, timestamp, signature));
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.Message, LogMessageType.Error);
+            }
+        }
+
+        // Migrated Margin UDS: HMAC keys sign each subscribe.signature frame, other key types logon first (web-socket-api.md, mirrors the spot branch)
+        private void SendMarginMigratedSubscription()
+        {
+            int kind = DetectSecretKind(SecretKey);
+
+            if (!_marginMigratedWarned)
+            {
+                _marginMigratedWarned = true;
+
+                if (kind == 1)
+                {
+                    SendLogMessage("Binance: Margin User Data Stream migrated (-3086). Margin socket subscribes via WS-API userDataStream.subscribe.signature", LogMessageType.System);
+                }
+                else
+                {
+                    SendLogMessage("Binance: Margin User Data Stream migrated (-3086). Margin socket authenticates via WS-API session.logon and userDataStream.subscribe", LogMessageType.System);
+                }
+            }
+
+            if (kind == 1)
+            {
+                SendHmacMarginUserDataSubscribe();
+                return;
+            }
+
+            CreateAuthMessageWebSocektMarginLogon();
+        }
+
+        // Margin counterpart of SendHmacUserDataSubscribe: per-request signed subscribe on the margin socket, no session.logon
+        private void SendHmacMarginUserDataSubscribe()
+        {
+            try
+            {
+                string timestamp;
+                lock (_queryHttpLocker)
+                {
+                    timestamp = GetNonce();
+                }
+
+                if (_marginSocketClient == null)
+                {
+                    SendLogMessage("Binance Margin: user data subscribe skipped, margin socket is not open", LogMessageType.Connect);
+                    return;
+                }
+
+                _marginSocketClient.SendAsync(BuildHmacUserDataSubscribeFrame("5", ApiKey, timestamp, SecretKey, null));
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.Message, LogMessageType.Error);
+            }
+        }
+
+        // Same signed logon frame on both private sockets: only the request id differs; callers compute the server-synced timestamp and signature
+        internal static string BuildSessionLogonFrame(string id, string apiKey, string timestamp, string signature)
+        {
+            return $"{{\"id\": \"{id}\",\"method\": \"session.logon\",\"params\": {{\"apiKey\": \"{apiKey}\",\"signature\": \"{signature}\",\"timestamp\": {timestamp}}}}}";
+        }
+
+        private void SendHmacUserDataSubscribe()
+        {
+            try
+            {
+                string timestamp;
+                lock (_queryHttpLocker)
+                {
+                    timestamp = GetNonce();
+                }
+
+                if (_spotSocketClient == null)
+                {
+                    SendLogMessage("Binance Spot: user data subscribe skipped, private socket is not open", LogMessageType.Connect);
+                    return;
+                }
+
+                _spotSocketClient.SendAsync(BuildHmacUserDataSubscribeFrame("4", ApiKey, timestamp, SecretKey, null));
             }
             catch (Exception ex)
             {
@@ -1368,12 +1601,27 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
             try
             {
+                if (_marginUdsMigrated)
+                {
+                    SendMarginMigratedSubscription();
+                    return;
+                }
+
                 var res = CreateQuery(BinanceExchangeType.MarginExchange, Method.POST, "/sapi/v1/userListenToken", null, false);
+
+                if (_marginUdsMigrated)
+                {
+                    // CreateQuery silenced the migrated-account error and set the flag: subscribe over WS-API right away
+                    SendMarginMigratedSubscription();
+                    return;
+                }
 
                 if (string.IsNullOrEmpty(res))
                 {
                     SendLogMessage("Margin Socket don`t ListenKey", LogMessageType.Connect);
-                    _notMargineAccount = true;
+                    // shortcut: лаг после 3 подряд отказов; при REST-off >=15 мин и живом WS OnOpen не срабатывает и сайт не вызывается — лаг держится до реконнекта WS; upgrade: троттлинг-повтор сайта при поднятом флаге, отдельной записью
+                    _marginListenKeyFailures++;
+                    _notMargineAccount = _marginListenKeyFailures >= 3;
                     return;
                 }
 
@@ -1382,11 +1630,14 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 if (string.IsNullOrEmpty(marginKey))
                 {
                     SendLogMessage("Margin Socket don`t ListenKey", LogMessageType.Connect);
-                    _notMargineAccount = true;
+                    _marginListenKeyFailures++;
+                    _notMargineAccount = _marginListenKeyFailures >= 3;
                     return;
                 }
 
                 _marginSocketClient.SendAsync($"{{\"id\": \"2\",\"method\": \"userDataStream.subscribe.listenToken\",\"params\": {{\"listenToken\": \"{marginKey}\" }}}}");
+                _marginListenKeyFailures = 0;
+                _notMargineAccount = false;
             }
             catch (Exception ex)
             {
@@ -1415,7 +1666,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1482,7 +1733,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1576,6 +1827,9 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 return;
             }
 
+            // BUG-0467: null/binary/пустая рамка — не данные. Тихий пропуск до Contains и enqueue
+            // (у обёртки binary-кадры приходят с Data=null); по образцу guard 0466/PR 2174
+            if (string.IsNullOrEmpty(e.Data)) { return; }
             if (e.Data.Contains("\"lastUpdateId\""))
             {
                 _newMessagePublicMarketDepth.Enqueue(e.Data);
@@ -1597,7 +1851,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1639,6 +1893,12 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
         #region 8 WebSocket check alive
 
+        // Active margin user-data re-subscribe is rejected with -2035; OnOpen re-subscribes after a reconnect
+        internal static bool ShouldSkipMarginKeepalive(bool migrated, int secretKind)
+        {
+            return migrated && secretKind == 1;
+        }
+
         private void KeepaliveUserDataStream()
         {
             DateTime _timeStart = DateTime.Now;
@@ -1664,9 +1924,12 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     {
                         _timeStart = DateTime.Now;
 
-                        CreateAuthMessageWebSocektSpot();
+                        if (!ShouldSkipSpotKeepaliveSubscribe())
+                        {
+                            CreateAuthMessageWebSocektSpot();
+                        }
 
-                        if (_notMargineAccount == false)
+                        if (_notMargineAccount == false && !ShouldSkipMarginKeepalive(_marginUdsMigrated, DetectSecretKind(SecretKey)))
                         {
                             CreateAuthMessageWebSocektMargin();
                         }
@@ -1678,6 +1941,12 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     Thread.Sleep(5000);
                 }
             }
+        }
+
+        private bool ShouldSkipSpotKeepaliveSubscribe()
+        {
+            // Active HMAC re-subscribe is rejected with -2035. OnOpen sends the subscribe on reconnect
+            return DetectSecretKind(SecretKey) == 1;
         }
 
         #endregion
@@ -1867,29 +2136,48 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         {
                             string mes = messsage.MessageStr;
 
-                            if (mes.Contains("\"id\":\"1"))
+                            switch (ClassifyUserDataFrame(mes))
                             {
-                                SubscribeToTheUserDataStream(mes);
-                            }
-                            else if (mes.Contains("code"))
-                            {
-                                SendLogMessage(JsonConvert.DeserializeAnonymousType(mes, new ErrorMessage()).msg, LogMessageType.Error);
-                            }
-                            else if (mes.Contains("\"e\"" + ":" + "\"executionReport\""))
-                            {
-                                UpdateOrderAndMyTrade(mes);
-                            }
-                            else if (mes.Contains("\"e\"" + ":" + "\"outboundAccountPosition\""))
-                            {
-                                var portfolios = JsonConvert.DeserializeAnonymousType(mes, new OutboundAccountInfo());
-
-                                if (messsage.ExchangeType == BinanceExchangeType.SpotExchange)
+                                case BinanceUserDataFrame.LogonResponse:
                                 {
-                                    UpdatePortfolio(portfolios, BinanceExchangeType.SpotExchange);
+                                    SubscribeToTheUserDataStream(mes);
+                                    break;
                                 }
-                                if (messsage.ExchangeType == BinanceExchangeType.MarginExchange)
+                                case BinanceUserDataFrame.MarginLogonResponse:
                                 {
-                                    UpdatePortfolio(portfolios, BinanceExchangeType.MarginExchange);
+                                    SubscribeMarginTheUserDataStream(mes);
+                                    break;
+                                }
+                                case BinanceUserDataFrame.Error:
+                                {
+                                    SendLogMessage($"ConverterUserData Error. {FormatWsApiError(mes)}", LogMessageType.Error);
+                                    break;
+                                }
+                                case BinanceUserDataFrame.ExecutionReport:
+                                {
+                                    UpdateOrderAndMyTrade(mes);
+                                    break;
+                                }
+                                case BinanceUserDataFrame.OutboundAccountPosition:
+                                {
+                                    var portfolios = JsonConvert.DeserializeAnonymousType(mes, new OutboundAccountInfo());
+
+                                    if (messsage.ExchangeType == BinanceExchangeType.SpotExchange)
+                                    {
+                                        UpdatePortfolio(portfolios, BinanceExchangeType.SpotExchange);
+                                    }
+                                    if (messsage.ExchangeType == BinanceExchangeType.MarginExchange)
+                                    {
+                                        UpdatePortfolio(portfolios, BinanceExchangeType.MarginExchange);
+                                    }
+                                    break;
+                                }
+                                default:
+                                {
+                                    // BUG-0422: unknown frames (subscribe ack id=2/3/4/5, control pings) drop
+                                    // silently, as before: routing them to Error would log 12-24 false
+                                    // errors per hour of normal re-logon life (review-20261115-018 p.6)
+                                    break;
                                 }
                             }
                         }
@@ -1901,6 +2189,51 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     Thread.Sleep(5000);
                 }
             }
+        }
+
+        internal enum BinanceUserDataFrame
+        {
+            LogonResponse,
+            MarginLogonResponse,
+            Error,
+            ExecutionReport,
+            OutboundAccountPosition,
+            Unknown
+        }
+
+        // BUG-0422: user-data frames are routed by key position, not by bare substring:
+        // a "code" inside a value (clientOrderId) used to hijack good frames into the error
+        // branch. In valid JSON quotes inside values are escaped, so a "\"key\":" literal
+        // matches only at real key position. Test seam: internal, called via reflection.
+        internal static BinanceUserDataFrame ClassifyUserDataFrame(string mes)
+        {
+            if (mes == null)
+            {
+                return BinanceUserDataFrame.Unknown;
+            }
+
+            if (mes.Contains("\"id\":\"1\""))
+            {
+                return BinanceUserDataFrame.LogonResponse;
+            }
+            // A logon reject carries a nested error.code: margin logon id=6 routing must precede the generic code branch
+            if (mes.Contains("\"id\":\"6\""))
+            {
+                return BinanceUserDataFrame.MarginLogonResponse;
+            }
+            if (mes.Contains("\"code\":"))
+            {
+                return BinanceUserDataFrame.Error;
+            }
+            if (mes.Contains("\"e\":\"executionReport\""))
+            {
+                return BinanceUserDataFrame.ExecutionReport;
+            }
+            if (mes.Contains("\"e\":\"outboundAccountPosition\""))
+            {
+                return BinanceUserDataFrame.OutboundAccountPosition;
+            }
+            return BinanceUserDataFrame.Unknown;
         }
 
         private void SubscribeToTheUserDataStream(string messsage)
@@ -1915,13 +2248,55 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 }
                 else
                 {
-
+                    // Пустой else молча гасил отказ logon (битый ключ/подпись) — сохраняем status и код биржи
+                    SendLogMessage($"SubscribeToTheUserDataStream rejected. Status: {auth.status}. {FormatWsApiError(messsage)}", LogMessageType.Error);
                 }
             }
             catch (Exception error)
             {
                 SendLogMessage(error.ToString(), LogMessageType.Error);
             }
+        }
+
+        // Mirror of SubscribeToTheUserDataStream for the margin socket: its logon ack triggers the subscribe on that socket
+        private void SubscribeMarginTheUserDataStream(string messsage)
+        {
+            try
+            {
+                AuthenticationResponse auth = JsonConvert.DeserializeAnonymousType(messsage, new AuthenticationResponse());
+
+                if (auth.status == "200")
+                {
+                    _marginSocketClient.SendAsync($"{{\"id\": \"5\",\"method\": \"userDataStream.subscribe\"}}");
+                }
+                else
+                {
+                    SendLogMessage($"SubscribeMarginTheUserDataStream rejected. Status: {auth.status}. {FormatWsApiError(messsage)}", LogMessageType.Error);
+                }
+            }
+            catch (Exception error)
+            {
+                SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
+        private string FormatWsApiError(string mes)
+        {
+            // Отказ WS API вложенный: {status,error:{code,msg}} (web-socket-api.md «Response format»); legacy — верхнеуровневые code/msg; при пустом msg или не-JSON — сырая рамка целиком
+            try
+            {
+                ErrorMessage error = JsonConvert.DeserializeAnonymousType(mes, new { error = new ErrorMessage() })?.error
+                    ?? JsonConvert.DeserializeObject<ErrorMessage>(mes);
+                if (!string.IsNullOrEmpty(error?.msg))
+                {
+                    return $"Code: {error.code}, msg: {error.msg}";
+                }
+            }
+            catch (JsonException)
+            {
+                return $"Binance WS error frame (not parsed): {mes}";
+            }
+            return mes;
         }
 
         private void UpdatePortfolio(OutboundAccountInfo portfs, BinanceExchangeType source)
@@ -1984,15 +2359,30 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         onePortf.l.ToDecimal();
                 }
 
-                if (PortfolioEvent != null)
-                {
-                    PortfolioEvent(_portfolios);
-                }
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception error)
             {
                 SendLogMessage(error.ToString(), LogMessageType.Error);
             }
+        }
+
+        // класс бумаги из реестра по символу. try/catch: UpdatePairs мутирует словарь, TryGetValue кидает при конкурентной записи; исключение отсюда = потеря WS-события
+        private string GetSecurityClassCode(string symbol)
+        {
+            try
+            {
+                if (_securitiesDict.TryGetValue(symbol, out Security sec))
+                {
+                    return sec.NameClass;
+                }
+            }
+            catch
+            {
+                // ignore
+            }
+
+            return null;
         }
 
         private void UpdateOrderAndMyTrade(string mes)
@@ -2026,6 +2416,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 {
                     Order newOrder = new Order();
                     newOrder.SecurityNameCode = order.s;
+                    newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                     newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(order.E.ToDouble());
                     newOrder.NumberUser = orderNumUser;
 
@@ -2047,16 +2438,14 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         newOrder.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(newOrder);
-                    }
+                    MyOrderEvent?.Invoke(newOrder);
                     SetOrderOnBoard(newOrder);
                 }
                 else if (order.x == "CANCELED")
                 {
                     Order newOrder = new Order();
                     newOrder.SecurityNameCode = order.s;
+                    newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                     newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(order.E.ToDouble());
                     newOrder.TimeCancel = newOrder.TimeCallBack;
                     newOrder.NumberUser = orderNumUser;
@@ -2077,15 +2466,13 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         newOrder.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(newOrder);
-                    }
+                    MyOrderEvent?.Invoke(newOrder);
                 }
                 else if (order.x == "REJECTED")
                 {
                     Order newOrder = new Order();
                     newOrder.SecurityNameCode = order.s;
+                    newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                     newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(order.E.ToDouble());
                     newOrder.NumberUser = orderNumUser;
                     newOrder.NumberMarket = order.i.ToString();
@@ -2105,10 +2492,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         newOrder.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(newOrder);
-                    }
+                    MyOrderEvent?.Invoke(newOrder);
 
                     SendLogMessage("Binance spot order fail. Order num: " + newOrder.NumberUser +
                         " \n Reasons in order request: " + order.r, LogMessageType.Error);
@@ -2123,6 +2507,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     {// Order Done
                         Order newOrder = new Order();
                         newOrder.SecurityNameCode = order.s;
+                        newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                         newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(order.E.ToDouble());
                         newOrder.NumberUser = orderNumUser;
 
@@ -2144,10 +2529,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                             newOrder.TypeOrder = OrderPriceType.Limit;
                         }
 
-                        if (MyOrderEvent != null)
-                        {
-                            MyOrderEvent(newOrder);
-                        }
+                        MyOrderEvent?.Invoke(newOrder);
                     }
 
                     MyTrade trade = new MyTrade();
@@ -2192,15 +2574,13 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         }
                     }
 
-                    if (MyTradeEvent != null)
-                    {
-                        MyTradeEvent(trade);
-                    }
+                    MyTradeEvent?.Invoke(trade);
                 }
                 else if (order.x == "EXPIRED")
                 {
                     Order newOrder = new Order();
                     newOrder.SecurityNameCode = order.s;
+                    newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                     newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(order.E.ToDouble());
                     newOrder.TimeCancel = newOrder.TimeCallBack;
                     newOrder.NumberUser = orderNumUser;
@@ -2221,15 +2601,13 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         newOrder.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(newOrder);
-                    }
+                    MyOrderEvent?.Invoke(newOrder);
                 }
                 else if (order.x == "FILLED")
                 {
                     Order newOrder = new Order();
                     newOrder.SecurityNameCode = order.s;
+                    newOrder.SecurityClassCode = GetSecurityClassCode(order.s);
                     newOrder.TimeCallBack = new DateTime(1970, 1, 1).AddMilliseconds(order.E.ToDouble());
                     newOrder.NumberUser = orderNumUser;
                     newOrder.NumberMarket = order.i.ToString();
@@ -2249,10 +2627,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         newOrder.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(newOrder);
-                    }
+                    MyOrderEvent?.Invoke(newOrder);
                 }
             }
             catch (Exception error)
@@ -2301,6 +2676,18 @@ namespace OsEngine.Market.Servers.Binance.Spot
             {
                 return;
             }
+
+            // BUG-0412: ToDecimal глотает FormatException и даёт 0, неотличимый от честного нуля,
+            // поэтому сырой p/q проверяется строго до присвоений. Цена и объём исполненной
+            // сделки всегда > 0 (WS docs Trade/AggTrade, filters.md LOT_SIZE/MIN_NOTIONAL).
+            if (!TryParsePositiveDecimal(trades.data.p, out _) || !TryParsePositiveDecimal(trades.data.q, out _))
+            {
+                SendLogMessage("Binance Spot. Trade rejected: invalid price or quantity. Symbol: " + trades.data.s
+                    + ", p: " + TruncateRaw(trades.data.p) + ", q: " + TruncateRaw(trades.data.q),
+                    LogMessageType.Error);
+                return;
+            }
+
             Trade trade = new Trade();
             trade.SecurityNameCode = trades.data.s;
             trade.Price =
@@ -2312,6 +2699,41 @@ namespace OsEngine.Market.Servers.Binance.Spot
             trade.Side = trades.data.m == true ? Side.Sell : Side.Buy;
 
             NewTradesEvent?.Invoke(trade);
+        }
+
+        private static bool TryParsePositiveDecimal(string raw, out decimal value)
+        {
+            value = 0m;
+
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            return decimal.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && value > 0m;
+        }
+
+        // Сырое значение в Error-лог: не-печатаемые -> '?', длина > 32 -> префикс 32 + '~' (итог <= 35).
+        private static string TruncateRaw(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+            {
+                return "";
+            }
+
+            StringBuilder builder = new StringBuilder(raw.Length > 32 ? 33 : raw.Length);
+
+            for (int i = 0; i < raw.Length && builder.Length < 32; i++)
+            {
+                builder.Append(char.IsControl(raw[i]) ? '?' : raw[i]);
+            }
+
+            if (raw.Length > 32)
+            {
+                builder.Append('~');
+            }
+
+            return builder.ToString();
         }
 
         private void UpdateMarketDepth(DepthResponse myDepth)
@@ -2434,7 +2856,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
             }
         }
 
-        private string _lockOrder = "lockOrder";
+        private readonly object _lockOrder = new object();
 
         private void ExecuteOrderOnMarginExchange(Order order)
         {
@@ -2483,19 +2905,28 @@ namespace OsEngine.Market.Servers.Binance.Spot
                             .Replace(CultureInfo.InvariantCulture.NumberFormat.NumberDecimalSeparator, "."));
                     }
 
+                    // A create POST killed in transit may still be accepted by the exchange; the flag marks that risk for this call
+                    _createLostAtMs = WallNowMs();
+                    Interlocked.Exchange(ref _createResponseLost, 1);
+
                     string res = CreateQuery(BinanceExchangeType.MarginExchange, Method.POST, "/sapi/v1/margin/order", param, true);
 
                     if (res != null && res.Contains("clientOrderId"))
                     {
+                        Interlocked.Exchange(ref _createResponseLost, 0);
                         SendLogMessage(res, LogMessageType.Trade);
                     }
                     else
                     {
-                        order.State = OrderStateType.Fail;
-
-                        if (MyOrderEvent != null)
+                        if (Interlocked.Exchange(ref _createResponseLost, 0) == 1)
                         {
-                            MyOrderEvent(order);
+                            HandleLostCreateResponse(order, param, BinanceExchangeType.MarginExchange, "/sapi/v1/margin/order");
+                        }
+                        else
+                        {
+                            order.State = OrderStateType.Fail;
+
+                            MyOrderEvent?.Invoke(order);
                         }
                     }
                 }
@@ -2541,19 +2972,28 @@ namespace OsEngine.Market.Servers.Binance.Spot
                           .Replace(CultureInfo.InvariantCulture.NumberFormat.NumberDecimalSeparator, "."));
                     }
 
+                    // A create POST killed in transit may still be accepted by the exchange; the flag marks that risk for this call
+                    _createLostAtMs = WallNowMs();
+                    Interlocked.Exchange(ref _createResponseLost, 1);
+
                     string res = CreateQuery(BinanceExchangeType.SpotExchange, Method.POST, "api/v3/order", param, true);
 
                     if (res != null && res.Contains("clientOrderId"))
                     {
+                        Interlocked.Exchange(ref _createResponseLost, 0);
                         SendLogMessage(res, LogMessageType.Trade);
                     }
                     else
                     {
-                        order.State = OrderStateType.Fail;
-
-                        if (MyOrderEvent != null)
+                        if (Interlocked.Exchange(ref _createResponseLost, 0) == 1)
                         {
-                            MyOrderEvent(order);
+                            HandleLostCreateResponse(order, param, BinanceExchangeType.SpotExchange, "api/v3/order");
+                        }
+                        else
+                        {
+                            order.State = OrderStateType.Fail;
+
+                            MyOrderEvent?.Invoke(order);
                         }
                     }
                 }
@@ -2562,6 +3002,58 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     SendLogMessage(ex.ToString(), LogMessageType.Error);
                 }
             }
+        }
+
+        // A lost create response may still mean the exchange accepted the order; verify by the client id before failing.
+        // The single repeat is safe: the same newClientOrderId is rejected as a duplicate if the first POST did land. A dead lookup fails closed without the repeat.
+        private void HandleLostCreateResponse(Order order, Dictionary<string, string> param, BinanceExchangeType exchange, string endpoint)
+        {
+            Order recovered = null;
+
+            // Margin keeps the lost order inside the window when local clock differs from exchange time.
+            long recoveryStartMs = _createLostAtMs == 0 ? 0 : Math.Max(0, _createLostAtMs - 60000);
+
+            try
+            {
+                bool lookupFailed;
+                recovered = GetOrderState(order, recoveryStartMs, true, out lookupFailed);
+
+                if (recovered == null && lookupFailed)
+                {
+                    // A dead lookup proves nothing; repeating POST could double the position, so Fail without guessing
+                    SendLogMessage("Binance Spot: lost create recovery aborted, order lookup failed", LogMessageType.Error);
+                    order.State = OrderStateType.Fail;
+                    MyOrderEvent?.Invoke(order);
+                    return;
+                }
+
+                if (recovered == null)
+                {
+                    CreateQuery(exchange, Method.POST, endpoint, param, true);
+                    recovered = GetOrderState(order, recoveryStartMs, true, out lookupFailed);
+
+                    if (recovered == null && lookupFailed)
+                    {
+                        SendLogMessage("Binance Spot: lost create recovery repeat sent, verification lookup failed", LogMessageType.Error);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+
+            if (recovered != null)
+            {
+                // Single MyOrderEvent for the found path: GetOrderState runs with the event suppressed for recovery
+                order.NumberMarket = recovered.NumberMarket;
+                order.State = recovered.State;
+                MyOrderEvent?.Invoke(order);
+                return;
+            }
+
+            order.State = OrderStateType.Fail;
+            MyOrderEvent?.Invoke(order);
         }
 
         public void ChangeOrderPrice(Order order, decimal newPrice)
@@ -2573,6 +3065,8 @@ namespace OsEngine.Market.Servers.Binance.Spot
         {
             lock (_lockOrder)
             {
+                bool confirmed = false;
+
                 try
                 {
                     if (string.IsNullOrEmpty(order.NumberMarket))
@@ -2584,30 +3078,21 @@ namespace OsEngine.Market.Servers.Binance.Spot
                             order.State = OrderStateType.Fail;
                             SendLogMessage("When revoking an order, we didn't find it on the exchange. We think it's already been revoked.",
                                 LogMessageType.Error);
-                            if (MyOrderEvent != null)
-                            {
-                                MyOrderEvent(order);
-                            }
+                            MyOrderEvent?.Invoke(order);
                             return true;
                         }
                         else if (onBoard.State == OrderStateType.Cancel)
                         {
                             order.TimeCancel = onBoard.TimeCallBack;
                             order.State = OrderStateType.Cancel;
-                            if (MyOrderEvent != null)
-                            {
-                                MyOrderEvent(order);
-                            }
+                            MyOrderEvent?.Invoke(order);
                             return true;
                         }
                         else if (onBoard.State == OrderStateType.Fail)
                         {
                             order.State = OrderStateType.Fail;
 
-                            if (MyOrderEvent != null)
-                            {
-                                MyOrderEvent(order);
-                            }
+                            MyOrderEvent?.Invoke(order);
                             return true;
                         }
 
@@ -2620,30 +3105,93 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     param.Add("symbol=", order.SecurityNameCode.ToUpper());
                     param.Add("&orderId=", order.NumberMarket);
 
+                    _lastRequestUnknownOrder = false;
+
                     if (order.PortfolioNumber == "BinanceSpot")
                     {
-                        CreateQuery(BinanceExchangeType.SpotExchange, Method.DELETE, "api/v3/order", param, true);
+                        string resSpot = CreateQuery(BinanceExchangeType.SpotExchange, Method.DELETE, "api/v3/order", param, true);
+                        confirmed = EvaluateCancelResponse(order, resSpot);
                     }
                     else if (order.PortfolioNumber == "BinanceMargin")
                     {
-                        CreateQuery(BinanceExchangeType.MarginExchange, Method.DELETE, "/sapi/v1/margin/order", param, true);
+                        string resMargin = CreateQuery(BinanceExchangeType.MarginExchange, Method.DELETE, "/sapi/v1/margin/order", param, true);
+                        confirmed = EvaluateCancelResponse(order, resMargin);
                     }
                     else
                     {
                         CreateQuery(BinanceExchangeType.SpotExchange, Method.DELETE, "api/v3/order", param, true);
                         CreateQuery(BinanceExchangeType.MarginExchange, Method.DELETE, "/sapi/v1/margin/order", param, true);
+                        confirmed = true;
                     }
                 }
                 catch (Exception ex)
                 {
                     SendLogMessage(ex.ToString(), LogMessageType.Error);
                 }
-                return true;
+
+                return confirmed;
             }
         }
 
-        private Order GetOrderState(Order oldOrder)
+        // Cancellation is confirmed only by an explicit CANCELED status in the DELETE response.
+        private bool EvaluateCancelResponse(Order order, string res)
         {
+            if (string.IsNullOrEmpty(res))
+            {
+                if (_lastRequestUnknownOrder)
+                {
+                    SendLogMessage("Binance Spot: cancel not confirmed, order " + order.NumberUser
+                        + " reported unknown by the exchange", LogMessageType.Error);
+                    return false;
+                }
+
+                SendLogMessage("Binance Spot: cancel response missing, order " + order.NumberUser
+                    + " not confirmed", LogMessageType.Error);
+                return false;
+            }
+
+            try
+            {
+                var cancelResponse = JsonConvert.DeserializeAnonymousType(res, new { status = "" });
+
+                if (cancelResponse != null && cancelResponse.status == "CANCELED")
+                {
+                    return true;
+                }
+
+                if (cancelResponse != null
+                    && (cancelResponse.status == "FILLED" || cancelResponse.status == "PARTIALLY_FILLED"))
+                {
+                    order.State = cancelResponse.status == "FILLED" ? OrderStateType.Done : OrderStateType.Partial;
+                    MyOrderEvent?.Invoke(order);
+                    return false;
+                }
+
+                SendLogMessage("Binance Spot: cancel response status="
+                    + (cancelResponse == null ? "unparsed" : cancelResponse.status)
+                    + ", order " + order.NumberUser + " not confirmed", LogMessageType.Error);
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+                SendLogMessage("Binance Spot: cancel response not parsed, order " + order.NumberUser
+                    + " not confirmed", LogMessageType.Error);
+            }
+
+            return false;
+        }
+
+        private Order GetOrderState(Order oldOrder, long startTimeMs = 0)
+        {
+            bool lookupFailed;
+            return GetOrderState(oldOrder, startTimeMs, false, out lookupFailed);
+        }
+
+        // lookupFailed separates an explicit "no such order" from a dead lookup; suppressEvent keeps one MyOrderEvent on the recovery found path
+        private Order GetOrderState(Order oldOrder, long startTimeMs, bool suppressEvent, out bool lookupFailed)
+        {
+            lookupFailed = false;
+
             List<string> namesSec = new List<string>();
             namesSec.Add(oldOrder.SecurityNameCode);
 
@@ -2658,6 +3206,11 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     //param.Add("&recvWindow=" , "100");
                     //param.Add("&limit=", GetNonce());
                     param.Add("&limit=", "500");
+
+                    if (startTimeMs > 0)
+                    {
+                        param.Add("&startTime=", startTimeMs.ToString());
+                    }
                     //"symbol={symbol.ToUpper()}&recvWindow={recvWindow}"
 
                     string res = null;
@@ -2675,6 +3228,8 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
                     if (res == null)
                     {
+                        // null response means the query died (or the portfolio is unknown); absence was not proven
+                        lookupFailed = true;
                         continue;
                     }
 
@@ -2698,6 +3253,9 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 newOrder.NumberMarket = orderOnBoard.orderId;
                 newOrder.NumberUser = oldOrder.NumberUser;
                 newOrder.SecurityNameCode = oldOrder.SecurityNameCode;
+                newOrder.SecurityClassCode = string.IsNullOrEmpty(oldOrder.SecurityClassCode)
+                    ? GetSecurityClassCode(oldOrder.SecurityNameCode)
+                    : oldOrder.SecurityClassCode;
                 //newOrder.State = OrderStateType.Cancel;
 
                 newOrder.Volume = oldOrder.Volume;
@@ -2723,9 +3281,9 @@ namespace OsEngine.Market.Servers.Binance.Spot
                     newOrder.State = OrderStateType.Cancel;
                 }
 
-                if (MyOrderEvent != null)
+                if (!suppressEvent)
                 {
-                    MyOrderEvent(newOrder);
+                    MyOrderEvent?.Invoke(newOrder);
                 }
 
                 return newOrder;
@@ -2733,6 +3291,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
             catch (Exception exception)
             {
                 SendLogMessage(exception.Message, LogMessageType.Error);
+                lookupFailed = true;
                 return null;
             }
         }
@@ -2763,10 +3322,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
             for (int i = 0; i < openOrders.Count; i++)
             {
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(openOrders[i]);
-                }
+                MyOrderEvent?.Invoke(openOrders[i]);
             }
         }
 
@@ -2824,10 +3380,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 return OrderStateType.None;
             }
 
-            if (MyOrderEvent != null)
-            {
-                MyOrderEvent(myOrderActualOnBoard);
-            }
+            MyOrderEvent?.Invoke(myOrderActualOnBoard);
 
             if (myOrderActualOnBoard.State == OrderStateType.Done ||
                 myOrderActualOnBoard.State == OrderStateType.Partial)
@@ -2838,10 +3391,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 {
                     for (int i = 0; i < tradesSpot.Count; i++)
                     {
-                        if (MyTradeEvent != null)
-                        {
-                            MyTradeEvent(tradesSpot[i]);
-                        }
+                        MyTradeEvent?.Invoke(tradesSpot[i]);
                     }
                 }
             }
@@ -2998,6 +3548,7 @@ namespace OsEngine.Market.Servers.Binance.Spot
                 }
 
                 newOrder.SecurityNameCode = myOrder.symbol;
+                newOrder.SecurityClassCode = GetSecurityClassCode(myOrder.symbol);
                 newOrder.Price = myOrder.price.ToDecimal();
                 newOrder.Volume = myOrder.origQty.ToDecimal();
                 newOrder.ServerType = ServerType.Binance;
@@ -3190,20 +3741,31 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
                     if (auth)
                     {
-                        string message = "";
-
                         string timeStamp = GetNonce();
 
-                        message += "timestamp=" + timeStamp;
+                        // Last signed request context feeds the timestamp-rejection classifier
+                        _lastSignedTimestampMs = long.Parse(timeStamp);
+                        _lastSignedStampTickMs = Environment.TickCount64;
+                        _lastSignedEndpoint = endpoint;
 
-                        if (fullUrl == "")
+                        if (DetectSecretKind(SecretKey) == 1)
                         {
-                            fullUrl = "?timestamp=" + timeStamp + "&signature=" + SignEd25519(message);
+                            string signed = BuildHmacSignedQuery(fullUrl, timeStamp, SecretKey, ApiKey);
+                            fullUrl = (fullUrl == "" ? "?" : "") + signed;
                         }
                         else
                         {
-                            message = fullUrl + "&timestamp=" + timeStamp;
-                            fullUrl += "&timestamp=" + timeStamp + "&signature=" + SignEd25519(message.Trim('?'));
+                            string message = "timestamp=" + timeStamp;
+
+                            if (fullUrl == "")
+                            {
+                                fullUrl = "?timestamp=" + timeStamp + "&signature=" + SignEd25519(message);
+                            }
+                            else
+                            {
+                                message = fullUrl + "&timestamp=" + timeStamp;
+                                fullUrl += "&timestamp=" + timeStamp + "&signature=" + SignEd25519(message.Trim('?'));
+                            }
                         }
                     }
 
@@ -3228,12 +3790,29 @@ namespace OsEngine.Market.Servers.Binance.Spot
                         client.Proxy = _myProxy;
                     }
 
-                    var response = client.Execute(request).Content;
+                    _lastExecStartMs = Environment.TickCount64;
+                    IRestResponse restResponse = client.Execute(request);
+                    _lastExecRttMs = Environment.TickCount64 - _lastExecStartMs;
 
-                    if (response.Contains("code"))
+                    // RestSharp не бросает при сетевом сбое: причина только в ErrorException, Content при этом "" — без проверки отказ уходит коллеру молчаливым пустым успехом
+
+                    if (restResponse.ErrorException != null)
+                    {
+                        throw new Exception($"{startUri}. {endpoint}. Network error: {restResponse.ErrorException.GetType().Name}: {restResponse.ErrorException.Message}", restResponse.ErrorException);
+                    }
+
+                    var response = restResponse.Content;
+
+                    // Гейт и формат — как PerformHttpRequest в BinanceServerFutures (:3604): успех {"code":200,...} не отказ; код биржи сохраняем в тексте
+                    if (response.Contains("code") && !response.StartsWith("{\"code\":200"))
                     {
                         var error = JsonConvert.DeserializeAnonymousType(response, new ErrorMessage());
-                        throw new Exception($"{startUri}. {error.msg}");
+                        if (error == null || string.IsNullOrEmpty(error.msg))
+                        {
+                            // Тело с подстрокой «code» без msg — в лог сырой ответ, иначе в Error-записи пустой текст
+                            throw new Exception($"{startUri}. {response}");
+                        }
+                        throw new Exception(error.code == 0 ? $"{startUri}. {error.msg}" : $"{startUri}. {error.code}: {error.msg}");
                     }
 
                     return response;
@@ -3241,13 +3820,53 @@ namespace OsEngine.Market.Servers.Binance.Spot
             }
             catch (Exception ex)
             {
+                if (endpoint == "/sapi/v1/userListenToken" && IsMarginUdsMigratedError(ex.ToString()))
+                {
+                    // A migrated account never gets a REST listenKey: keep the account state and return without the Error record
+                    _marginUdsMigrated = true;
+                    return null;
+                }
+
+                // Any server response is an explicit rejection; only a request lost without response justifies the safe create repeat
+                if (!ex.Message.Contains("Network error"))
+                {
+                    Interlocked.Exchange(ref _createResponseLost, 0);
+                }
+
+                if (IsTimestampMismatch(ex.ToString()))
+                {
+                    // Comparison uses the same monotonic base that produced the signed timestamp; wall clock would call every positive offset "ahead"
+                    long nowMs = _timeSynced
+                        ? TimeStampMs(_serverTimeAtSyncMs, _syncTickMs, Environment.TickCount64)
+                        : WallNowMs();
+                    string cls = _lastSignedTimestampMs == 0
+                        ? "unknown"
+                        : (_lastSignedTimestampMs >= nowMs ? "ahead" : "outside");
+
+                    SendLogMessage("Binance Spot: -1021 class=" + cls
+                        + " endpoint=" + _lastSignedEndpoint
+                        + " t_timestamp=" + _lastSignedTimestampMs
+                        + " t_serverEstimateMs=" + nowMs
+                        + " sendLagMs=" + (_lastExecStartMs - _lastSignedStampTickMs), LogMessageType.Error);
+
+                    if (_timeSynced)
+                    {
+                        _timeSynced = false;
+                        _pendingSyncSource = "forced-1021";
+                        SendLogMessage("Binance Spot: time base invalidated source=flag", LogMessageType.Error);
+                    }
+
+                    return null;
+                }
                 if (ex.ToString().Contains("This listenKey does not exist"))
                 {
+                    // штатная потеря listenKey — не ошибка: молча null, как соседний гейт Unknown order sent
+                    return null;
 
                 }
                 if (ex.ToString().Contains("Unknown order sent"))
                 {
-                    //SendLogMessage(ex.ToString(), LogMessageType.System);
+                    _lastRequestUnknownOrder = true;
                     return null;
                 }
 
@@ -3256,31 +3875,364 @@ namespace OsEngine.Market.Servers.Binance.Spot
             }
         }
 
+        // Exact code token for the timestamp-outside-recv-window error; the -1021x family (-10210 and up) must not trip this branch
+        internal static readonly Regex TimestampMismatchPattern =
+            new Regex(@"(?<!\d)-1021(?!\d)", RegexOptions.Compiled);
+
+        internal static bool IsTimestampMismatch(string text)
+        {
+            return text != null && TimestampMismatchPattern.IsMatch(text);
+        }
+
+        // -3086 and its wording state a permanent account migration, not a transient failure; callers gate this on the listenToken endpoint so every other endpoint keeps its Error record
+        internal static bool IsMarginUdsMigratedError(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+
+            return text.Contains("-3086") || text.Contains("has been migrated");
+        }
+
+        // Invariant: the time-sync fields below are mutated under lock(_queryHttpLocker) by CreateQuery callers only;
+        // Connect and Dispose reset _timeSynced single-threaded, outside the lock.
+        private TimeSpan _serverTimeOffset = TimeSpan.Zero;   // server time minus local clock, kept for logs and diagnostics
+        private DateTime _lastServerTimeSync = DateTime.MinValue;   // moment of last successful sync
+        private DateTime _lastTimeSyncFailLog = DateTime.MinValue;   // fail-log throttling: at most once a minute
+
+        private const long TimeSyncTtlMs = 300000;
+        private const long RttCutoffMs = 2000;
+        private const long DualClockForceMs = 2000;
+        private const long DualClockWarnMs = 500;
+        private const long TimeSyncRetryBackoffMs = 60000;
+        private const long TimeSyncMaxStaleMs = 900000;
+        private long _serverTimeAtSyncMs;
+        private long _syncTickMs;
+        private long _wallAtSyncMs;
+        private long _syncRetryAfterTickMs;
+        private volatile bool _timeSynced;
+        private volatile bool _clockDriftWarned;
+        private volatile bool _lastRequestUnknownOrder;
+        private long _lastExecRttMs;
+        private long _lastExecStartMs;
+        private long _lastSignedTimestampMs;
+        private long _lastSignedStampTickMs;
+        private string _lastSignedEndpoint = "";
+        private string _pendingSyncSource = "";
+        private int _createResponseLost;
+        private long _createLostAtMs;
+
+        internal static long ComputeTimeBaseMs(long serverTimeMs, long rttMs)
+        {
+            return serverTimeMs + rttMs / 2;
+        }
+
+        internal static long TimeStampMs(long baseMs, long syncTickMs, long nowTickMs)
+        {
+            return baseMs + (nowTickMs - syncTickMs);
+        }
+
+        private static long WallNowMs()
+        {
+            return (DateTime.UtcNow.Ticks - new DateTime(1970, 1, 1).Ticks) / TimeSpan.TicksPerMillisecond;
+        }
+
         private string GetNonce()
         {
-            var resTime = CreateQuery(BinanceExchangeType.SpotExchange, Method.GET, "api/v1/time", null, false);
-            var result = JsonConvert.DeserializeAnonymousType(resTime, new BinanceTime());
-
-            if (result != null)
+            if (_timeSynced && Environment.TickCount64 - _syncTickMs >= TimeSyncMaxStaleMs)
             {
-                return (result.serverTime + 500).ToString();
+                // A base that no refresh has replaced within the stale cap is no longer trusted
+                _timeSynced = false;
+                _pendingSyncSource = "stale-cap";
+            }
+
+            if (_timeSynced)
+            {
+                CheckClockDrift();
+
+                if (_timeSynced && Environment.TickCount64 - _syncTickMs >= TimeSyncTtlMs
+                    && Environment.TickCount64 >= _syncRetryAfterTickMs)
+                {
+                    SyncServerTime("ttl");
+                }
             }
             else
             {
-                DateTime yearBegin = new DateTime(1970, 1, 1);
-                var timeStamp = DateTime.UtcNow - yearBegin;
-                var r = timeStamp.TotalMilliseconds;
-                var re = Convert.ToInt64(r);
-
-                return re.ToString();
+                string source = _pendingSyncSource;
+                _pendingSyncSource = "";
+                SyncServerTime(source.Length == 0 ? "on-demand" : source);
             }
+
+            if (!_timeSynced)
+            {
+                throw new InvalidOperationException(
+                    "Binance Spot: signed request blocked, no time base (source=signed-blocked-no-base)");
+            }
+
+            return TimeStampMs(_serverTimeAtSyncMs, _syncTickMs, Environment.TickCount64).ToString();
+        }
+
+        // A wall-clock jump invalidates the sync estimate; monotonic drift alone never changes the signed timestamp.
+        private void CheckClockDrift()
+        {
+            long monoElapsed = Environment.TickCount64 - _syncTickMs;
+            long drift = Math.Abs(monoElapsed - (WallNowMs() - _wallAtSyncMs));
+
+            if (drift > DualClockForceMs)
+            {
+                if (Environment.TickCount64 >= _syncRetryAfterTickMs)
+                {
+                    SyncServerTime("forced-clockjump");
+                }
+                return;
+            }
+
+            if (drift >= DualClockWarnMs && !_clockDriftWarned)
+            {
+                _clockDriftWarned = true;
+                SendLogMessage("Binance Spot: clock drift detected, driftMs=" + drift, LogMessageType.System);
+            }
+        }
+
+        // Check server time (rest-api.md): live endpoint is api/v3/time; rtt is measured around the request, source labels the trigger.
+        private void SyncServerTime(string source)
+        {
+            string resTime = CreateQuery(BinanceExchangeType.SpotExchange, Method.GET, "api/v3/time", null, false);
+            // Execute-only RTT: rate-gate wait is not network latency and must not trip the cutoff
+            ApplyTimeResponse(resTime, _lastExecRttMs, source);
+        }
+
+        // true = time base rebuilt. A failed or over-cutoff sync keeps any live base; staleness and the retry backoff bound the degradation.
+        // A response landing after Dispose must not resurrect the revoked base.
+        private bool ApplyTimeResponse(string resTime, long rttMs, string source)
+        {
+            if (_disposed) { return false; }
+
+            long serverTimeMs = 0;
+
+            if (!string.IsNullOrEmpty(resTime))
+            {
+                try
+                {
+                    // Anonymous type keeps the shared BinanceTime entity untouched; a broken body fails this branch only and is never rethrown.
+                    var result = JsonConvert.DeserializeAnonymousType(resTime, new { serverTime = 0L });
+
+                    if (result != null && result.serverTime > 0)
+                    {
+                        serverTimeMs = result.serverTime;
+                    }
+                }
+                catch (Exception)
+                {
+                    serverTimeMs = 0;
+                }
+            }
+
+            if (serverTimeMs == 0)
+            {
+                // A dead /time keeps a live base (master kept the stale offset); the backoff and the stale cap bound the degradation
+                _syncRetryAfterTickMs = Environment.TickCount64 + TimeSyncRetryBackoffMs;
+
+                if (_lastTimeSyncFailLog == DateTime.MinValue || _lastTimeSyncFailLog.AddMinutes(1) < DateTime.UtcNow)
+                {
+                    _lastTimeSyncFailLog = DateTime.UtcNow;
+                    string snippet = resTime == null ? "" : (resTime.Length > 200 ? resTime.Substring(0, 200) : resTime);
+                    SendLogMessage("Binance Spot: time sync failed, source=" + source + ". Response: [" + snippet + "]"
+                        + (_timeSynced ? ", stale base kept" : ""),
+                        LogMessageType.Error);
+                }
+
+                return false;
+            }
+
+            if (rttMs > RttCutoffMs)
+            {
+                _syncRetryAfterTickMs = Environment.TickCount64 + TimeSyncRetryBackoffMs;
+                SendLogMessage("Binance Spot: time sync response dropped, rttMs=" + rttMs + " source=" + source
+                    + (_timeSynced ? ", stale base kept" : ""),
+                    LogMessageType.Error);
+                return false;
+            }
+
+            long wallNowMs = WallNowMs();
+            _serverTimeAtSyncMs = ComputeTimeBaseMs(serverTimeMs, rttMs);
+            _syncTickMs = Environment.TickCount64;
+            _wallAtSyncMs = wallNowMs;
+            _serverTimeOffset = TimeSpan.FromMilliseconds(_serverTimeAtSyncMs - wallNowMs);
+            _lastServerTimeSync = DateTime.UtcNow;
+            _timeSynced = true;
+            _clockDriftWarned = false;
+
+            SendLogMessage("Binance Spot: sync-applied source=" + source
+                + " rttMs=" + rttMs
+                + " rttHalfMs=" + rttMs / 2
+                + " offsetMs=" + (long)Math.Round(_serverTimeOffset.TotalMilliseconds)
+                + " syncedAtUtc=" + _lastServerTimeSync.ToString("HH:mm:ss.fff"), LogMessageType.System);
+
+            return true;
+        }
+
+        private static readonly byte[] _ed25519Pkcs8Prefix = new byte[]
+        {
+            0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20
+        };
+
+        // Binance fixes the algorithm to the key material. The connector must not assume it
+        internal static int DetectSecretKind(string secretKey)
+        {
+            if (string.IsNullOrWhiteSpace(secretKey))
+            {
+                return 0;
+            }
+
+            if (secretKey.IndexOf("-----BEGIN ", StringComparison.Ordinal) >= 0)
+            {
+                return 2;
+            }
+
+            byte[] decoded = new byte[secretKey.Length];
+
+            if (Convert.TryFromBase64String(secretKey, decoded, out int written) && written >= _ed25519Pkcs8Prefix.Length + 32)
+            {
+                bool prefix = true;
+
+                for (int i = 0; i < _ed25519Pkcs8Prefix.Length; i++)
+                {
+                    if (decoded[i] != _ed25519Pkcs8Prefix[i])
+                    {
+                        prefix = false;
+                        break;
+                    }
+                }
+
+                if (prefix)
+                {
+                    return 2;
+                }
+            }
+
+            return 1;
+        }
+
+        internal static bool TryImportEd25519Secret(string secretKey)
+        {
+            try
+            {
+                byte[] der = new byte[secretKey.Length];
+
+                if (!Convert.TryFromBase64String(StripPemPrivateKeyArmor(secretKey), der, out int written) || written != 48)
+                {
+                    return false;
+                }
+
+                for (int i = 0; i < _ed25519Pkcs8Prefix.Length; i++)
+                {
+                    if (der[i] != _ed25519Pkcs8Prefix[i])
+                    {
+                        return false;
+                    }
+                }
+
+                using (Key key = Key.Import(SignatureAlgorithm.Ed25519, ExtractRawPrivateKeyFromPKCS8(der), KeyBlobFormat.RawPrivateKey))
+                {
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+                return false; // contract to callers: malformed key is false, not an exception
+            }
+        }
+
+        private static string StripPemPrivateKeyArmor(string secretKey)
+        {
+            if (string.IsNullOrEmpty(secretKey))
+            {
+                return secretKey;
+            }
+
+            int begin = secretKey.IndexOf("-----BEGIN", StringComparison.Ordinal);
+            int end = secretKey.IndexOf("-----END", StringComparison.Ordinal);
+
+            if (begin < 0 || end < 0 || end <= begin)
+            {
+                return secretKey;
+            }
+
+            string body = secretKey.Substring(begin, end - begin);
+            int newline = body.IndexOf('\n');
+
+            if (newline >= 0)
+            {
+                body = body.Substring(newline + 1);
+            }
+
+            return body.Replace("\r", "").Replace("\n", "").Replace(" ", "");
+        }
+
+        internal static string SignHmacSha256(string payload, string secretKey)
+        {
+            using (HMACSHA256 hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secretKey)))
+            {
+                byte[] signature = hmac.ComputeHash(Encoding.UTF8.GetBytes(payload));
+                return Convert.ToHexString(signature).ToLowerInvariant();
+            }
+        }
+
+        internal static string SignPayloadWithSecret(string payload, string secretKey)
+        {
+            int kind = DetectSecretKind(secretKey);
+
+            if (kind == 0)
+            {
+                throw new ArgumentException("Signing secret is empty", nameof(secretKey));
+            }
+
+            if (kind == 1)
+            {
+                return SignHmacSha256(payload, secretKey);
+            }
+
+            return SignEd25519WithSecret(payload, secretKey);
+        }
+
+        private static string SignEd25519WithSecret(string payload, string secretKey)
+        {
+            byte[] der = Convert.FromBase64String(StripPemPrivateKeyArmor(secretKey));
+            byte[] rawKey = ExtractRawPrivateKeyFromPKCS8(der);
+            SignatureAlgorithm algorithm = SignatureAlgorithm.Ed25519;
+
+            using (Key key = Key.Import(algorithm, rawKey, KeyBlobFormat.RawPrivateKey))
+            {
+                byte[] signature = algorithm.Sign(key, Encoding.ASCII.GetBytes(payload));
+                return Convert.ToBase64String(signature);
+            }
+        }
+
+        // Signed message drops the leading '?'. Signature is lower-case hex (rest-api.md)
+        internal static string BuildHmacSignedQuery(string query, string timestamp, string secretKey, string apiKey)
+        {
+            string trimmed = (query ?? "").TrimStart('?');
+            string separator = trimmed.Length == 0 ? "" : "&";
+            string signature = SignHmacSha256(trimmed + separator + "timestamp=" + timestamp, secretKey);
+            return (query ?? "") + separator + "timestamp=" + timestamp + "&signature=" + signature;
+        }
+
+        // SIGNED WS params are signed ad hoc over an alphabetical key=value payload (web-socket-api.md). Id is passed in: both private sockets share the frame format
+        internal static string BuildHmacUserDataSubscribeFrame(string id, string apiKey, string timestamp, string secretKey, string filter)
+        {
+            string signedPayload = "apiKey=" + apiKey + (string.IsNullOrEmpty(filter) ? "" : "&filter=" + filter) + "&timestamp=" + timestamp;
+            string signature = SignHmacSha256(signedPayload, secretKey);
+            string filterParam = string.IsNullOrEmpty(filter) ? "" : "\"filter\": \"" + filter + "\", ";
+            return "{\"id\": \"" + id + "\", \"method\": \"userDataStream.subscribe.signature\", \"params\": {\"apiKey\": \"" + apiKey + "\", " + filterParam + "\"timestamp\": " + timestamp + ", \"signature\": \"" + signature + "\"}}";
         }
 
         public string SignEd25519(string payload)
         {
             try
             {
-                byte[] privateKeyBytes = Convert.FromBase64String(SecretKey);
+                byte[] privateKeyBytes = Convert.FromBase64String(StripPemPrivateKeyArmor(SecretKey));
                 byte[] payloadBytes = Encoding.ASCII.GetBytes(payload);
                 var algorithm = SignatureAlgorithm.Ed25519;
 
@@ -3319,10 +4271,28 @@ namespace OsEngine.Market.Servers.Binance.Spot
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "BinanceSpot";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

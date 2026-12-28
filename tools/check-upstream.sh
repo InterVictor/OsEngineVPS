@@ -4,14 +4,14 @@
 #
 # Usage: bash check-upstream.sh
 #   FORK_DIR     fork checkout             (default: репозиторий со скриптом)
-#   FORK_BRANCH  branch to compare with    (default osengine-vps)
+#   FORK_BRANCH  branch to compare with    (default main)
 #   SERVER_LIST  server source list        (default: headless/files.txt этого репозитория)
 
 set -euo pipefail
 
 _SELF=$(cd "$(dirname "$0")/.." && { pwd -W 2>/dev/null || pwd; })
 FORK_DIR=${FORK_DIR:-$_SELF}
-FORK_BRANCH=${FORK_BRANCH:-osengine-vps}
+FORK_BRANCH=${FORK_BRANCH:-main}
 SERVER_LIST=${SERVER_LIST:-$_SELF/headless/files.txt}
 UPSTREAM=https://github.com/AlexWan/OsEngine.git
 PREFIX=project/OsEngine/
@@ -43,7 +43,7 @@ if [ "$COUNT" = "0" ]; then
 fi
 
 echo
-git log --format='  %h %cd %s' --date=short "$BASE"..FETCH_HEAD | head -40
+git log --format='  %h %cd %s' --date=short "$BASE"..FETCH_HEAD | head -40 || true  # head closes the pipe early: SIGPIPE + pipefail must not end the script
 [ "$COUNT" -gt 40 ] && echo "  ... and $((COUNT - 40)) more"
 
 git diff --name-only "$BASE" FETCH_HEAD | sed "s#^$PREFIX##" | sort > "$TMP/upstream"

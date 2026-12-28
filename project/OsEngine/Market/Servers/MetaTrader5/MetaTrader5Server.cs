@@ -181,7 +181,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                     SendLogMessage("Disconnected.", LogMessageType.System);
 
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -269,10 +269,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                     return;
                 }
 
-                if (SecurityEvent != null)
-                {
-                    SecurityEvent(_securities);
-                }
+                SecurityEvent?.Invoke(_securities);
 
                 SendLogMessage(OsLocalization.Market.Message52 + _securities.Count, LogMessageType.System);
             }
@@ -528,10 +525,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                         CalculatePriceStep(ref sec);
                     }
 
-                    if (SecurityEvent != null)
-                    {
-                        SecurityEvent(_securities);
-                    }
+                    SecurityEvent?.Invoke(_securities);
 
                     Thread.Sleep(60000);
                 }
@@ -1035,7 +1029,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
 
                             SendLogMessage($"Пришел трейд: {trade.NumberTrade}, orderId: {trade.NumberOrderParent}, Type: {myTransaction.Trans.Type}, Sec: {trade.SecurityNameCode}", LogMessageType.System);
 
-                            MyTradeEvent.Invoke(trade);
+                            MyTradeEvent?.Invoke(trade);
                         }
                     }
                 }
@@ -1093,7 +1087,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
 
                         SendLogMessage($"Пришел ордер: {order.NumberMarket}, state: {order.State}, Type: {myTransaction.Trans.Type}, Sec:{order.SecurityNameCode}, Real", LogMessageType.System);
 
-                        MyOrderEvent.Invoke(order);
+                        MyOrderEvent?.Invoke(order);
                         return;
                     }
 
@@ -1147,7 +1141,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
 
                         SendLogMessage($"Пришел ордер: {order.NumberMarket}, state: {order.State}, Type: {myTransaction.Trans.Type}, Sec: {order.SecurityNameCode}, History", LogMessageType.System);
 
-                        MyOrderEvent.Invoke(order);
+                        MyOrderEvent?.Invoke(order);
                         return;
                     }
 
@@ -1483,7 +1477,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
 
                     SendLogMessage($"SendOrder fail. Error code - {orderCheckResult.Retcode}. Comment - {orderCheckResult.Comment} | Error - {(ErrorCode)error}", LogMessageType.System);
 
-                    MyOrderEvent.Invoke(order);
+                    MyOrderEvent?.Invoke(order);
 
                     return;
                 }
@@ -1508,14 +1502,14 @@ namespace OsEngine.Market.Servers.MetaTrader5
 
                     SendLogMessage($"SendOrder fail. Error code - {orderResult.Retcode}. Comment - {orderResult.Comment}", LogMessageType.System);
 
-                    MyOrderEvent.Invoke(order);
+                    MyOrderEvent?.Invoke(order);
                 }
             }
             catch (Exception ex)
             {
                 SendLogMessage($"Error SendOrder: {ex.ToString()}", LogMessageType.Error);
                 order.State = OrderStateType.Fail;
-                MyOrderEvent.Invoke(order);
+                MyOrderEvent?.Invoke(order);
             }
         }
 
@@ -1542,7 +1536,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                     order.TimeCancel = order.TimeCallBack;
                 }
 
-                MyOrderEvent.Invoke(order);
+                MyOrderEvent?.Invoke(order);
                 return true;
             }
             catch (Exception ex)
@@ -1723,7 +1717,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                         order.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    MyOrderEvent.Invoke(order);
+                    MyOrderEvent?.Invoke(order);
                 }
             }
             catch (Exception ex)
@@ -1877,7 +1871,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                                         trade.SecurityNameCode = _mtApiClient.HistoryDealGetString(dealTicket, ENUM_DEAL_PROPERTY_STRING.DEAL_SYMBOL);
                                         trade.Side = (ENUM_DEAL_TYPE)_mtApiClient.HistoryDealGetInteger(dealTicket, ENUM_DEAL_PROPERTY_INTEGER.DEAL_TYPE) == ENUM_DEAL_TYPE.DEAL_TYPE_BUY ? Side.Buy : Side.Sell;
 
-                                        MyTradeEvent.Invoke(trade);
+                                        MyTradeEvent?.Invoke(trade);
                                     }
                                 }
                             }
@@ -1913,7 +1907,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                             order.TypeOrder = OrderPriceType.Limit;
                         }
 
-                        MyOrderEvent.Invoke(order);
+                        MyOrderEvent?.Invoke(order);
                         return order.State;
                     }
                 }
@@ -1971,7 +1965,7 @@ namespace OsEngine.Market.Servers.MetaTrader5
                         order.TypeOrder = OrderPriceType.Limit;
                     }
 
-                    MyOrderEvent.Invoke(order);
+                    MyOrderEvent?.Invoke(order);
                     return order.State;
                 }
 
@@ -1990,7 +1984,28 @@ namespace OsEngine.Market.Servers.MetaTrader5
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent?.Invoke(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "MetaTrader5";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

@@ -3,11 +3,20 @@
  * Ваши права на использование кода регулируются данной лицензией http://o-s-a.net/doc/license_simple_engine.pdf
 */
 
+using OsEngine.Entity;
+using OsEngine.Logging;
+using OsEngine.Market.ServerEncryption;
+using OsEngine.MCP.Json;
+using OsEngine.MCP.Modules;
+using OsEngine.OsCapitalAllocation;
+using OsEngine.OsData;
+using OsEngine.OsOptimizer;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -16,14 +25,7 @@ using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 using OsEngine.Alerts;
-using OsEngine.Entity;
-using OsEngine.Logging;
 using OsEngine.Market;
-using OsEngine.Market.ServerEncryption;
-using OsEngine.MCP.Json;
-using OsEngine.MCP.Modules;
-using OsEngine.OsData;
-using OsEngine.OsOptimizer;
 using OsEngine.PrimeSettings;
 
 namespace OsEngine.MCP
@@ -49,6 +51,19 @@ namespace OsEngine.MCP
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
         };
 
+        // BUG-0138: единый вывод FullLog (K4) — кириллица дословно, без \uXXXX-дрифта
+        private static readonly JavaScriptEncoder FullLogEncoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
+
+        private static readonly JsonSerializerOptions FullLogJsonOptions = new JsonSerializerOptions
+        {
+            Encoder = FullLogEncoder
+        };
+
+        private static readonly JsonWriterOptions FullLogWriterOptions = new JsonWriterOptions
+        {
+            Encoder = FullLogEncoder
+        };
+
         private HttpListener _listener;
         private CancellationTokenSource _cts;
         private Task _listenerTask;
@@ -56,6 +71,9 @@ namespace OsEngine.MCP
         private readonly int _port;
         private readonly List<SseClient> _sseClients = new List<SseClient>();
         private readonly object _sseClientsLocker = new object();
+
+        // тестовый хук, вызывается между регистрацией v1-SSE клиента и welcome-кадром; null = production
+        internal static Action V1WelcomeHookForTests;
 
         // сессии Streamable HTTP (v2): id -> состояние сессии
         private readonly ConcurrentDictionary<string, StreamableSession> _sessions = new ConcurrentDictionary<string, StreamableSession>();
@@ -84,6 +102,8 @@ namespace OsEngine.MCP
         private readonly ProxyApi _proxyApi;
         private readonly OptimizerApi _optimizerApi;
         private readonly EncryptionApi _encryptionApi;
+        private readonly UpdateApi _updateApi;
+        private readonly CapitalAllocationApi _capitalAllocationApi;
         private readonly McpProtocolApi _protocolApi;
 
         private readonly Func<McpTerminalStatus> _getTerminalStatus;
@@ -187,6 +207,10 @@ namespace OsEngine.MCP
             _encryptionApi = new EncryptionApi();
             _encryptionApi.NewLogMessageEvent += EncryptionApi_NewLogMessageEvent;
 
+            _updateApi = new UpdateApi(publishEvent, _stopTerminal);
+            _updateApi.NewLogMessageEvent += UpdateApi_NewLogMessageEvent;
+            _capitalAllocationApi = new CapitalAllocationApi();
+
             _protocolApi = new McpProtocolApi(request => ExecuteTool(request));
             _protocolApi.NewLogMessageEvent += ProtocolApi_NewLogMessageEvent;
 
@@ -208,6 +232,8 @@ namespace OsEngine.MCP
             _protocolApi.RegisterToolProvider(_proxyApi);
             _protocolApi.RegisterToolProvider(_optimizerApi);
             _protocolApi.RegisterToolProvider(_encryptionApi);
+            _protocolApi.RegisterToolProvider(_updateApi);
+            _protocolApi.RegisterToolProvider(_capitalAllocationApi);
         }
 
         #endregion
@@ -271,6 +297,10 @@ namespace OsEngine.MCP
                     {
                         try
                         {
+                            // Abort перед Close: Close имеет flush-семантику и на клиенте, зависшем
+                            // в Write, повис бы сам (факт BUG-0327). Клиент, зависший между фан-аутами,
+                            // ещё в списке (heartbeat снимет его только на следующем тике) (BUG-0330)
+                            client.Response.Abort();
                             client.Response.Close();
                         }
                         catch
@@ -279,6 +309,13 @@ namespace OsEngine.MCP
                         }
                     }
                     _sseClients.Clear();
+                }
+
+                // v2-стримы дорываются тем же путём: GET-поток, зависший в Write, пережил бы Stop
+                // и освободился только вместе с процессом (BUG-0327)
+                foreach (string streamSession in _streamableStreams.Keys)
+                {
+                    CloseStreamableStream(streamSession);
                 }
 
                 Log.ProcessMessage("MCP API stopped", LogMessageType.System);
@@ -314,11 +351,29 @@ namespace OsEngine.MCP
 
             try
             {
-                client.Response.OutputStream.Write(bytes, 0, bytes.Length);
-                client.Response.OutputStream.Flush();
+                // Гард зовём на хосте-владельце клиента: единственный лог разрыва принадлежит его
+                // логу; в production на этом пути owner всегда == this (BUG-0330)
+                McpMaster host = client.Owner ?? this;
+                if (!host.TryWriteSse(client.Response, bytes))
+                {
+                    // Сталл welcome-кадра: pool-воркер отпущен гардом, коннект рвём Abort-ом —
+                    // Close на висяке завис бы сам; флаг будит keep-alive цикл ProcessSse (BUG-0294)
+                    client.IsClosed = true;
+                    try
+                    {
+                        client.Response.Abort();
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+                    return;
+                }
             }
             catch
             {
+                // First event at connect hit a dead client: mark it so the keep-alive loop exits
+                client.IsClosed = true;
                 try
                 {
                     client.Response.Close();
@@ -420,6 +475,11 @@ namespace OsEngine.MCP
             Log.ProcessMessage(message, type);
         }
 
+        private void UpdateApi_NewLogMessageEvent(string message, LogMessageType type)
+        {
+            Log.ProcessMessage(message, type);
+        }
+
         private void ProtocolApi_NewLogMessageEvent(string message, LogMessageType type)
         {
             Log.ProcessMessage(message, type);
@@ -445,11 +505,26 @@ namespace OsEngine.MCP
                     SseClient client = _sseClients[i];
                     try
                     {
-                        client.Response.OutputStream.Write(bytes, 0, bytes.Length);
-                        client.Response.OutputStream.Flush();
+                        if (!TryWriteSse(client.Response, bytes))
+                        {
+                            // Сталл: writer покинут гардом, разрыв только Abort-ом (Close flush-ется
+                            // и сам виснет на висяке, BUG-0327); флаг будит keep-alive цикл (BUG-0294)
+                            client.IsClosed = true;
+                            try
+                            {
+                                client.Response.Abort();
+                            }
+                            catch
+                            {
+                                // ignore
+                            }
+                            _sseClients.RemoveAt(i);
+                        }
                     }
                     catch
                     {
+                        // Abort detected on heartbeat write: must release the client's ProcessSse keep-alive thread
+                        client.IsClosed = true;
                         try
                         {
                             client.Response.Close();
@@ -496,8 +571,7 @@ namespace OsEngine.MCP
                     continue;
                 }
 
-                pair.Value.Outgoing.Enqueue(frame);
-                pair.Value.Signal.Set();
+                EnqueueToStream(pair.Value, frame);
             }
         }
 
@@ -584,9 +658,74 @@ namespace OsEngine.MCP
                 string dataJson = JsonSerializer.Serialize(notification, JsonOptions);
                 string frame = $"event: message\ndata: {dataJson}\n\n";
 
-                pair.Value.Outgoing.Enqueue(frame);
-                pair.Value.Signal.Set();
+                EnqueueToStream(pair.Value, frame);
             }
+        }
+
+        // BUG-0320: кап очереди v2-SSE. Продюсеры обязаны оставаться fire-and-forget
+        // (блокирующая очередь вернула бы недуг 0305: зависший клиент вешает издателя/UI),
+        // поэтому при переполнении вытесняем старейшие кадры. Кадры — JSON-RPC notifications
+        // без нумерации, прогресс latest-wins: потеря старых протокол не ломает, клиент добирает pull-запросом.
+        private const long MaxOutgoingFrames = 8192;
+
+        // хуки тестопригодности стенда bug-0320: null = реальные часы
+        internal static Func<long> DropLogClock;
+        internal static int DropLogThrottleMs = 30000;
+
+        // хук тестопригодности стенда bug-0331: вызывается сразу после регистрации v2-SSE стрима, null = production
+        internal static Action WelcomeFrameHookForTests;
+
+        private void EnqueueToStream(StreamableStream stream, string frame)
+        {
+            try
+            {
+                ConcurrentQueue<string> queue = stream.Outgoing;
+                long dropped = 0;
+
+                while ((long)queue.Count >= MaxOutgoingFrames && queue.TryDequeue(out _))
+                {
+                    dropped++;
+                }
+
+                queue.Enqueue(frame);
+
+                // транзитное превышение от параллельных продюсеров срезается после Enqueue — финал не выше капа
+                while ((long)queue.Count > MaxOutgoingFrames && queue.TryDequeue(out _))
+                {
+                    dropped++;
+                }
+
+                if (dropped > 0)
+                {
+                    Interlocked.Add(ref stream.Dropped, dropped);
+                    LogDropsThrottled(stream);
+                }
+            }
+            finally
+            {
+                // исключение из дроп-пути/лога не должно глотать пробуждение потребителя
+                stream.Signal.Set();
+            }
+        }
+
+        // лог дропов на стрим: первый сразу, далее не чаще раза в DropLogThrottleMs (0 = ещё не логировали)
+        private void LogDropsThrottled(StreamableStream stream)
+        {
+            Func<long> clock = DropLogClock;
+            long now = clock != null ? clock() : Environment.TickCount64;
+            long last = Interlocked.Read(ref stream.LastDropLogTicks);
+
+            if (last != 0 && now - last < DropLogThrottleMs)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref stream.LastDropLogTicks, now, last) != last)
+            {
+                return;
+            }
+
+            Log.ProcessMessage($"[StreamableHttp] session={stream.SessionId} outgoing queue full (cap {MaxOutgoingFrames}), dropped {Interlocked.Read(ref stream.Dropped)} oldest frames", LogMessageType.Connect);
         }
 
         private static string MapEventLevel(string eventName)
@@ -642,6 +781,11 @@ namespace OsEngine.MCP
         }
 
         private OptimizerMaster _optimizerMaster;
+
+        public void SetCapitalAllocationMaster(CapitalAllocationMaster master)
+        {
+            _capitalAllocationApi?.AttachToMaster(master);
+        }
 
         #endregion
 
@@ -771,20 +915,79 @@ namespace OsEngine.MCP
             }
             catch (Exception error)
             {
-                Log.ProcessMessage(error.ToString(), LogMessageType.Error);
-                try
+                if (IsClientAbort(error))
                 {
-                    if (response != null)
+                    // штатный обрыв клиента: 500 в мёртвый сокет не отправляем, уровень Connect (BUG-0292)
+                    Log.ProcessMessage($"[MCP] client aborted request {request?.HttpMethod} {path}: {error.Message}", LogMessageType.Connect);
+                }
+                else
+                {
+                    Log.ProcessMessage(error.ToString(), LogMessageType.Error);
+                    try
                     {
-                        SendError(response, 500, "Internal server error");
-                        LogRequest(request, response, path);
+                        if (response != null)
+                        {
+                            SendError(response, 500, "Internal server error");
+                            LogRequest(request, response, path);
+                        }
+                    }
+                    catch
+                    {
+                        // ignore
                     }
                 }
-                catch
+            }
+        }
+
+        /// <summary>
+        /// Штатный обрыв соединения клиентом (transport abort), а не ошибка серверной логики. BUG-0292.
+        /// </summary>
+        private static bool IsClientAbort(Exception error)
+        {
+            // Ограничение глубины защиты от испорченной цепи InnerException (цикл) — false без зависания
+            int maxChainDepth = 32;
+            bool underIOException = false;
+
+            for (Exception e = error; e != null; e = e.InnerException)
+            {
+                if (maxChainDepth-- <= 0)
                 {
-                    // ignore
+                    return false;
+                }
+
+                if (e is HttpListenerException listenerError)
+                {
+                    // ERROR_OPERATION_ABORTED, ERROR_CONNECTION_REFUSED, ERROR_NETNAME_DELETED,
+                    // ERROR_PIPE_NOT_AVAILABLE, WSAECONNABORTED, WSAECONNRESET
+                    // 1229 ERROR_NETWORK_UNREACHABLE: http.sys/.NET 10 даёт его на write в мёртвое соединение — факт repro Artifacts/Tests/bug-0292-stand/repro-fact.txt
+                    int code = listenerError.ErrorCode;
+                    if (code == 995 || code == 1225 || code == 64 || code == 232 || code == 10053 || code == 10054 || code == 1229)
+                    {
+                        return true;
+                    }
+                }
+                else if (underIOException && e is SocketException socketError)
+                {
+                    // по ТЗ SocketException считается обрывом только в цепи IOException
+                    switch (socketError.SocketErrorCode)
+                    {
+                        case SocketError.Interrupted:
+                        case SocketError.ConnectionAborted:
+                        case SocketError.ConnectionReset:
+                        case SocketError.NotConnected:
+                        case SocketError.NetworkDown:
+                        case SocketError.HostDown:
+                            return true;
+                    }
+                }
+
+                if (e is IOException)
+                {
+                    underIOException = true;
                 }
             }
+
+            return false;
         }
 
         private void LogRequest(HttpListenerRequest request, HttpListenerResponse response, string path)
@@ -896,7 +1099,7 @@ namespace OsEngine.MCP
 
             if (McpSettings.IsFullLogEnabled)
             {
-                Log.ProcessMessage($"[FullLog] RPC request body: {body}", LogMessageType.System);
+                Log.ProcessMessage($"[FullLog] RPC request body: {SanitizeSecretsForLog(body)}", LogMessageType.System);
             }
 
             McpJsonRpcResponse rpcResponse = null;
@@ -963,18 +1166,188 @@ namespace OsEngine.MCP
 
             if (McpSettings.IsFullLogEnabled)
             {
-                JsonSerializerOptions logOptions = new JsonSerializerOptions
-                {
-                    Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-                };
-                string responseJson = JsonSerializer.Serialize(rpcResponse, logOptions);
-                Log.ProcessMessage($"[FullLog] RPC response: {responseJson}", LogMessageType.System);
+                string responseJson = JsonSerializer.Serialize(rpcResponse, FullLogJsonOptions);
+                Log.ProcessMessage($"[FullLog] RPC response: {SanitizeSecretsForLog(responseJson)}", LogMessageType.System);
             }
 
             SendJson(response, 200, rpcResponse, true);
         }
 
         private const string SupportedProtocolVersion = "2024-11-05";
+
+        #region FullLog sanitization
+
+        // BUG-0138: FullLog пишет тела запросов/ответов — секреты маскируются на стороне записи в лог.
+        // Fail-closed: не-JSON/битое/слишком глубокое тело → плейсхолдер с длиной, никогда не raw.
+        // Возвращает тело БЕЗ префикса «[FullLog]» — префикс остаётся в строке лога у колл-сайта.
+        internal static string SanitizeSecretsForLog(string json)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    return "<empty body>";
+                }
+
+                using JsonDocument document = JsonDocument.Parse(json);
+                using MemoryStream stream = new MemoryStream();
+                using (Utf8JsonWriter writer = new Utf8JsonWriter(stream, FullLogWriterOptions))
+                {
+                    WriteSanitized(writer, document.RootElement);
+                }
+
+                return Encoding.UTF8.GetString(stream.ToArray());
+            }
+            catch (Exception error)
+            {
+                return $"<non-json body: {error.GetType().Name}, {Encoding.UTF8.GetByteCount(json ?? string.Empty)} bytes>";
+            }
+        }
+
+        // JsonDocument+Utf8JsonWriter: дубликаты ключей и порядок сохранены, числа raw-токеном без дрейфа
+        private static void WriteSanitized(Utf8JsonWriter writer, JsonElement element)
+        {
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    writer.WriteStartObject();
+                    foreach (JsonProperty property in element.EnumerateObject())
+                    {
+                        writer.WritePropertyName(property.Name);
+                        if (IsSecretKey(property.Name)
+                            || (property.NameEquals("value") && IsSecretParameterObject(element)))
+                        {
+                            WriteMasked(writer, property.Value);
+                        }
+                        else if (property.Value.ValueKind == JsonValueKind.String && property.Name.Equals("Text", StringComparison.OrdinalIgnoreCase))
+                        {
+                            writer.WriteStringValue(SanitizeEmbeddedJsonString(property.Value.GetString()));
+                        }
+                        else
+                        {
+                            WriteSanitized(writer, property.Value);
+                        }
+                    }
+                    writer.WriteEndObject();
+                    break;
+
+                case JsonValueKind.Array:
+                    writer.WriteStartArray();
+                    foreach (JsonElement item in element.EnumerateArray())
+                    {
+                        WriteSanitized(writer, item);
+                    }
+                    writer.WriteEndArray();
+                    break;
+
+                case JsonValueKind.String:
+                    writer.WriteStringValue(element.GetString());
+                    break;
+
+                case JsonValueKind.Number:
+                    writer.WriteRawValue(element.GetRawText());
+                    break;
+
+                case JsonValueKind.True:
+                case JsonValueKind.False:
+                    writer.WriteBooleanValue(element.GetBoolean());
+                    break;
+
+                default:
+                    writer.WriteNullValue();
+                    break;
+            }
+        }
+
+        // эхо инструментов лежит JSON-строкой в Text: ключи секретов внутри него иначе уходят в дамп открытыми; shortcut: JSON под другими ключами не вскрывается
+        private static string SanitizeEmbeddedJsonString(string text)
+        {
+            string trimmed = text.TrimStart();
+            if (trimmed.Length == 0 || (trimmed[0] != '{' && trimmed[0] != '['))
+            {
+                return text;
+            }
+
+            try
+            {
+                using JsonDocument document = JsonDocument.Parse(text);
+                using MemoryStream stream = new MemoryStream();
+                using (Utf8JsonWriter writer = new Utf8JsonWriter(stream, FullLogWriterOptions))
+                {
+                    WriteSanitized(writer, document.RootElement);
+                }
+
+                return Encoding.UTF8.GetString(stream.ToArray());
+            }
+            catch (Exception)
+            {
+                return $"<embedded payload: unparsable, {Encoding.UTF8.GetByteCount(text)} bytes>";
+            }
+        }
+
+        // Strings follow the MaskSecret canon; a non-string under a secret field goes fully into "****".
+        private static void WriteMasked(Utf8JsonWriter writer, JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.String)
+            {
+                writer.WriteStringValue(ServerInstanceApi.MaskSecret(element.GetString()));
+            }
+            else
+            {
+                writer.WriteStringValue("****");
+            }
+        }
+
+        private static bool IsSecretKey(string name)
+        {
+            return name.Equals("password", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("apikey", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("api_key", StringComparison.OrdinalIgnoreCase)
+                // BUG-0421: public key — partial credential identifier, masked in FullLog dumps too
+                || name.Equals("public_key", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("publickey", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("token", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("secret", StringComparison.OrdinalIgnoreCase)
+                // login прокси-конфига и username-формы уходят в FullLog-дампы открытым текстом (proxy_create/proxy_set_settings)
+                || name.Equals("login", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("username", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("user_name", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // set_params request: секрет по имени параметра (тип в запросе не приходит); shortcut: неговорящее имя (NinjaTrader «Port») не ловится.
+        // BUG-0421: имя Public key (и ключевые формы api/public key) — тоже секрет, частичный идентификатор.
+        // BUG-0424: «Api key» Polygon (с пробелом) — ниже через contains "api key"; «Client Secret»/«Request Token» уже ловятся clause secret/token.
+        // На проводе tool-эхо — строка content[].text: JSON-кандидат под ключом Text вскрывается рекурсивно; на source эхо уже маскировано; type=="Password" — defense-in-depth на прямом result.
+        private static bool IsSecretParameterObject(JsonElement element)
+        {
+            if (element.TryGetProperty("type", out JsonElement type)
+                && type.ValueKind == JsonValueKind.String
+                && type.GetString() == "Password")
+            {
+                return true;
+            }
+
+            if (element.TryGetProperty("name", out JsonElement name)
+                && name.ValueKind == JsonValueKind.String)
+            {
+                string paramName = name.GetString() ?? string.Empty;
+                return paramName.Contains("password", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("token", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("secret", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("hash", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("passphrase", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("public key", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("public_key", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("publickey", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("apikey", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("api_key", StringComparison.OrdinalIgnoreCase)
+                    || paramName.Contains("api key", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
+        #endregion
 
         private void ProcessStreamableHttp(HttpListenerRequest request, HttpListenerResponse response, bool lockedMode = false)
         {
@@ -1028,6 +1401,9 @@ namespace OsEngine.MCP
                 }
 
                 // notification / response -> 202 Accepted без тела
+                // shortcut: заголовочный Close без тела не гардим; парный v1-аналог — ProcessJsonRpc
+                // (стр.1107-1108 в базе 6428eb062); риск нулевого окна на пакет заголовков минимален,
+                // апгрейд — в TryWriteResponse, если по логам висяк на 202-пути появится
                 if (rpcRequest.Id == null)
                 {
                     if (rpcRequest.Method != null)
@@ -1093,14 +1469,22 @@ namespace OsEngine.MCP
             }
             catch (Exception error)
             {
-                Log.ProcessMessage(error.ToString(), LogMessageType.Error);
-                try
+                if (IsClientAbort(error))
                 {
-                    SendError(response, 500, "Internal server error");
+                    // штатный обрыв клиента: 500 в мёртвый сокет не отправляем, уровень Connect (BUG-0292)
+                    Log.ProcessMessage($"[StreamableHttp] client aborted request {request?.HttpMethod} /api/v2/mcp: {error.Message}", LogMessageType.Connect);
                 }
-                catch
+                else
                 {
-                    // ignore
+                    Log.ProcessMessage(error.ToString(), LogMessageType.Error);
+                    try
+                    {
+                        SendError(response, 500, "Internal server error");
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
                 }
             }
         }
@@ -1205,18 +1589,39 @@ namespace OsEngine.MCP
             response.Headers.Add("Cache-Control", "no-cache");
             response.StatusCode = 200;
 
-            StreamableStream stream = new StreamableStream { Response = response };
-            _streamableStreams[session] = stream;
+            StreamableStream stream = new StreamableStream { Response = response, SessionId = session };
 
-            // как и в v1 (ProcessSse), шлём terminal.launched сразу при подключении
-            stream.Outgoing.Enqueue(BuildMessageFrame("terminal.launched", GetTerminalStatusSafe()));
-
+            // Регистрация внутри try: иначе бросок между регистрацией и try оставляет осиротевшую запись —
+            // фантом в рассылке до DELETE/re-GET/Stop (BUG-0331); finally снимает своей compare-and-remove
             try
             {
+                _streamableStreams[session] = stream;
+
+                // BUG-0374: DELETE мог пройти между проверкой выше и регистрацией — он снял сессию и не
+                // нашёл ещё не зарегистрированный стрим. Пост-регистрационный re-check: сессия уже мертва —
+                // отвечаем 404 и снимаем свою регистрацию. Заголовки ещё не флашены (первый флаш — hello
+                // ниже), SendError до снятия: после Abort (в Close) ответ уже не уходит.
+                // Успевший пройти позже DELETE регистрацию найдёт в ProcessSessionDelete и закроет стрим сам.
+                // С 0331 re-check внутри try, а не до него: регистрация переехала в try (0331). Бросок от re-check не
+                // оставляет регистрации: finally делает тот же compare-and-remove, бросок разбирает catch ProcessRequest — сироты нет
+                if (!_sessions.ContainsKey(session))
+                {
+                    SendError(response, 404, "Session not found");
+                    CloseStreamableStream(session, stream);
+                    return;
+                }
+
+                WelcomeFrameHookForTests?.Invoke();
+
+                // как и в v1 (ProcessSse), шлём terminal.launched сразу при подключении
+                EnqueueToStream(stream, BuildMessageFrame("terminal.launched", GetTerminalStatusSafe()));
+
                 // SSE-комментарий сразу флашит заголовки, иначе клиент не получит их до первого события
                 byte[] hello = Encoding.UTF8.GetBytes(": connected\n\n");
-                response.OutputStream.Write(hello, 0, hello.Length);
-                response.OutputStream.Flush();
+                if (!TryWriteStreamable(response, hello, session))
+                {
+                    return;
+                }
 
                 // единственный поток, который пишет в этот response: разгребает очередь событий
                 while (!_cts.IsCancellationRequested)
@@ -1229,13 +1634,25 @@ namespace OsEngine.MCP
                         try
                         {
                             byte[] frameBytes = Encoding.UTF8.GetBytes(frame);
-                            response.OutputStream.Write(frameBytes, 0, frameBytes.Length);
-                            response.OutputStream.Flush();
+                            if (!TryWriteStreamable(response, frameBytes, session))
+                            {
+                                return;
+                            }
                             wroteData = true;
                         }
                         catch (Exception writeError)
                         {
-                            Log.ProcessMessage($"[StreamableHttp] write failed (session={session}): {writeError.Message}", LogMessageType.Error);
+                            if (IsClientAbort(writeError))
+                            {
+                                // штатный разрыв потока клиентом — Connect, а не Error-шум (BUG-0292); Message и ErrorCode сохраняем
+                                int abortCode = writeError is HttpListenerException abortListenerError ? abortListenerError.ErrorCode
+                                    : writeError.InnerException is HttpListenerException innerListenerError ? innerListenerError.ErrorCode : 0;
+                                Log.ProcessMessage($"[StreamableHttp] client stream closed (session={session}): {writeError.Message} (ErrorCode={abortCode})", LogMessageType.Connect);
+                            }
+                            else
+                            {
+                                Log.ProcessMessage($"[StreamableHttp] write failed (session={session}): {writeError.Message}", LogMessageType.Error);
+                            }
                             wroteData = false;
                             break;
                         }
@@ -1247,8 +1664,10 @@ namespace OsEngine.MCP
                         try
                         {
                             byte[] keepAlive = Encoding.UTF8.GetBytes(": keep-alive\n\n");
-                            response.OutputStream.Write(keepAlive, 0, keepAlive.Length);
-                            response.OutputStream.Flush();
+                            if (!TryWriteStreamable(response, keepAlive, session))
+                            {
+                                return;
+                            }
                         }
                         catch
                         {
@@ -1261,8 +1680,106 @@ namespace OsEngine.MCP
             }
             finally
             {
-                CloseStreamableStream(session);
+                CloseStreamableStream(session, stream);
             }
+        }
+
+        // Таймаут per-frame записи v2-SSE: 10 с НИЖЕ keep-alive цикла 15 с (WaitOne в ProcessStreamableSse),
+        // поэтому зависание видно за один виток; локальная запись — миллисекунды.
+        // Общий потолок и для одиночных POST-ответов: TryWriteResponse (BUG-0329).
+        // shortcut: порог константой, апгрейд — в конфигурацию, если живые клиенты начнут падать
+        private const int StreamableSendTimeoutMs = 10000;
+
+        // true = записано; false = клиент признан зависшим: лог уже написан, коннект разорвёт
+        // CloseStreamableStream в finally. Возврат вместо исключения — чтобы штатный разрыв висяка
+        // не дошёл ни до одного Error-логера (catch writeError и общий catch ProcessStreamableHttp),
+        // а Error уходит в SetNewErrorMessage -> окно ошибки + Beep.
+        private bool TryWriteStreamable(HttpListenerResponse response, byte[] bytes, string session)
+        {
+            // LongRunning здесь обязателен (BUG-0459): Task.Run на насыщении ThreadPool не стартует
+            // в StreamableSendTimeoutMs, и гард принимает это за зависшего клиента — убит оказывается
+            // здоровый подписчик. Dedicated-поток стартует запись немедленно; писатель здесь
+            // последовательный по одному, зависший гасится тем же потолком
+            Task write = Task.Factory.StartNew(() =>
+            {
+                response.OutputStream.Write(bytes, 0, bytes.Length);
+                response.OutputStream.Flush();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Exception reason;
+            try
+            {
+                // наблюдатель вешается ДО Wait/разрыва: покинутый воркер не должен остаться
+                // с UnobservedTaskException (урок BUG-0305); своего лога нет — один лог на разрыв ниже
+                write.ContinueWith(t => ObserveAbandonedWriter(t), TaskContinuationOptions.OnlyOnFaulted);
+
+                if (write.Wait(StreamableSendTimeoutMs))
+                {
+                    return true;
+                }
+                reason = new TimeoutException($"send blocked over {StreamableSendTimeoutMs} ms");
+            }
+            catch (AggregateException error)
+            {
+                // Wait на завершившемся сбоем Task даёт AggregateException: берём истинный тип,
+                // иначе имя исключения в логе теряется и его нечем сверять
+                reason = error.GetBaseException();
+            }
+
+            // единственный лог разрыва, уровень Connect (обывный обрыв клиента, см. BUG-0292/BUG-0305)
+            Log.ProcessMessage($"[StreamableHttp] client stream killed (session={session}, {reason.GetType().Name}: {reason.Message})", LogMessageType.Connect);
+            return false;
+        }
+
+        // Обращение к Task.Exception помечает исключение наблюдаемым. Отдельного лога здесь нет:
+        // маркер разрыва пишется один раз в TryWriteStreamable
+        private static void ObserveAbandonedWriter(Task abandoned)
+        {
+            abandoned.Exception?.GetType();
+        }
+
+        // Ограниченная по времени запись в v1-SSE (BUG-0330). Фан-аут SendEvent пишется под общим
+        // _sseClientsLocker: без гарда один zero-window клиент вешал под локом всех продюсеров
+        // (publishEvent, UI-путь) и морил v2-очереди — резидуал v1, куда гарды 0327/0329 не дошли.
+        // true = записано; false = клиент признан зависшим по таймауту: лог разрыва сделан, коллер
+        // рвёт коннект Abort-ом и снимает клиента. Сбой записи — rethrow истинного исключения:
+        // штатные catch путей сохраняют молчаливую семантику обрыва (урок BUG-0292: обрыв != Error).
+        private bool TryWriteSse(HttpListenerResponse response, byte[] bytes)
+        {
+            // LongRunning здесь обязателен (BUG-0459) — та же причина, что в TryWriteStreamable: на насыщении
+            // ThreadPool пул-запись не стартует в потолок, и fan-out SendEvent убивает здорового подписчика
+            // (эвиденс BUG-0459: kill@+12с при 512 блокерах). Гарантия 0330 сохранена: вызывающий ждёт тот же
+            // StreamableSendTimeoutMs и гасит зависшего kill-ом; фан-аут не блокируется на медленном дольше потолка
+            Task write = Task.Factory.StartNew(() =>
+            {
+                response.OutputStream.Write(bytes, 0, bytes.Length);
+                response.OutputStream.Flush();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Exception reason;
+            try
+            {
+                // наблюдатель вешается безусловно ДО Wait, на всех путях: покинутый на таймауте
+                // воркер не должен остаться с UnobservedTaskException (урок BUG-0305, прецеденты
+                // TryWriteStreamable/TryWriteResponse)
+                write.ContinueWith(t => ObserveAbandonedWriter(t), TaskContinuationOptions.OnlyOnFaulted);
+
+                if (write.Wait(StreamableSendTimeoutMs))
+                {
+                    return true;
+                }
+                reason = new TimeoutException($"send blocked over {StreamableSendTimeoutMs} ms");
+            }
+            catch (AggregateException error)
+            {
+                // Wait на завершившемся сбоем Task бросает AggregateException — коллеру истинный тип
+                throw error.GetBaseException();
+            }
+
+            // Единственный лог разрыва, Connect: обычный обрыв клиента, не ошибка (урок BUG-0292).
+            // Пишется в Log этого экземпляра: метод вызывают на хосте-владельце клиента
+            Log.ProcessMessage($"[MCP] v1 SSE client killed ({reason.GetType().Name}: {reason.Message})", LogMessageType.Connect);
+            return false;
         }
 
         private void CloseStreamableStream(string session)
@@ -1272,12 +1789,35 @@ namespace OsEngine.MCP
                 try
                 {
                     stream.Signal.Set();
-                    stream.Response.Close();
+                    // Abort вместо Close: Close имеет flush-семантику и сам блокируется на коннекте,
+                    // зависшем в Write (BUG-0327). Abort рвёт коннект немедленно и разблокирует писатель
+                    stream.Response.Abort();
                 }
                 catch
                 {
                     // ignore
                 }
+            }
+        }
+
+        // Самоликвидация GET-цикла (BUG-0328): снимаем ТОЛЬКО свою регистрацию.
+        // Если сессия уже перерегистрирована новым стримом — запись не трогаем:
+        // разрыв dying-стрима иначе рвёт живой (снятие по ключу их не различает).
+        // Свой response закрываем всегда: его писатель — этот покидающий поток, гонки с новым писателем нет
+        private void CloseStreamableStream(string session, StreamableStream expected)
+        {
+            // compare-and-remove: равенство KeyValuePair сверяет ключ и эталонное равенство значения
+            ((ICollection<KeyValuePair<string, StreamableStream>>)_streamableStreams)
+                .Remove(new KeyValuePair<string, StreamableStream>(session, expected));
+
+            try
+            {
+                expected.Signal.Set();
+                expected.Response.Abort();
+            }
+            catch
+            {
+                // ignore
             }
         }
 
@@ -1527,6 +2067,8 @@ namespace OsEngine.MCP
                     case "bot_screener_set_tab_state":
                     case "bot_screener_get_margin_policy":
                     case "bot_screener_set_margin_policy":
+                    case "bot_get_config_tab_pair":
+                    case "bot_set_config_tab_pair":
                         response = _robotsApi.Handle(request);
                         break;
 
@@ -1583,6 +2125,11 @@ namespace OsEngine.MCP
                         response = _encryptionApi.Handle(request);
                         break;
 
+                    case "update_check":
+                    case "update_apply":
+                        response = _updateApi.Handle(request);
+                        break;
+
                     case "optimizer_data_get_config":
                     case "optimizer_data_set_config":
                     case "optimizer_data_get_status":
@@ -1594,6 +2141,8 @@ namespace OsEngine.MCP
                     case "optimizer_bot_tab_set_config":
                     case "optimizer_trade_settings_get":
                     case "optimizer_trade_settings_set":
+                    case "optimizer_cache_get":
+                    case "optimizer_cache_set":
                     case "optimizer_position_support_get":
                     case "optimizer_position_support_set":
                     case "optimizer_phases_get":
@@ -1612,6 +2161,12 @@ namespace OsEngine.MCP
                     case "optimizer_get_report":
                     case "optimizer_save_report":
                     case "optimizer_load_report":
+                    case "optimizer_save_report_db":
+                    case "optimizer_list_report_db":
+                    case "optimizer_load_report_db":
+                    case "optimizer_delete_report_db":
+                    case "optimizer_query_report_db":
+                    case "optimizer_db_cleanup":
                         response = _optimizerApi.Handle(request);
                         break;
 
@@ -1619,6 +2174,10 @@ namespace OsEngine.MCP
                         if (request.Method != null && request.Method.StartsWith("bot_"))
                         {
                             response = _robotsApi.Handle(request);
+                        }
+                        else if (request.Method != null && request.Method.StartsWith("allocation_"))
+                        {
+                            response = _capitalAllocationApi.Handle(request);
                         }
                         else
                         {
@@ -1668,35 +2227,45 @@ namespace OsEngine.MCP
             response.StatusCode = 200;
             response.OutputStream.Flush();
 
-            SseClient client = new SseClient { Response = response };
+            SseClient client = new SseClient { Response = response, Owner = this };
 
-            lock (_sseClientsLocker)
+            // Регистрация должна быть в зоне действия её снятия: исключение между регистрацией и телом
+            // оставляло запись клиента без хозяина и response без обработчика. Снятие по reference equality
+            // идемпотентно к RemoveAt фан-аута и Clear из Stop, поэтому — в finally на весь путь выхода.
+            try
             {
-                _sseClients.Add(client);
-            }
-
-            SendEventToClient(client, "terminal.launched", GetTerminalStatusSafe());
-
-            // keep connection alive until host is stopped
-            while (!_cts.IsCancellationRequested)
-            {
-                try
+                lock (_sseClientsLocker)
                 {
-                    Thread.Sleep(1000);
+                    _sseClients.Add(client);
                 }
-                catch
+
+                V1WelcomeHookForTests?.Invoke();
+
+                SendEventToClient(client, "terminal.launched", GetTerminalStatusSafe());
+
+                // keep connection alive until host is stopped
+                while (!_cts.IsCancellationRequested && !client.IsClosed)
                 {
-                    break;
+                    try
+                    {
+                        Thread.Sleep(1000);
+                    }
+                    catch
+                    {
+                        break;
+                    }
                 }
             }
-
-            lock (_sseClientsLocker)
+            finally
             {
-                _sseClients.Remove(client);
+                lock (_sseClientsLocker)
+                {
+                    _sseClients.Remove(client);
+                }
             }
         }
 
-        private void SendJson<T>(HttpListenerResponse response, int statusCode, T data, bool legacyFormat = false)
+        private bool SendJson<T>(HttpListenerResponse response, int statusCode, T data, bool legacyFormat = false)
         {
             JsonSerializerOptions options = legacyFormat ? JsonOptions : JsonOptionsRpc;
             string json = JsonSerializer.Serialize(data, options);
@@ -1705,18 +2274,69 @@ namespace OsEngine.MCP
             response.StatusCode = statusCode;
             response.ContentType = "application/json";
             response.ContentLength64 = buffer.Length;
-            response.OutputStream.Write(buffer, 0, buffer.Length);
-            response.OutputStream.Close();
+            return TryWriteResponse(response, buffer, $"SendJson {statusCode}");
         }
 
-        private void SendError(HttpListenerResponse response, int statusCode, string message)
+        private bool SendError(HttpListenerResponse response, int statusCode, string message)
         {
             byte[] buffer = Encoding.UTF8.GetBytes(message);
             response.StatusCode = statusCode;
             response.ContentType = "text/plain";
             response.ContentLength64 = buffer.Length;
-            response.OutputStream.Write(buffer, 0, buffer.Length);
-            response.OutputStream.Close();
+            return TryWriteResponse(response, buffer, $"SendError {statusCode}");
+        }
+
+        // Ограниченная по времени запись одиночного POST-ответа (BUG-0329): тот же гард, что
+        // TryWriteStreamable (BUG-0327) на v2-SSE, но POST-путь без finally с CloseStreamableStream,
+        // поэтому разрыв запрашивается отсюда. true = записано; false = запись признана зависшей:
+        // лог разрыва написан, Abort вызван. Факт http.sys (стенд BUG-0329): Abort() при
+        // незавершённом WriteFile — no-op, очередь ответа переживает kill: на зависшем клиенте
+        // отложенный досыл при открытии окна, воркер живёт до TCP/http.sys таймера.
+        private bool TryWriteResponse(HttpListenerResponse response, byte[] bytes, string context)
+        {
+            // LongRunning здесь обязателен (BUG-0459): на насыщении ThreadPool пул-запись не стартует
+            // в потолок, и живой клиент теряет ответ — тот же класс, что в TryWriteSse/TryWriteStreamable.
+            // Факты воркера (BUG-0329, стенд): Abort при незавершённом WriteFile — no-op, воркер освобождается
+            // при досылке/RST, в worst case — TCP/http.sys таймером
+            Task write = Task.Factory.StartNew(() =>
+            {
+                response.OutputStream.Write(bytes, 0, bytes.Length);
+                response.OutputStream.Close();
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+            Exception reason;
+            try
+            {
+                // наблюдатель вешается ДО Wait/разрыва: покинутый воркер не должен остаться
+                // с UnobservedTaskException (урок BUG-0305)
+                write.ContinueWith(t => ObserveAbandonedWriter(t), TaskContinuationOptions.OnlyOnFaulted);
+
+                if (write.Wait(StreamableSendTimeoutMs))
+                {
+                    return true;
+                }
+                reason = new TimeoutException($"send blocked over {StreamableSendTimeoutMs} ms");
+            }
+            catch (AggregateException error)
+            {
+                // Wait на завершившемся сбоем Task даёт AggregateException: берём истинный тип,
+                // иначе имя исключения в логе теряется и его нечем сверять
+                reason = error.GetBaseException();
+            }
+
+            // единственный лог разрыва, уровень Connect (обывный обрыв клиента, см. BUG-0292/BUG-0305)
+            Log.ProcessMessage($"[MCP] POST response write killed (context={context}, {reason.GetType().Name}: {reason.Message})", LogMessageType.Connect);
+
+            try
+            {
+                response.Abort();
+            }
+            catch
+            {
+                // гонка: воркер штатно закрыл ответ между таймаутом и Abort (или коннект уже мёртв) —
+                // разрыв залогирован выше
+            }
+            return false;
         }
 
         #endregion
@@ -1726,6 +2346,10 @@ namespace OsEngine.MCP
         private class SseClient
         {
             public HttpListenerResponse Response;
+            public volatile bool IsClosed;
+            // Хост-владелец регистрации: лог разрыва по таймауту гарда идёт в его Log,
+            // даже если сайт вызван на чужом экземпляре (BUG-0330)
+            public McpMaster Owner;
         }
 
         private class StreamableSession
@@ -1737,9 +2361,17 @@ namespace OsEngine.MCP
 
         private class StreamableStream
         {
+            // НЕ вводить Equals/GetHashCode: самоликвидация BUG-0328 (overload CloseStreamableStream
+            // с expected) держится на эталонном равенстве; переопределение Equals вернёт баг —
+            // новый стрим станет «равен» dying и снова будет им сорван
             public HttpListenerResponse Response;
             public ConcurrentQueue<string> Outgoing = new ConcurrentQueue<string>();
             public AutoResetEvent Signal = new AutoResetEvent(false);
+            public long Dropped;
+            // троттлинг лога дропов BUG-0320: 0 = ещё не логировали, иначе тики последней записи
+            public long LastDropLogTicks;
+            // ключ сессии для различения строк дропов в логе (BUG-0320, ОдБ неблокер 6)
+            public string SessionId;
         }
 
         #endregion

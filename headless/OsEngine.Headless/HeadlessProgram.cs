@@ -26,6 +26,12 @@ namespace OsEngine.Headless
             string root = Arg(args, "--root") ?? Directory.GetCurrentDirectory();
             Directory.SetCurrentDirectory(root);
 
+            // Апстрим (EnginePaths, ServerEncryptionMaster, CandleConverter, HotUpdateManager и др.) ищет Engine/Custom рядом
+            // с программой (AppDomain.CurrentDomain.BaseDirectory). На сервере программа в app/, а данные в --root:
+            // подменяем базовую папку процесса на root до первого обращения к ядру. AppContext.BaseDirectory читает её при каждом вызове.
+            root = Path.GetFullPath(root);
+            AppContext.SetData("APP_CONTEXT_BASE_DIRECTORY", root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar);
+
             // Культура как у Windows-терминала: в ней записаны числа и даты в файлах настроек и журналах.
             // На Windows все потоки OsEngine берут культуру системы; на Linux она зависит от LANG, поэтому задаём явно.
             var culture = new System.Globalization.CultureInfo(Arg(args, "--culture") ?? "ru-RU");
@@ -35,6 +41,7 @@ namespace OsEngine.Headless
             Thread.CurrentThread.CurrentUICulture = culture;
 
             Console.WriteLine($"OsEngine.Headless {typeof(HeadlessProgram).Assembly.GetName().Version}, root: {root}, culture: {culture.Name}");
+            Console.WriteLine($"Engine: {OsEngine.EnginePaths.Get(string.Empty)}");
 
             Console.CancelKeyPress += (s, e) => { e.Cancel = true; Exit.Set(); };
             // SIGTERM (systemctl stop) и SIGHUP: мягкая остановка вместо немедленного завершения

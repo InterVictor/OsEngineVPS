@@ -8,7 +8,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using System.Threading;
 using System.Windows.Forms;
 using OsEngine.Alerts;
 using OsEngine.Candles;
@@ -41,6 +43,10 @@ namespace OsEngine.MCP.Modules
         #region Fields
 
         private readonly Action<string, object> _publishEvent;
+
+        private readonly object _botLogLocker = new object();
+
+        private readonly Dictionary<string, BotLogBuffer> _botLogBuffers = new Dictionary<string, BotLogBuffer>();
 
         #endregion
 
@@ -101,6 +107,10 @@ namespace OsEngine.MCP.Modules
                         response.Result = ClickBotParamButton(request.Params);
                         break;
 
+                    case "bot_wait_message":
+                        response.Result = WaitBotMessage(request.Params);
+                        break;
+
                     case "bot_get_sources":
                         response.Result = GetBotSources(request.Params);
                         break;
@@ -131,6 +141,10 @@ namespace OsEngine.MCP.Modules
 
                     case "bot_chart_get_log":
                         response.Result = GetBotChartLog(request.Params);
+                        break;
+
+                    case "bot_get_data_freshness":
+                        response.Result = GetDataFreshness(request.Params);
                         break;
 
                     case "bot_get_config_tab_simple":
@@ -173,6 +187,14 @@ namespace OsEngine.MCP.Modules
                         response.Result = SetBotConfigTabIndex(request.Params);
                         break;
 
+                    case "bot_get_config_tab_pair":
+                        response.Result = GetBotConfigTabPair(request.Params);
+                        break;
+
+                    case "bot_set_config_tab_pair":
+                        response.Result = SetBotConfigTabPair(request.Params);
+                        break;
+
                     case "bot_get_position_support":
                         response.Result = GetBotPositionSupport(request.Params);
                         break;
@@ -183,6 +205,10 @@ namespace OsEngine.MCP.Modules
 
                     case "bot_grid_get":
                         response.Result = GetBotGrid(request.Params);
+                        break;
+
+                    case "bot_grids_state":
+                        response.Result = GetBotGridsState(request.Params);
                         break;
 
                     case "bot_grid_create":
@@ -255,6 +281,10 @@ namespace OsEngine.MCP.Modules
 
                     case "bot_position_revoke_close_orders":
                         response.Result = RevokeBotPositionCloseOrders(request.Params);
+                        break;
+
+                    case "bot_position_cancel_orders":
+                        response.Result = CancelBotPositionOrders(request.Params);
                         break;
 
                     case "bot_journal_get_settings":
@@ -444,6 +474,22 @@ namespace OsEngine.MCP.Modules
                 },
                 new McpTool
                 {
+                    Name = "bot_wait_message",
+                    Description = "Wait for a robot log message containing the marker and return it (timeout_seconds 0 or omitted = wait indefinitely)",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            bot_id = new { type = "string", description = "Robot number or unique name" },
+                            marker = new { type = "string", description = "Case-insensitive substring to wait for in the robot log" },
+                            timeout_seconds = new { type = "integer", description = "Max seconds to wait. 0 or omitted = wait indefinitely" }
+                        },
+                        required = new[] { "bot_id", "marker" }
+                    }
+                },
+                new McpTool
+                {
                     Name = "bot_get_sources",
                     Description = "Get list of robot tabs (sources) with types and names",
                     InputSchema = new
@@ -577,6 +623,12 @@ namespace OsEngine.MCP.Modules
                 },
                 new McpTool
                 {
+                    Name = "bot_get_data_freshness",
+                    Description = "Data freshness of a robot's Simple tabs: last tick, last candle, age against server time",
+                    InputSchema = new { type = "object", properties = new { bot_id = new { type = "string", description = "Robot number or unique name" }, tab_name = new { type = "string", description = "Optional Simple tab name from bot_get_sources. If omitted, all Simple tabs" } }, required = new[] { "bot_id" } }
+                },
+                new McpTool
+                {
                     Name = "bot_get_config_tab_simple",
                     Description = "Get BotTabSimple connector configuration",
                     InputSchema = new
@@ -638,7 +690,7 @@ namespace OsEngine.MCP.Modules
                 new McpTool
                 {
                     Name = "bot_set_config_tab_screener",
-                    Description = "Set BotTabScreener configuration (server, portfolio, time frame, securities)",
+                    Description = "Set BotTabScreener configuration (server, portfolio, time frame, candle builder parameters, securities)",
                     InputSchema = new
                     {
                         type = "object",
@@ -658,6 +710,7 @@ namespace OsEngine.MCP.Modules
                             time_frame = new { type = "string", description = "TimeFrame enum value" },
                             securities_class = new { type = "string" },
                             events_is_on = new { type = "boolean" },
+                            candle_series_parameters = new { type = "array", description = "Candle builder parameters of the current candle type: [{sys_name,value}], e.g. SecondsShift of TimeShiftCandle" },
                             securities = new
                             {
                                 type = "array",
@@ -821,6 +874,71 @@ namespace OsEngine.MCP.Modules
                 },
                 new McpTool
                 {
+                    Name = "bot_get_config_tab_pair",
+                    Description = "Get BotTabPair configuration: tab standard and all trading pairs. Each pair has pair_num (key), pair_name, security_key (read-only identifier), pair-level events_is_on/emulator_is_on (one flag for both legs) and sec1_/sec2_ leg fields",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            bot_id = new { type = "string", description = "Robot number or unique name" },
+                            tab_name = new { type = "string", description = "Pair tab name from bot_get_sources" }
+                        },
+                        required = new[] { "bot_id", "tab_name" }
+                    }
+                },
+                new McpTool
+                {
+                    Name = "bot_set_config_tab_pair",
+                    Description = "Set BotTabPair configuration (partial update). Address a pair by pair_num or create one with create_pair=true (pair_name is generated by the engine, not accepted; security_key is read-only). Without a key the fields apply to the tab standard and cascade to existing pairs. events_is_on=false is rejected for Tester robots. Pair-level flags apply to both legs. Limits: on the optimizer nothing persists (engine SaveStandartSettings and ConnectorCandles.Save are no-ops there); Tester forces leg PortfolioName to GodMode when the robot loads; data-field changes restart the subscription only outside the 1s reconnect throttle, so configure before tester_start; the engine silently ignores emulator_is_on while a leg has open positions",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            bot_id = new { type = "string", description = "Robot number or unique name" },
+                            tab_name = new { type = "string", description = "Pair tab name from bot_get_sources" },
+                            pair_num = new { type = "integer", description = "Existing pair key, exclusive with create_pair" },
+                            create_pair = new { type = "boolean", description = "Create a new pair, exclusive with pair_num" },
+                            sec1_server_type = new { type = "string", description = "ServerType enum value (leg 1)" },
+                            sec2_server_type = new { type = "string", description = "ServerType enum value (leg 2)" },
+                            sec1_server_full_name = new { type = "string" },
+                            sec2_server_full_name = new { type = "string" },
+                            sec1_portfolio_name = new { type = "string" },
+                            sec2_portfolio_name = new { type = "string" },
+                            sec1_security_name = new { type = "string" },
+                            sec2_security_name = new { type = "string" },
+                            sec1_security_class = new { type = "string" },
+                            sec2_security_class = new { type = "string" },
+                            sec1_time_frame = new { type = "string", description = "TimeFrame enum value. Written through the connector so builder and connector stay in sync" },
+                            sec2_time_frame = new { type = "string", description = "TimeFrame enum value" },
+                            sec1_commission_type = new { type = "string", description = "None, Percent, OneLotFix" },
+                            sec2_commission_type = new { type = "string", description = "None, Percent, OneLotFix" },
+                            sec1_commission_value = new { type = "number" },
+                            sec2_commission_value = new { type = "number" },
+                            events_is_on = new { type = "boolean", description = "Pair-level flag for both legs. false is rejected on Tester" },
+                            emulator_is_on = new { type = "boolean", description = "Pair-level flag for both legs" },
+                            sec1_trade_regime = new { type = "string", description = "Off, Market, Limit, Second" },
+                            sec2_trade_regime = new { type = "string", description = "Off, Market, Limit, Second" },
+                            sec1_volume_type = new { type = "string", description = "Currency, Contract" },
+                            sec2_volume_type = new { type = "string", description = "Currency, Contract" },
+                            sec1_slippage_type = new { type = "string", description = "Percent, Absolute" },
+                            sec2_slippage_type = new { type = "string", description = "Percent, Absolute" },
+                            sec1_slippage = new { type = "number", description = ">= 0" },
+                            sec2_slippage = new { type = "number", description = ">= 0" },
+                            sec1_volume = new { type = "number", description = "> 0" },
+                            sec2_volume = new { type = "number", description = "> 0" },
+                            correlation_look_back = new { type = "integer", description = ">= 2" },
+                            cointegration_look_back = new { type = "integer", description = ">= 2" },
+                            cointegration_deviation = new { type = "number", description = "> 0" },
+                            auto_rebuild_correlation = new { type = "boolean" },
+                            auto_rebuild_cointegration = new { type = "boolean" }
+                        },
+                        required = new[] { "bot_id", "tab_name" }
+                    }
+                },
+                new McpTool
+                {
                     Name = "bot_get_position_support",
                     Description = "Get position support settings (BotManualControl) for a robot tab. Supported tab types: Simple, Screener (returns settings of the first internal tab). Other tab types return an error. second_to_open/second_to_close are in seconds",
                     InputSchema = new
@@ -883,6 +1001,20 @@ namespace OsEngine.MCP.Modules
                             grid_number = new { type = "integer", description = "Grid number on the tab" }
                         },
                         required = new[] { "bot_id", "tab_name" }
+                    }
+                },
+                new McpTool
+                {
+                    Name = "bot_grids_state",
+                    Description = "State of all trade grids of a robot in one call (simple tabs and screener tabs): regime, filled levels, active and partially filled orders, orders stuck in cancelling, and orphan positions (open volume or active orders, not referenced by any grid line). For supervision of grid robots",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            bot_id = new { type = "string", description = "Robot number or unique name" }
+                        },
+                        required = new[] { "bot_id" }
                     }
                 },
                 new McpTool
@@ -1266,6 +1398,26 @@ namespace OsEngine.MCP.Modules
                 },
                 new McpTool
                 {
+                    Name = "bot_position_cancel_orders",
+                    Description = "Cancel live (Active/Partial) exchange orders of a position in any state, including a closed (Done) one: " +
+                                  "e.g. the remainder of a partly filled entry order left after the position was closed. " +
+                                  "order_number limits it to one order (NumberUser or NumberMarket); otherwise every live open and close order is cancelled",
+                    InputSchema = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            bot_id = new { type = "string", description = "Robot number or unique name" },
+                            tab_name = new { type = "string", description = "Tab name from bot_get_sources" },
+                            position_number = new { type = "integer", description = "Position number (open or closed) from bot_journal_get_positions" },
+                            order_number = new { type = "string", description = "Optional: NumberUser or NumberMarket of one order" },
+                            security_name = new { type = "string", description = "Security name (required for Screener tabs)" }
+                        },
+                        required = new[] { "bot_id", "tab_name", "position_number" }
+                    }
+                },
+                new McpTool
+                {
                     Name = "bot_journal_get_settings",
                     Description = "Get journal settings (robot group, multiplier and on/off state)",
                     InputSchema = new
@@ -1273,7 +1425,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns settings for all robots" }
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns settings for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns settings for all robots" }
                         },
                         required = new string[0]
                     }
@@ -1287,22 +1440,24 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, settings apply to all listed robots" },
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, settings apply to all listed robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, settings apply to all listed robots" },
                             settings = new
                             {
                                 type = "array",
-                                description = "Array of {bot_name, group, mult, is_on}",
+                                description = "Array of {bot_name or bot_id, group, mult, is_on}",
                                 items = new
                                 {
                                     type = "object",
                                     properties = new
                                     {
+                                        bot_id = new { type = new[] { "string", "integer" } },
                                         bot_name = new { type = "string" },
                                         group = new { type = "string" },
                                         mult = new { type = "number" },
                                         is_on = new { type = "boolean" }
                                     },
-                                    required = new[] { "bot_name" }
+                                    required = new string[0]
                                 }
                             }
                         },
@@ -1346,7 +1501,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns summary for all robots" }
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns summary for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns summary for all robots" }
                         },
                         required = new string[0]
                     }
@@ -1360,7 +1516,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns equity for all robots" },
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns equity for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns equity for all robots" },
                             chart_type = new { type = "string", description = "Absolute, Percent1Contract, DepositPercent" }
                         },
                         required = new string[0]
@@ -1375,7 +1532,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns statistics for all robots" },
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns statistics for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns statistics for all robots" },
                             side = new { type = "string", description = "All, Long, Short" }
                         },
                         required = new string[0]
@@ -1390,7 +1548,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns drawdown for all robots" }
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns drawdown for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns drawdown for all robots" }
                         },
                         required = new string[0]
                     }
@@ -1404,7 +1563,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns volumes for all robots" }
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns volumes for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns volumes for all robots" }
                         },
                         required = new string[0]
                     }
@@ -1418,7 +1578,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns open positions for all robots" },
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns open positions for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns open positions for all robots" },
                             limit = new { type = "integer" },
                             offset = new { type = "integer" }
                         },
@@ -1434,7 +1595,8 @@ namespace OsEngine.MCP.Modules
                         type = "object",
                         properties = new
                         {
-                            bot_name = new { type = "string", description = "Optional unique robot name. If omitted, returns closed positions for all robots" },
+                            bot_id = new { type = new[] { "string", "integer" }, description = "Optional robot number or unique name. If omitted, returns closed positions for all robots" },
+                            bot_name = new { type = "string", description = "Optional unique robot name (alias for bot_id). If omitted, returns closed positions for all robots" },
                             include_failed = new { type = "boolean" },
                             limit = new { type = "integer" },
                             offset = new { type = "integer" }
@@ -1617,7 +1779,18 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException($"Robot name '{instanceName}' already exists");
             }
 
-            BotPanel bot = BotFactory.GetStrategyForName(strategyName, instanceName, master._startProgram, isScript);
+            // The bot constructor can create WPF/WinForms controls (WindowsFormsHost), so it must run on the UI thread (STA)
+            BotPanel bot = null;
+            if (MainWindow.GetDispatcher.CheckAccess())
+            {
+                bot = BotFactory.GetStrategyForName(strategyName, instanceName, master._startProgram, isScript);
+            }
+            else
+            {
+                bot = MainWindow.GetDispatcher.Invoke(() =>
+                    BotFactory.GetStrategyForName(strategyName, instanceName, master._startProgram, isScript));
+            }
+
             if (bot == null)
             {
                 throw new InvalidOperationException($"Failed to create robot '{strategyName}'");
@@ -1639,6 +1812,8 @@ namespace OsEngine.MCP.Modules
                 bot.Delete();
                 throw;
             }
+
+            AttachBotLog(bot);
 
             return bot;
         }
@@ -1723,6 +1898,8 @@ namespace OsEngine.MCP.Modules
             string deletedName = botToDelete.NameStrategyUniq;
             int deletedNumber = number.Value;
             string botIdString = botIdElement.ToString();
+
+            DetachBotLog(botToDelete);
 
             if (MainWindow.GetDispatcher.CheckAccess())
             {
@@ -2105,6 +2282,13 @@ namespace OsEngine.MCP.Modules
                 updated.Add(paramName);
             }
 
+            // BotPanel не пишет параметры в файл первые 3 с после их загрузки; bot_create + bot_set_params подряд
+            // попадали в эту паузу, и после перезапуска робот поднимался с умолчаниями (BybitCopy150, 21-22.10.2026)
+            if (updated.Count > 0)
+            {
+                bot.SaveParameters(true);
+            }
+
             return new
             {
                 updated = updated,
@@ -2230,10 +2414,15 @@ namespace OsEngine.MCP.Modules
                         && TimeSpan.TryParse(valueElement.GetString(), out TimeSpan timeSpan))
                     {
                         StrategyParameterTimeOfDay timeParam = (StrategyParameterTimeOfDay)parameter;
-                        timeParam.Value.Hour = timeSpan.Hours;
-                        timeParam.Value.Minute = timeSpan.Minutes;
-                        timeParam.Value.Second = timeSpan.Seconds;
-                        timeParam.Value.Millisecond = timeSpan.Milliseconds;
+
+                        // LoadParamFromString поднимает ValueChange, по которому BotPanel
+                        // сохраняет параметры в файл. Прямая запись в Value.Hour/Minute/...
+                        // событие не поднимает, и изменение теряется при перезапуске терминала.
+                        timeParam.LoadParamFromString(new[]
+                        {
+                            timeParam.Name,
+                            $"{timeSpan.Hours}:{timeSpan.Minutes}:{timeSpan.Seconds}:{timeSpan.Milliseconds}"
+                        });
                     }
                     else
                     {
@@ -2248,12 +2437,23 @@ namespace OsEngine.MCP.Modules
                             ? CheckState.Checked
                             : CheckState.Unchecked;
                     }
-                    else if (valueElement.ValueKind == JsonValueKind.String && Enum.TryParse<CheckState>(valueElement.GetString(), true, out CheckState checkState))
+                    else if (valueElement.ValueKind == JsonValueKind.String && TryParseSingleEnumName<CheckState>(valueElement.GetString(), true, out CheckState checkState))
                     {
                         ((StrategyParameterCheckBox)parameter).CheckState = checkState;
                     }
                     else
                     {
+                        // bug-0679 R4: число или список через запятую — новый различимый текст, неизвестное имя — старый
+                        if (valueElement.ValueKind == JsonValueKind.String)
+                        {
+                            string checkStateStr = (valueElement.GetString() ?? string.Empty).Trim();
+
+                            if (checkStateStr.Length > 0 && (!char.IsLetter(checkStateStr[0]) || checkStateStr.Contains(',')))
+                            {
+                                throw new ArgumentException($"Parameter '{parameter.Name}' must be a single CheckState value, got '{valueElement.GetString()}'");
+                            }
+                        }
+
                         throw new ArgumentException($"Parameter '{parameter.Name}' requires a boolean or CheckState value");
                     }
                     break;
@@ -2921,6 +3121,82 @@ namespace OsEngine.MCP.Modules
             };
         }
 
+        private object GetDataFreshness(JsonElement parameters)
+        {
+            OsTraderMaster master = GetMasterRequired();
+            if (parameters.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException("Parameters must be an object");
+            }
+            if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
+            {
+                throw new ArgumentException("bot_id is required");
+            }
+            BotPanel bot = FindBot(master, botIdElement);
+
+            List<BotTabSimple> tabs;
+            if (parameters.TryGetProperty("tab_name", out JsonElement tabNameElement))
+            {
+                if (tabNameElement.ValueKind != JsonValueKind.String) { throw new ArgumentException("tab_name must be a string"); }
+                tabs = new List<BotTabSimple> { FindBotTabSimple(bot, tabNameElement.GetString()) };
+            }
+            else
+            {
+                tabs = new List<BotTabSimple>();
+                for (int i = 0; bot.TabsSimple != null && i < bot.TabsSimple.Count; i++)
+                {
+                    if (bot.TabsSimple[i] != null) { tabs.Add(bot.TabsSimple[i]); }
+                }
+            }
+
+            List<object> result = new List<object>();
+            foreach (BotTabSimple tab in tabs)
+            {
+                ConnectorCandles connector = tab.Connector;
+                bool isConnected = tab.IsConnected;
+                // Возраст мерим от ServerTime сервера напрямую: обёртка MarketTime даёт wall-Now без сервера, а у теневых авто-свойств ServerTime штамп не проставляется
+                DateTime timeServer = connector?.MyServer?.ServerTime ?? DateTime.MinValue;
+                // Live-лента AServer: читаем только под гейтом is_connected, иначе GetAllTradesToSecurity сыпет Error в лог движка
+                List<Trade> trades = isConnected ? tab.Trades : null;
+                Trade lastTrade = LastTradeSafe(trades);
+                List<Candle> candles = tab.CandlesAll;
+                Candle lastCandle = LastCandleSafe(candles);
+                double? tickAge = AgeSeconds(timeServer, lastTrade?.Time);
+                double? candleAge = AgeSeconds(timeServer, lastCandle?.TimeStart);
+                double timeFrameSeconds = connector?.TimeFrameTimeSpan.TotalSeconds ?? 0;
+                bool timeframeBased = connector != null && connector.TimeFrame != TimeFrame.Tick && timeFrameSeconds > 0;
+                DataFreshnessVerdict verdict = ClassifyFreshness(isConnected, tab.IsNonTradePeriodInConnector, timeframeBased, timeFrameSeconds, tickAge, candleAge, out string reason);
+                if (!isConnected && reason.Length == 0) { reason = "subscription not active"; }
+                else if (verdict == DataFreshnessVerdict.NoData && timeServer <= DateTime.MinValue) { reason = "no server time stamp"; }
+                result.Add(new
+                {
+                    tab_name = tab.TabName,
+                    security_name = connector?.SecurityName,
+                    security_class = connector?.SecurityClass,
+                    server_status = tab.ServerStatus.ToString(),
+                    is_connected = isConnected,
+                    is_non_trade_period = tab.IsNonTradePeriodInConnector,
+                    time_frame = connector?.TimeFrame.ToString(),
+                    time_frame_seconds = timeFrameSeconds,
+                    timeframe_based = timeframeBased,
+                    candle_series = connector?.TimeFrameBuilder?.CandleSeriesRealization?.GetType().Name,
+                    time_server = timeServer > DateTime.MinValue ? timeServer.ToString("O") : null,
+                    trades_count = isConnected ? trades?.Count : (int?)null,
+                    last_trade_time = lastTrade?.Time.ToString("O"),
+                    last_trade_price = lastTrade?.Price,
+                    last_trade_volume = lastTrade?.Volume,
+                    candles_count = candles?.Count,
+                    last_candle_time_start = lastCandle?.TimeStart.ToString("O"),
+                    last_candle_state = lastCandle?.State.ToString(),
+                    tick_age_seconds = tickAge,
+                    candle_age_seconds = candleAge,
+                    freshness = verdict switch { DataFreshnessVerdict.Disconnected => "disconnected", DataFreshnessVerdict.NoData => "no_data", DataFreshnessVerdict.Stale => "stale", _ => "fresh" },
+                    reason = reason
+                });
+            }
+            return new { bot_name = bot.NameStrategyUniq, tabs = result, count = result.Count };
+        }
+
         private object SetBotConfigTabSimple(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
@@ -2929,6 +3205,8 @@ namespace OsEngine.MCP.Modules
             {
                 throw new ArgumentException("Parameters must be an object");
             }
+
+            McpConfigPayloadValidator.Validate(parameters, "bot_set_config_tab_simple", SendLog);
 
             if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
             {
@@ -2964,7 +3242,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("server_type", out JsonElement serverTypeElement)
                 && serverTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<ServerType>(serverTypeElement.GetString(), true, out ServerType serverType))
+                && TryParseSingleServerType(serverTypeElement.GetString(), out ServerType serverType))
             {
                 connector.ServerType = serverType;
             }
@@ -2989,7 +3267,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("commission_type", out JsonElement commissionTypeElement)
                 && commissionTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
+                && TryParseSingleEnumName<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
             {
                 // через вкладку: она пишет и в журнал (позиции и файл DealController.txt), и в коннектор;
                 // запись только в коннектор не применялась к позициям и терялась после перезапуска
@@ -3011,7 +3289,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("candle_market_data_type", out JsonElement candleMarketDataTypeElement)
                 && candleMarketDataTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<CandleMarketDataType>(candleMarketDataTypeElement.GetString(), true, out CandleMarketDataType candleMarketDataType))
+                && TryParseSingleEnumName<CandleMarketDataType>(candleMarketDataTypeElement.GetString(), true, out CandleMarketDataType candleMarketDataType))
             {
                 connector.CandleMarketDataType = candleMarketDataType;
             }
@@ -3024,7 +3302,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("time_frame", out JsonElement timeFrameElement)
                 && timeFrameElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
+                && TryParseSingleEnumName<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
             {
                 connector.TimeFrame = timeFrame;
             }
@@ -3092,29 +3370,23 @@ namespace OsEngine.MCP.Modules
                 }
             }
 
-            bool securityChanged = false;
-
             if (parameters.TryGetProperty("security_class", out JsonElement securityClassElement)
                 && securityClassElement.ValueKind == JsonValueKind.String)
             {
                 connector.SecurityClass = securityClassElement.GetString();
-                securityChanged = true;
             }
 
             if (parameters.TryGetProperty("security_name", out JsonElement securityNameElement)
                 && securityNameElement.ValueKind == JsonValueKind.String)
             {
                 connector.SecurityName = securityNameElement.GetString();
-                securityChanged = true;
             }
 
             connector.TimeFrameBuilder.Save();
             connector.Save();
 
-            if (!securityChanged)
-            {
-                connector.ReconnectHard();
-            }
+            // A full config apply must always restart the subscription; no-op setters give no other signal.
+            connector.ReconnectHard();
         }
 
         private BotTabSimple FindBotTabSimple(BotPanel bot, string tabName)
@@ -3294,6 +3566,92 @@ namespace OsEngine.MCP.Modules
             return new { child_tab_name = childName, is_on = child.EventsIsOn };
         }
 
+        // Параметры построителя свечей (SecondsShift у TimeShiftCandle и др.) в виде [{sys_name,label,type,value,values}]
+        private static List<object> GetCandleSeriesParametersList(ACandlesSeriesRealization realization)
+        {
+            List<object> result = new List<object>();
+            List<ICandleSeriesParameter> seriesParameters = realization?.Parameters;
+
+            for (int i = 0; seriesParameters != null && i < seriesParameters.Count; i++)
+            {
+                ICandleSeriesParameter parameter = seriesParameters[i];
+                object value = parameter.Type == CandlesParameterType.Int
+                    ? (object)((CandlesParameterInt)parameter).ValueInt
+                    : parameter.Type == CandlesParameterType.Decimal
+                        ? ((CandlesParameterDecimal)parameter).ValueDecimal
+                        : parameter.Type == CandlesParameterType.Bool
+                            ? ((CandlesParameterBool)parameter).ValueBool
+                            : ((CandlesParameterString)parameter).ValueString;
+                List<string> values = parameter.Type == CandlesParameterType.StringCollection
+                    ? ((CandlesParameterString)parameter).ValuesString
+                    : null;
+                result.Add(new
+                {
+                    sys_name = parameter.SysName,
+                    label = parameter.Label,
+                    type = parameter.Type.ToString(),
+                    value = value,
+                    values = values
+                });
+            }
+
+            return result;
+        }
+
+        // Записывает значения [{sys_name,value}] в параметры построителя свечей; неизвестные имена и неподходящие значения пропускаются
+        private static void ApplyCandleSeriesParameters(ACandlesSeriesRealization realization, JsonElement seriesParametersElement)
+        {
+            if (realization?.Parameters == null
+                || seriesParametersElement.ValueKind != JsonValueKind.Array)
+            {
+                return;
+            }
+
+            List<ICandleSeriesParameter> currentParameters = realization.Parameters;
+
+            foreach (JsonElement parameterElement in seriesParametersElement.EnumerateArray())
+            {
+                if (!parameterElement.TryGetProperty("sys_name", out JsonElement nameElement)
+                    || nameElement.ValueKind != JsonValueKind.String
+                    || !parameterElement.TryGetProperty("value", out JsonElement valueElement))
+                {
+                    continue;
+                }
+
+                string sysName = nameElement.GetString();
+                ICandleSeriesParameter target = currentParameters.Find(p => p.SysName == sysName);
+                if (target == null)
+                {
+                    continue;
+                }
+
+                if (target.Type == CandlesParameterType.Int && valueElement.ValueKind == JsonValueKind.Number
+                    && valueElement.TryGetInt32(out int intValue))
+                {
+                    ((CandlesParameterInt)target).ValueInt = intValue;
+                }
+                else if (target.Type == CandlesParameterType.Decimal && valueElement.ValueKind == JsonValueKind.Number
+                    && valueElement.TryGetDecimal(out decimal decimalValue))
+                {
+                    ((CandlesParameterDecimal)target).ValueDecimal = decimalValue;
+                }
+                else if (target.Type == CandlesParameterType.Bool
+                    && (valueElement.ValueKind == JsonValueKind.True || valueElement.ValueKind == JsonValueKind.False))
+                {
+                    ((CandlesParameterBool)target).ValueBool = valueElement.GetBoolean();
+                }
+                else if (target.Type == CandlesParameterType.StringCollection && valueElement.ValueKind == JsonValueKind.String)
+                {
+                    string selectedValue = valueElement.GetString();
+                    List<string> allowedValues = ((CandlesParameterString)target).ValuesString;
+                    if (allowedValues == null || allowedValues.Contains(selectedValue))
+                    {
+                        ((CandlesParameterString)target).ValueString = selectedValue;
+                    }
+                }
+            }
+        }
+
         private object GetBotConfigTabScreener(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
@@ -3350,6 +3708,8 @@ namespace OsEngine.MCP.Modules
                 securities_class = screener.SecuritiesClass,
                 events_is_on = screener.EventsIsOn,
                 candle_series_realization = screener.CandleSeriesRealization?.GetType().Name,
+                candle_series_parameters = GetCandleSeriesParametersList(screener.CandleSeriesRealization),
+                candle_create_method_types = CandleFactory.GetCandlesNames(),
                 securities = securities,
                 tabs_count = screener.Tabs?.Count ?? 0
             };
@@ -3363,6 +3723,8 @@ namespace OsEngine.MCP.Modules
             {
                 throw new ArgumentException("Parameters must be an object");
             }
+
+            McpConfigPayloadValidator.Validate(parameters, "bot_set_config_tab_screener", SendLog);
 
             if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
             {
@@ -3398,7 +3760,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("server_type", out JsonElement serverTypeElement)
                 && serverTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<ServerType>(serverTypeElement.GetString(), true, out ServerType serverType))
+                && TryParseSingleServerType(serverTypeElement.GetString(), out ServerType serverType))
             {
                 screener.ServerType = serverType;
                 needReload = true;
@@ -3427,7 +3789,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("candle_market_data_type", out JsonElement candleMarketDataTypeElement)
                 && candleMarketDataTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<CandleMarketDataType>(candleMarketDataTypeElement.GetString(), true, out CandleMarketDataType candleMarketDataType))
+                && TryParseSingleEnumName<CandleMarketDataType>(candleMarketDataTypeElement.GetString(), true, out CandleMarketDataType candleMarketDataType))
             {
                 screener.CandleMarketDataType = candleMarketDataType;
                 needReload = true;
@@ -3442,7 +3804,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("commission_type", out JsonElement commissionTypeElement)
                 && commissionTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
+                && TryParseSingleEnumName<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
             {
                 screener.CommissionType = commissionType;
                 needReload = true;
@@ -3479,7 +3841,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("time_frame", out JsonElement timeFrameElement)
                 && timeFrameElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
+                && TryParseSingleEnumName<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
             {
                 screener.TimeFrame = timeFrame;
 
@@ -3495,6 +3857,14 @@ namespace OsEngine.MCP.Modules
                     }
                 }
 
+                needReload = true;
+            }
+
+            // параметры построителя свечей относятся к текущему методу свечей (candle_create_method_type выше уже применён)
+            if (parameters.TryGetProperty("candle_series_parameters", out JsonElement seriesParametersElement)
+                && seriesParametersElement.ValueKind == JsonValueKind.Array)
+            {
+                ApplyCandleSeriesParameters(screener.CandleSeriesRealization, seriesParametersElement);
                 needReload = true;
             }
 
@@ -3888,7 +4258,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("type_double_exit_order", out JsonElement typeDoubleExitOrderElement)
                 && typeDoubleExitOrderElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<OrderPriceType>(typeDoubleExitOrderElement.GetString(), true, out OrderPriceType typeDoubleExitOrder))
+                && TryParseSingleEnumName<OrderPriceType>(typeDoubleExitOrderElement.GetString(), true, out OrderPriceType typeDoubleExitOrder))
             {
                 support.TypeDoubleExitOrder = typeDoubleExitOrder;
             }
@@ -3902,14 +4272,14 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("values_type", out JsonElement valuesTypeElement)
                 && valuesTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<ManualControlValuesType>(valuesTypeElement.GetString(), true, out ManualControlValuesType valuesType))
+                && TryParseSingleEnumName<ManualControlValuesType>(valuesTypeElement.GetString(), true, out ManualControlValuesType valuesType))
             {
                 support.ValuesType = valuesType;
             }
 
             if (parameters.TryGetProperty("order_type_time", out JsonElement orderTypeTimeElement)
                 && orderTypeTimeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<OrderTypeTime>(orderTypeTimeElement.GetString(), true, out OrderTypeTime orderTypeTime))
+                && TryParseSingleEnumName<OrderTypeTime>(orderTypeTimeElement.GetString(), true, out OrderTypeTime orderTypeTime))
             {
                 support.OrderTypeTime = orderTypeTime;
             }
@@ -3983,6 +4353,283 @@ namespace OsEngine.MCP.Modules
             return new { grids = grids, count = grids.Count };
         }
 
+        // Сопровождение лимиток сеток (2026-12-11): одно обращение на робота для супервайзора n8n. Возраст заявок - по времени
+        // сервера вкладки (TimeServerCurrent - Order.TimeCreate), заявка «залипла в отмене» - IsSendToCancel и Active/Partial
+        // дольше 60 с после последней попытки отмены (как ShouldSkipCancellingOrder в TradeGrid).
+        private object GetBotGridsState(JsonElement parameters)
+        {
+            OsTraderMaster master = GetMasterRequired();
+
+            if (parameters.ValueKind != JsonValueKind.Object || !parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
+            {
+                throw new ArgumentException("bot_id is required");
+            }
+
+            BotPanel bot = FindBot(master, botIdElement);
+            List<BotTabSimple> tabs = new List<BotTabSimple>();
+
+            if (bot.TabsSimple != null)
+            {
+                tabs.AddRange(bot.TabsSimple);
+            }
+
+            for (int j = 0; bot.TabsScreener != null && j < bot.TabsScreener.Count; j++)
+            {
+                if (bot.TabsScreener[j]?.Tabs != null)
+                {
+                    tabs.AddRange(bot.TabsScreener[j].Tabs.ToArray());
+                }
+            }
+
+            List<object> grids = new List<object>();
+            List<object> orphans = new List<object>();
+
+            for (int t = 0; t < tabs.Count; t++)
+            {
+                BotTabSimple tab = tabs[t];
+
+                if (tab == null)
+                {
+                    continue;
+                }
+
+                DateTime serverNow = tab.TimeServerCurrent;
+                string security = tab.Security != null ? tab.Security.Name : (tab.Connector != null ? tab.Connector.SecurityName : null);
+                TradeGrid[] snapshot = SnapshotGrids(tab);
+                HashSet<int> inGrids = new HashSet<int>();
+                Position[] all;
+
+                try
+                {
+                    all = tab.PositionsAll != null ? tab.PositionsAll.ToArray() : new Position[0];
+                }
+                catch
+                {
+                    all = new Position[0];
+                }
+
+                for (int g = 0; g < snapshot.Length; g++)
+                {
+                    TradeGrid grid = snapshot[g];
+                    TradeGridLine[] lines;
+
+                    try
+                    {
+                        lines = grid.GridCreator.Lines.ToArray();
+                    }
+                    catch
+                    {
+                        lines = new TradeGridLine[0];
+                    }
+
+                    GridOrdersStat stat = new GridOrdersStat();
+                    decimal openVolume = 0;
+                    int levelsFilled = 0;
+                    List<int> numbers = new List<int>();
+                    List<object> stuckPositions = new List<object>();
+
+                    for (int l = 0; l < lines.Length; l++)
+                    {
+                        if (lines[l] == null || lines[l].PositionNum == -1)
+                        {
+                            continue;
+                        }
+
+                        int num = lines[l].PositionNum;
+                        inGrids.Add(num);
+                        numbers.Add(num);
+                        Position pos = lines[l].Position ?? Array.Find(all, p => p != null && p.Number == num);
+
+                        if (pos == null)
+                        {
+                            continue;
+                        }
+
+                        if (pos.OpenVolume != 0)
+                        {
+                            levelsFilled++;
+                            openVolume += pos.OpenVolume;
+                        }
+
+                        int stuckOpenBefore = stat.StuckCancelOpen, stuckCloseBefore = stat.StuckCancelClose;
+                        stat.Add(pos, serverNow);
+
+                        if (stat.StuckCancelOpen > stuckOpenBefore || stat.StuckCancelClose > stuckCloseBefore)
+                        {
+                            stuckPositions.Add(new
+                            {
+                                position_number = pos.Number,
+                                open_orders = stat.StuckCancelOpen - stuckOpenBefore,
+                                close_orders = stat.StuckCancelClose - stuckCloseBefore
+                            });
+                        }
+                    }
+
+                    Side side = Side.None;
+
+                    try
+                    {
+                        side = grid.GridCreator.GridSide;
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+
+                    grids.Add(new
+                    {
+                        tab_name = tab.TabName,
+                        security = security,
+                        number = grid.Number,
+                        grid_type = grid.GridType.ToString(),
+                        regime = grid.Regime.ToString(),
+                        side = side.ToString(),
+                        lines_count = lines.Length,
+                        levels_filled = levelsFilled,
+                        open_volume = openVolume,
+                        open_orders = stat.OpenOrders,
+                        close_orders = stat.CloseOrders,
+                        partial_open_orders = stat.PartialOpen,
+                        partial_close_orders = stat.PartialClose,
+                        oldest_close_order_sec = stat.OldestCloseSec,
+                        oldest_partial_sec = stat.OldestPartialSec,
+                        stuck_cancel_orders = stat.StuckCancel,
+                        stuck_cancel_positions = stuckPositions,
+                        no_market_number_orders = stat.NoMarketNumber,
+                        position_numbers = numbers
+                    });
+                }
+
+                for (int i = 0; i < all.Length; i++)
+                {
+                    Position pos = all[i];
+
+                    if (pos == null || inGrids.Contains(pos.Number))
+                    {
+                        continue;
+                    }
+
+                    bool openActive = pos.OpenActive;
+                    bool closeActive = pos.CloseActive;
+
+                    if (pos.OpenVolume == 0 && !openActive && !closeActive)
+                    {
+                        continue;
+                    }
+
+                    GridOrdersStat stat = new GridOrdersStat();
+                    stat.Add(pos, serverNow);
+
+                    orphans.Add(new
+                    {
+                        tab_name = tab.TabName,
+                        security = security,
+                        position_number = pos.Number,
+                        state = pos.State.ToString(),
+                        direction = pos.Direction.ToString(),
+                        open_volume = pos.OpenVolume,
+                        open_orders = stat.OpenOrders,
+                        close_orders = stat.CloseOrders,
+                        stuck_cancel_orders = stat.StuckCancel,
+                        can_trade_volume = pos.OpenVolume > 0 && tab.CanTradeThisVolume(pos.OpenVolume),
+                        time_create = pos.TimeCreate == DateTime.MinValue ? null : pos.TimeCreate.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
+                    });
+                }
+            }
+
+            return new
+            {
+                bot_name = bot.NameStrategyUniq,
+                bot_class = bot.GetNameStrategyType(),
+                grids = grids,
+                orphans = orphans,
+                count = grids.Count
+            };
+        }
+
+        private class GridOrdersStat
+        {
+            public int OpenOrders;
+            public int CloseOrders;
+            public int PartialOpen;
+            public int PartialClose;
+            public int StuckCancel;
+            public int StuckCancelOpen;
+            public int StuckCancelClose;
+            public int NoMarketNumber;
+            public int OldestCloseSec;
+            public int OldestPartialSec;
+
+            public void Add(Position pos, DateTime serverNow)
+            {
+                Count(pos.OpenOrders, false, serverNow);
+                Count(pos.CloseOrders, true, serverNow);
+            }
+
+            private void Count(List<Order> orders, bool close, DateTime serverNow)
+            {
+                Order[] arr;
+
+                try
+                {
+                    arr = orders != null ? orders.ToArray() : new Order[0];
+                }
+                catch
+                {
+                    return;
+                }
+
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    Order o = arr[i];
+
+                    if (o == null)
+                    {
+                        continue;
+                    }
+
+                    bool partial = o.State == OrderStateType.Partial;
+                    bool active = partial || o.State == OrderStateType.Active || o.State == OrderStateType.Pending || o.State == OrderStateType.None;
+
+                    if (!active)
+                    {
+                        continue;
+                    }
+
+                    int ageSec = serverNow != DateTime.MinValue && o.TimeCreate != DateTime.MinValue && serverNow > o.TimeCreate
+                        ? (int)Math.Min(int.MaxValue, (serverNow - o.TimeCreate).TotalSeconds) : 0;
+
+                    if (close)
+                    {
+                        CloseOrders++;
+                        OldestCloseSec = Math.Max(OldestCloseSec, ageSec);
+                    }
+                    else
+                    {
+                        OpenOrders++;
+                    }
+
+                    if (partial)
+                    {
+                        if (close) PartialClose++; else PartialOpen++;
+                        OldestPartialSec = Math.Max(OldestPartialSec, ageSec);
+                    }
+
+                    if (o.IsSendToCancel && o.LastCancelTryLocalTime != DateTime.MinValue
+                        && (DateTime.Now - o.LastCancelTryLocalTime).TotalSeconds > 60)
+                    {
+                        StuckCancel++;
+                        if (close) StuckCancelClose++; else StuckCancelOpen++;
+                    }
+
+                    if (string.IsNullOrEmpty(o.NumberMarket))
+                    {
+                        NoMarketNumber++;
+                    }
+                }
+            }
+        }
+
         private object CreateBotGrid(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
@@ -4005,8 +4652,16 @@ namespace OsEngine.MCP.Modules
             // т.к. штатная валидация CreateNewGridSafe завязана на модальные окна
             string gridTypeStr = GetRequiredString(parameters, "grid_type");
 
-            if (!Enum.TryParse<TradeGridPrimeType>(gridTypeStr, true, out TradeGridPrimeType gridType))
+            if (!TryParseSingleEnumName<TradeGridPrimeType>(gridTypeStr, true, out TradeGridPrimeType gridType))
             {
+                // bug-0679 R4: число или список через запятую — новый различимый текст, неизвестное имя — старый
+                string trimmedGridType = (gridTypeStr ?? string.Empty).Trim();
+
+                if (trimmedGridType.Length > 0 && (!char.IsLetter(trimmedGridType[0]) || trimmedGridType.Contains(',')))
+                {
+                    throw new ArgumentException($"Parameter 'grid_type' must be a single TradeGridPrimeType value, got '{gridTypeStr}'");
+                }
+
                 throw new ArgumentException($"Unknown grid_type '{gridTypeStr}'. Expected: MarketMaking, OpenPosition");
             }
 
@@ -4138,8 +4793,16 @@ namespace OsEngine.MCP.Modules
 
             string regimeStr = GetRequiredString(parameters, "regime");
 
-            if (!Enum.TryParse<TradeGridRegime>(regimeStr, true, out TradeGridRegime regime))
+            if (!TryParseSingleEnumName<TradeGridRegime>(regimeStr, true, out TradeGridRegime regime))
             {
+                // bug-0679 R4: число или список через запятую — новый различимый текст, неизвестное имя — старый
+                string trimmedRegime = (regimeStr ?? string.Empty).Trim();
+
+                if (trimmedRegime.Length > 0 && (!char.IsLetter(trimmedRegime[0]) || trimmedRegime.Contains(',')))
+                {
+                    throw new ArgumentException($"Parameter 'regime' must be a single TradeGridRegime value, got '{regimeStr}'");
+                }
+
                 throw new ArgumentException(
                     $"Unknown regime '{regimeStr}'. Expected: On, Off, OffAndCancelOrders, CloseOnly, CloseForced");
             }
@@ -4482,14 +5145,58 @@ namespace OsEngine.MCP.Modules
             }
         }
 
-        private void ApplyEnumField<TEnum>(JsonElement parameters, string name, Action<TEnum> apply) where TEnum : struct
+        /// <summary>
+        /// bug-0679 (BUG-0677): одиночное имя enum на MCP-границе. Enum.TryParse сворачивает списки
+        /// через запятую побитово и принимает числовые строки независимо от [Flags] — отвергаем;
+        /// остаётся только определённое имя. Обрамляющие пробелы допустимы. Копии хелпера по MCP-
+        /// модулям текстово идентичны (R2).
+        /// </summary>
+        private static bool TryParseSingleEnumName<T>(string s, bool ignoreCase, out T value) where T : struct, Enum
+        {
+            value = default(T);
+
+            if (string.IsNullOrWhiteSpace(s))
+            {
+                return false;
+            }
+
+            string name = s.Trim();
+
+            if (!char.IsLetter(name[0]) || name.Contains(','))
+            {
+                return false;
+            }
+
+            return Enum.TryParse(name, ignoreCase, out value) && Enum.IsDefined(typeof(T), value);
+        }
+
+        private void ApplyEnumField<TEnum>(JsonElement parameters, string name, Action<TEnum> apply) where TEnum : struct, Enum
         {
             if (parameters.TryGetProperty(name, out JsonElement element)
                 && element.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TEnum>(element.GetString(), true, out TEnum value))
+                && TryParseSingleEnumName<TEnum>(element.GetString(), true, out TEnum value))
             {
                 apply(value);
             }
+        }
+
+        // Одиночное определённое имя ServerType: Enum.TryParse молча сворачивает списки через запятую и принимает числовые строки
+        private static bool TryParseSingleServerType(string typeName, out ServerType serverType)
+        {
+            serverType = default;
+
+            if (string.IsNullOrWhiteSpace(typeName))
+            {
+                return false;
+            }
+
+            typeName = typeName.Trim(); // обрамляющие пробелы толерантны и раньше
+
+            // Имена enum начинаются с буквы или '_'; цифра/знак = числовая строка, которую TryParse молча принимает
+            return (char.IsLetter(typeName[0]) || typeName[0] == '_')
+                && !typeName.Contains(',')
+                && Enum.TryParse(typeName, true, out serverType)
+                && Enum.IsDefined(typeof(ServerType), serverType);
         }
 
         #endregion
@@ -4557,7 +5264,9 @@ namespace OsEngine.MCP.Modules
 
             string sideStr = GetRequiredString(parameters, "side");
 
-            if (!Enum.TryParse<Side>(sideStr, true, out Side side)
+            // bug-0679 R3: whitelist Buy/Sell остаётся поверх предиката; предикат отсекает числовые «0»/«1»,
+            // которые раньше проходили whitelist как свёрнутое Buy/Sell. Текст ошибки прежний (R4).
+            if (!TryParseSingleEnumName<Side>(sideStr, true, out Side side)
                 || (side != Side.Buy && side != Side.Sell))
             {
                 throw new ArgumentException($"Unknown side '{sideStr}'. Expected: Buy, Sell");
@@ -4573,18 +5282,7 @@ namespace OsEngine.MCP.Modules
             bool isFake = GetOptionalBool(parameters, "is_fake", false);
             decimal? price = GetOptionalPrice(parameters, isFake);
 
-            Position position;
-
-            if (MainWindow.GetDispatcher.CheckAccess())
-            {
-                position = OpenPositionInternal(tab, side, volume, isFake, price);
-            }
-            else
-            {
-                position = (Position)MainWindow.GetDispatcher.Invoke(
-                    new Func<BotTabSimple, Side, decimal, bool, decimal?, Position>(OpenPositionInternal),
-                    tab, side, volume, isFake, price);
-            }
+            Position position = InvokeOnUiThread(() => OpenPositionInternal(tab, side, volume, isFake, price));
 
             if (position == null)
             {
@@ -4667,14 +5365,7 @@ namespace OsEngine.MCP.Modules
             bool isFake = GetOptionalBool(parameters, "is_fake", false);
             decimal? price = GetOptionalPrice(parameters, isFake);
 
-            if (MainWindow.GetDispatcher.CheckAccess())
-            {
-                ClosePositionInternal(tab, position, volume, isFake, price);
-            }
-            else
-            {
-                MainWindow.GetDispatcher.Invoke(() => ClosePositionInternal(tab, position, volume, isFake, price));
-            }
+            InvokeOnUiThread(() => ClosePositionInternal(tab, position, volume, isFake, price));
 
             return new
             {
@@ -5072,6 +5763,168 @@ namespace OsEngine.MCP.Modules
             return new { position_number = position.Number, cancelled_count = cancelled };
         }
 
+        // OsEngineCS 2026-12-18: revoke_close_orders sees only close orders of open positions; the
+        // live remainder of a partly filled entry order of a Done position could not be cancelled through MCP
+        private object CancelBotPositionOrders(JsonElement parameters)
+        {
+            OsTraderMaster master = GetMasterRequired();
+
+            if (parameters.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException("Parameters must be an object");
+            }
+
+            if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
+            {
+                throw new ArgumentException("bot_id is required");
+            }
+
+            BotPanel bot = FindBot(master, botIdElement);
+            string tabName = GetRequiredString(parameters, "tab_name");
+            string securityName = GetOptionalString(parameters, "security_name", null);
+            BotTabSimple tab = FindPositionTab(bot, tabName, securityName, true);
+            int positionNumber = GetRequiredInt(parameters, "position_number");
+            string orderNumber = GetOptionalString(parameters, "order_number", null);
+
+            Position position = null;
+            Position[] all;
+
+            try
+            {
+                all = tab.PositionsAll != null ? tab.PositionsAll.ToArray() : new Position[0];
+            }
+            catch
+            {
+                all = new Position[0];
+            }
+
+            for (int i = all.Length - 1; i >= 0; i--)
+            {
+                if (all[i] != null && all[i].Number == positionNumber)
+                {
+                    position = all[i];
+                    break;
+                }
+            }
+
+            if (position == null)
+            {
+                throw new ArgumentException($"Position number {positionNumber} not found in tab '{tab.TabName}'");
+            }
+
+            List<object> cancelled = new List<object>();
+
+            RunOnDispatcher(() =>
+            {
+                List<Order> orders = new List<Order>();
+
+                if (position.OpenOrders != null)
+                {
+                    orders.AddRange(position.OpenOrders);
+                }
+
+                if (position.CloseOrders != null)
+                {
+                    orders.AddRange(position.CloseOrders);
+                }
+
+                for (int i = 0; i < orders.Count; i++)
+                {
+                    Order order = orders[i];
+
+                    if (order == null
+                        || (order.State != OrderStateType.Active && order.State != OrderStateType.Partial))
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrEmpty(orderNumber)
+                        && order.NumberUser.ToString() != orderNumber
+                        && order.NumberMarket != orderNumber)
+                    {
+                        continue;
+                    }
+
+                    tab.CloseOrder(order);
+                    cancelled.Add(new
+                    {
+                        number_user = order.NumberUser,
+                        number_market = order.NumberMarket,
+                        state = order.State.ToString(),
+                        volume = order.Volume,
+                        volume_execute = order.VolumeExecute
+                    });
+                }
+            });
+
+            return new
+            {
+                position_number = position.Number,
+                position_state = position.State.ToString(),
+                cancelled_count = cancelled.Count,
+                cancelled
+            };
+        }
+
+        private static T InvokeOnUiThread<T>(Func<T> function)
+        {
+            if (MainWindow.GetDispatcher.CheckAccess())
+            {
+                return function();
+            }
+
+            Exception error = null;
+            T result = default;
+
+            MainWindow.GetDispatcher.Invoke(new Action(delegate
+            {
+                try
+                {
+                    result = function();
+                }
+                // WPF swallows handled callback exceptions; capture and rethrow keeps the error for the caller.
+                catch (Exception e)
+                {
+                    error = e;
+                }
+            }));
+
+            if (error != null)
+            {
+                ExceptionDispatchInfo.Capture(error).Throw();
+            }
+
+            return result;
+        }
+
+        private static void InvokeOnUiThread(Action action)
+        {
+            if (MainWindow.GetDispatcher.CheckAccess())
+            {
+                action();
+                return;
+            }
+
+            Exception error = null;
+
+            MainWindow.GetDispatcher.Invoke(new Action(delegate
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception e)
+                {
+                    error = e;
+                }
+            }));
+
+            if (error != null)
+            {
+                ExceptionDispatchInfo.Capture(error).Throw();
+            }
+        }
+
         private void ClosePositionInternal(BotTabSimple tab, Position position, decimal volume, bool isFake, decimal? priceParam)
         {
             if (isFake)
@@ -5467,6 +6320,8 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
+            McpConfigPayloadValidator.Validate(parameters, "bot_set_config_tab_index", SendLog);
+
             if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
             {
                 throw new ArgumentException("bot_id is required");
@@ -5525,7 +6380,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("server_type", out JsonElement serverTypeElement)
                 && serverTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<ServerType>(serverTypeElement.GetString(), true, out ServerType serverType))
+                && TryParseSingleServerType(serverTypeElement.GetString(), out ServerType serverType))
             {
                 creator.ServerType = serverType;
                 needReload = true;
@@ -5554,7 +6409,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("candle_market_data_type", out JsonElement candleMarketDataTypeElement)
                 && candleMarketDataTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<CandleMarketDataType>(candleMarketDataTypeElement.GetString(), true, out CandleMarketDataType candleMarketDataType))
+                && TryParseSingleEnumName<CandleMarketDataType>(candleMarketDataTypeElement.GetString(), true, out CandleMarketDataType candleMarketDataType))
             {
                 creator.CandleMarketDataType = candleMarketDataType;
                 needReload = true;
@@ -5569,7 +6424,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("commission_type", out JsonElement commissionTypeElement)
                 && commissionTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
+                && TryParseSingleEnumName<CommissionType>(commissionTypeElement.GetString(), true, out CommissionType commissionType))
             {
                 creator.CommissionType = commissionType;
                 needReload = true;
@@ -5599,7 +6454,7 @@ namespace OsEngine.MCP.Modules
 
             if (parameters.TryGetProperty("time_frame", out JsonElement timeFrameElement)
                 && timeFrameElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
+                && TryParseSingleEnumName<TimeFrame>(timeFrameElement.GetString(), true, out TimeFrame timeFrame))
             {
                 creator.TimeFrame = timeFrame;
                 needReload = true;
@@ -5775,14 +6630,14 @@ namespace OsEngine.MCP.Modules
 
             if (config.TryGetProperty("regime", out JsonElement regimeElement)
                 && regimeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<IndexAutoFormulaBuilderRegime>(regimeElement.GetString(), true, out IndexAutoFormulaBuilderRegime regime))
+                && TryParseSingleEnumName<IndexAutoFormulaBuilderRegime>(regimeElement.GetString(), true, out IndexAutoFormulaBuilderRegime regime))
             {
                 builder.Regime = regime;
             }
 
             if (config.TryGetProperty("day_of_week", out JsonElement dayOfWeekElement)
                 && dayOfWeekElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<DayOfWeek>(dayOfWeekElement.GetString(), true, out DayOfWeek dayOfWeek))
+                && TryParseSingleEnumName<DayOfWeek>(dayOfWeekElement.GetString(), true, out DayOfWeek dayOfWeek))
             {
                 builder.DayOfWeekToRebuildIndex = dayOfWeek;
             }
@@ -5810,14 +6665,14 @@ namespace OsEngine.MCP.Modules
 
             if (config.TryGetProperty("sort_type", out JsonElement sortTypeElement)
                 && sortTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<SecuritySortType>(sortTypeElement.GetString(), true, out SecuritySortType sortType))
+                && TryParseSingleEnumName<SecuritySortType>(sortTypeElement.GetString(), true, out SecuritySortType sortType))
             {
                 builder.IndexSortType = sortType;
             }
 
             if (config.TryGetProperty("mult_type", out JsonElement multTypeElement)
                 && multTypeElement.ValueKind == JsonValueKind.String
-                && Enum.TryParse<IndexMultType>(multTypeElement.GetString(), true, out IndexMultType multType))
+                && TryParseSingleEnumName<IndexMultType>(multTypeElement.GetString(), true, out IndexMultType multType))
             {
                 builder.IndexMultType = multType;
             }
@@ -5878,6 +6733,860 @@ namespace OsEngine.MCP.Modules
 
         #endregion
 
+        #region Config tab pair
+
+        private object GetBotConfigTabPair(JsonElement parameters)
+        {
+            OsTraderMaster master = GetMasterRequired();
+
+            if (parameters.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException("Parameters must be an object");
+            }
+
+            if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
+            {
+                throw new ArgumentException("bot_id is required");
+            }
+
+            BotPanel bot = FindBot(master, botIdElement);
+
+            if (!parameters.TryGetProperty("tab_name", out JsonElement tabNameElement)
+                || tabNameElement.ValueKind != JsonValueKind.String)
+            {
+                throw new ArgumentException("tab_name is required");
+            }
+
+            BotTabPair tab = FindBotTabPair(bot, tabNameElement.GetString());
+
+            List<object> pairs = new List<object>();
+            for (int i = 0; i < tab.Pairs.Count; i++)
+            {
+                pairs.Add(BuildPairConfigNode(tab.Pairs[i]));
+            }
+
+            return new
+            {
+                tab_name = tab.TabName,
+                type = "Pair",
+                sec1_trade_regime = tab.Sec1TradeRegime.ToString(),
+                sec2_trade_regime = tab.Sec2TradeRegime.ToString(),
+                sec1_volume_type = tab.Sec1VolumeType.ToString(),
+                sec2_volume_type = tab.Sec2VolumeType.ToString(),
+                sec1_slippage_type = tab.Sec1SlippageType.ToString(),
+                sec2_slippage_type = tab.Sec2SlippageType.ToString(),
+                sec1_slippage = tab.Sec1Slippage,
+                sec2_slippage = tab.Sec2Slippage,
+                sec1_volume = tab.Sec1Volume,
+                sec2_volume = tab.Sec2Volume,
+                correlation_look_back = tab.CorrelationLookBack,
+                cointegration_look_back = tab.CointegrationLookBack,
+                cointegration_deviation = tab.CointegrationDeviation,
+                auto_rebuild_correlation = tab.AutoRebuildCorrelation,
+                auto_rebuild_cointegration = tab.AutoRebuildCointegration,
+                events_is_on = tab.EventsIsOn,
+                emulator_is_on = tab.EmulatorIsOn,
+                pairs = pairs,
+                count = pairs.Count
+            };
+        }
+
+        private object SetBotConfigTabPair(JsonElement parameters)
+        {
+            OsTraderMaster master = GetMasterRequired();
+
+            if (parameters.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException("Parameters must be an object");
+            }
+
+            // pair name is generated by the engine (TabName + number). pair_num is the only pair key
+            if (parameters.TryGetProperty("pair_name", out _))
+            {
+                throw new ArgumentException("Unknown property 'pair_name'. Pair name is generated by the engine. Use 'pair_num' to edit an existing pair or 'create_pair': true to create a new one");
+            }
+
+            // pair_name gate stays first: its guidance would be buried by the generic rejection.
+            McpConfigPayloadValidator.Validate(parameters, "bot_set_config_tab_pair", SendLog);
+
+            if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
+            {
+                throw new ArgumentException("bot_id is required");
+            }
+
+            BotPanel bot = FindBot(master, botIdElement);
+
+            if (!parameters.TryGetProperty("tab_name", out JsonElement tabNameElement)
+                || tabNameElement.ValueKind != JsonValueKind.String)
+            {
+                throw new ArgumentException("tab_name is required");
+            }
+
+            string tabName = tabNameElement.GetString();
+            BotTabPair tab = FindBotTabPair(bot, tabName);
+
+            PairConfigReader reader = new PairConfigReader(parameters);
+
+            bool hasPairNum = reader.Has("pair_num");
+            bool createPair = reader.ReadBool("create_pair") == true;
+
+            if (hasPairNum && createPair)
+            {
+                throw new ArgumentException("Specify only pair_num or create_pair, not both");
+            }
+
+            if (hasPairNum)
+            {
+                reader.ReadInt("pair_num", 0);
+            }
+
+            string[] prefixes = new string[] { "sec1_", "sec2_" };
+            string[] legConnectionSuffixes = new string[]
+            {
+                "server_type", "server_full_name", "portfolio_name",
+                "security_name", "security_class", "time_frame",
+                "commission_type", "commission_value"
+            };
+
+            // the tab standard has no connector: leg connection fields need a concrete pair
+            if (!hasPairNum && !createPair)
+            {
+                for (int leg = 0; leg < 2; leg++)
+                {
+                    for (int s = 0; s < legConnectionSuffixes.Length; s++)
+                    {
+                        if (reader.Has(prefixes[leg] + legConnectionSuffixes[s]))
+                        {
+                            throw new ArgumentException($"Field '{prefixes[leg] + legConnectionSuffixes[s]}' is set per pair. Specify 'pair_num' or 'create_pair'");
+                        }
+                    }
+                }
+            }
+
+            // ConnectorCandles does not subscribe on Tester with events off, so the pair gets no data. Reject explicitly
+            bool? eventsIsOn = reader.ReadBool("events_is_on");
+
+            if (eventsIsOn == false && tab.StartProgram == StartProgram.IsTester)
+            {
+                throw new ArgumentException("events_is_on=false is not allowed for Tester robots: the events/candles subscription will not start and the pair receives no data. Keep events_is_on=true on Tester");
+            }
+
+            ValidatePairConfigFields(reader, prefixes);
+
+            if (createPair)
+            {
+                // dedup before creation: state must stay untouched when the pair already trades
+                string candidateName1 = reader.ReadString("sec1_security_name");
+                string candidateName2 = reader.ReadString("sec2_security_name");
+
+                if (candidateName1 != null && candidateName2 != null)
+                {
+                    TimeFrame candidateTf1 = reader.ReadEnum<TimeFrame>("sec1_time_frame") ?? default(TimeFrame);
+                    TimeFrame candidateTf2 = reader.ReadEnum<TimeFrame>("sec2_time_frame") ?? candidateTf1;
+                    ServerType candidateServerType = reader.ReadEnum<ServerType>("sec1_server_type") ?? default(ServerType);
+                    string candidateServerName = reader.ReadString("sec1_server_full_name") ?? default;
+
+                    if (HavePairConfigDuplicate(tab, candidateName1, candidateName2,
+                        reader.ReadString("sec1_security_class"), reader.ReadString("sec2_security_class"),
+                        candidateTf1, candidateTf2, candidateServerType, candidateServerName))
+                    {
+                        throw new ArgumentException($"Pair '{candidateName1}_|_{candidateName2}' already exists on tab '{tabName}'. Use 'pair_num' to edit the existing pair");
+                    }
+                }
+            }
+
+            // the tab and its connectors belong to the UI thread. Fall back to direct call when running headless (no Application)
+            System.Windows.Threading.Dispatcher dispatcher =
+                System.Windows.Application.Current == null
+                    ? null : System.Windows.Application.Current.Dispatcher;
+
+            if (dispatcher == null || dispatcher.CheckAccess())
+            {
+                ApplyBotConfigTabPair(tab, parameters);
+            }
+            else
+            {
+                dispatcher.Invoke(new Action(() => ApplyBotConfigTabPair(tab, parameters)));
+            }
+
+            return GetBotConfigTabPair(parameters);
+        }
+
+        private void ApplyBotConfigTabPair(BotTabPair tab, JsonElement parameters)
+        {
+            PairConfigReader reader = new PairConfigReader(parameters);
+
+            bool createPair = reader.ReadBool("create_pair") == true;
+            int? pairNum = reader.Has("pair_num") ? reader.ReadInt("pair_num", 0) : null;
+
+            PairToTrade pair = null;
+
+            if (createPair)
+            {
+                int countBefore = tab.Pairs.Count;
+                tab.CreatePair();
+
+                if (tab.Pairs.Count != countBefore + 1)
+                {
+                    throw new InvalidOperationException("create_pair failed: tab did not add a new pair");
+                }
+
+                pair = tab.Pairs[tab.Pairs.Count - 1];
+            }
+            else if (pairNum != null)
+            {
+                pair = FindBotPairByNum(tab, pairNum.Value);
+            }
+
+            string[] prefixes = new string[] { "sec1_", "sec2_" };
+
+            if (pair == null)
+            {
+                ApplyPairStandardSettings(tab, reader, prefixes);
+                return;
+            }
+
+            BotTabSimple[] legs = new BotTabSimple[] { pair.Tab1, pair.Tab2 };
+            bool[] legChanged = new bool[2];
+
+            for (int leg = 0; leg < 2; leg++)
+            {
+                ConnectorCandles connector = legs[leg].Connector;
+
+                ServerType? serverType = reader.ReadEnum<ServerType>(prefixes[leg] + "server_type");
+                if (serverType != null)
+                {
+                    connector.ServerType = serverType.Value;
+                    legChanged[leg] = true;
+                }
+
+                string serverFullName = reader.ReadString(prefixes[leg] + "server_full_name");
+                if (serverFullName != null)
+                {
+                    connector.ServerFullName = serverFullName;
+                    legChanged[leg] = true;
+                }
+
+                string portfolioName = reader.ReadString(prefixes[leg] + "portfolio_name");
+                if (portfolioName != null)
+                {
+                    connector.PortfolioName = portfolioName;
+                    legChanged[leg] = true;
+                }
+
+                string securityClass = reader.ReadString(prefixes[leg] + "security_class");
+                if (securityClass != null)
+                {
+                    connector.SecurityClass = securityClass;
+                    legChanged[leg] = true;
+                }
+
+                string securityName = reader.ReadString(prefixes[leg] + "security_name");
+                if (securityName != null)
+                {
+                    connector.SecurityName = securityName;
+                    legChanged[leg] = true;
+                }
+
+                TimeFrame? timeFrame = reader.ReadEnum<TimeFrame>(prefixes[leg] + "time_frame");
+                if (timeFrame != null)
+                {
+                    // single write through the connector: it proxies to TimeFrameBuilder and reconnects. Never write the builder directly
+                    connector.TimeFrame = timeFrame.Value;
+                    connector.TimeFrameBuilder.Save();
+                    legChanged[leg] = true;
+                }
+
+                CommissionType? commissionType = reader.ReadEnum<CommissionType>(prefixes[leg] + "commission_type");
+                if (commissionType != null)
+                {
+                    legs[leg].CommissionType = commissionType.Value;   // via the leg tab: writes the journal and the connector
+                }
+
+                decimal? commissionValue = reader.ReadDecimal(prefixes[leg] + "commission_value", 0, false);
+                if (commissionValue != null)
+                {
+                    legs[leg].CommissionValue = commissionValue.Value;   // via the leg tab: writes the journal and the connector
+                }
+            }
+
+            AssignPairNumericFields(pair, reader);
+
+            bool? eventsIsOn = reader.ReadBool("events_is_on");
+            if (eventsIsOn != null)
+            {
+                pair.EventsIsOn = eventsIsOn.Value;   // pair-level (F1): engine setter writes both legs and saves the pair
+            }
+
+            bool? emulatorIsOn = reader.ReadBool("emulator_is_on");
+            if (emulatorIsOn != null)
+            {
+                pair.EmulatorIsOn = emulatorIsOn.Value;
+            }
+
+            pair.Save();
+
+            for (int leg = 0; leg < 2; leg++)
+            {
+                if (legChanged[leg])
+                {
+                    legs[leg].Connector.Save();
+                    legs[leg].Connector.ReconnectHard();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Set without a pair key = tab standard. Numbers/regimes/auto-rebuild are written to the
+        /// standard and cascaded to existing pairs; flags cascade through the tab properties
+        /// </summary>
+        private void ApplyPairStandardSettings(BotTabPair tab, PairConfigReader reader, string[] prefixes)
+        {
+            bool standardChanged = false;
+
+            PairTraderSecurityTradeRegime? regime1 = reader.ReadEnum<PairTraderSecurityTradeRegime>(prefixes[0] + "trade_regime");
+            if (regime1 != null)
+            {
+                tab.Sec1TradeRegime = regime1.Value;
+                standardChanged = true;
+            }
+
+            PairTraderSecurityTradeRegime? regime2 = reader.ReadEnum<PairTraderSecurityTradeRegime>(prefixes[1] + "trade_regime");
+            if (regime2 != null)
+            {
+                tab.Sec2TradeRegime = regime2.Value;
+                standardChanged = true;
+            }
+
+            PairTraderVolumeType? volumeType1 = reader.ReadEnum<PairTraderVolumeType>(prefixes[0] + "volume_type");
+            if (volumeType1 != null)
+            {
+                tab.Sec1VolumeType = volumeType1.Value;
+                standardChanged = true;
+            }
+
+            PairTraderVolumeType? volumeType2 = reader.ReadEnum<PairTraderVolumeType>(prefixes[1] + "volume_type");
+            if (volumeType2 != null)
+            {
+                tab.Sec2VolumeType = volumeType2.Value;
+                standardChanged = true;
+            }
+
+            PairTraderSlippageType? slippageType1 = reader.ReadEnum<PairTraderSlippageType>(prefixes[0] + "slippage_type");
+            if (slippageType1 != null)
+            {
+                tab.Sec1SlippageType = slippageType1.Value;
+                standardChanged = true;
+            }
+
+            PairTraderSlippageType? slippageType2 = reader.ReadEnum<PairTraderSlippageType>(prefixes[1] + "slippage_type");
+            if (slippageType2 != null)
+            {
+                tab.Sec2SlippageType = slippageType2.Value;
+                standardChanged = true;
+            }
+
+            decimal? slippage1 = reader.ReadDecimal(prefixes[0] + "slippage", 0, false);
+            if (slippage1 != null)
+            {
+                tab.Sec1Slippage = slippage1.Value;
+                standardChanged = true;
+            }
+
+            decimal? slippage2 = reader.ReadDecimal(prefixes[1] + "slippage", 0, false);
+            if (slippage2 != null)
+            {
+                tab.Sec2Slippage = slippage2.Value;
+                standardChanged = true;
+            }
+
+            decimal? volume1 = reader.ReadDecimal(prefixes[0] + "volume", 0, true);
+            if (volume1 != null)
+            {
+                tab.Sec1Volume = volume1.Value;
+                standardChanged = true;
+            }
+
+            decimal? volume2 = reader.ReadDecimal(prefixes[1] + "volume", 0, true);
+            if (volume2 != null)
+            {
+                tab.Sec2Volume = volume2.Value;
+                standardChanged = true;
+            }
+
+            int? correlationLookBack = reader.ReadInt("correlation_look_back", 2);
+            if (correlationLookBack != null)
+            {
+                tab.CorrelationLookBack = correlationLookBack.Value;
+                standardChanged = true;
+            }
+
+            int? cointegrationLookBack = reader.ReadInt("cointegration_look_back", 2);
+            if (cointegrationLookBack != null)
+            {
+                tab.CointegrationLookBack = cointegrationLookBack.Value;
+                standardChanged = true;
+            }
+
+            decimal? cointegrationDeviation = reader.ReadDecimal("cointegration_deviation", 0, true);
+            if (cointegrationDeviation != null)
+            {
+                tab.CointegrationDeviation = cointegrationDeviation.Value;
+                standardChanged = true;
+            }
+
+            bool? autoRebuildCorrelation = reader.ReadBool("auto_rebuild_correlation");
+            if (autoRebuildCorrelation != null)
+            {
+                tab.AutoRebuildCorrelation = autoRebuildCorrelation.Value;
+                standardChanged = true;
+            }
+
+            bool? autoRebuildCointegration = reader.ReadBool("auto_rebuild_cointegration");
+            if (autoRebuildCointegration != null)
+            {
+                tab.AutoRebuildCointegration = autoRebuildCointegration.Value;
+                standardChanged = true;
+            }
+
+            bool? emulatorIsOn = reader.ReadBool("emulator_is_on");
+            if (emulatorIsOn != null)
+            {
+                tab.EmulatorIsOn = emulatorIsOn.Value;   // cascades to both legs of every pair and saves the standard
+            }
+
+            bool? eventsIsOn = reader.ReadBool("events_is_on");
+            if (eventsIsOn != null)
+            {
+                tab.EventsIsOn = eventsIsOn.Value;   // false already rejected for Tester by SetBotConfigTabPair
+            }
+
+            if (standardChanged)
+            {
+                tab.ApplySettingsFromStandardToAll();
+            }
+
+            tab.SaveStandartSettings();
+        }
+
+        private void AssignPairNumericFields(PairToTrade pair, PairConfigReader reader)
+        {
+            PairTraderSecurityTradeRegime? regime1 = reader.ReadEnum<PairTraderSecurityTradeRegime>("sec1_trade_regime");
+            if (regime1 != null)
+            {
+                pair.Sec1TradeRegime = regime1.Value;
+            }
+
+            PairTraderSecurityTradeRegime? regime2 = reader.ReadEnum<PairTraderSecurityTradeRegime>("sec2_trade_regime");
+            if (regime2 != null)
+            {
+                pair.Sec2TradeRegime = regime2.Value;
+            }
+
+            PairTraderVolumeType? volumeType1 = reader.ReadEnum<PairTraderVolumeType>("sec1_volume_type");
+            if (volumeType1 != null)
+            {
+                pair.Sec1VolumeType = volumeType1.Value;
+            }
+
+            PairTraderVolumeType? volumeType2 = reader.ReadEnum<PairTraderVolumeType>("sec2_volume_type");
+            if (volumeType2 != null)
+            {
+                pair.Sec2VolumeType = volumeType2.Value;
+            }
+
+            PairTraderSlippageType? slippageType1 = reader.ReadEnum<PairTraderSlippageType>("sec1_slippage_type");
+            if (slippageType1 != null)
+            {
+                pair.Sec1SlippageType = slippageType1.Value;
+            }
+
+            PairTraderSlippageType? slippageType2 = reader.ReadEnum<PairTraderSlippageType>("sec2_slippage_type");
+            if (slippageType2 != null)
+            {
+                pair.Sec2SlippageType = slippageType2.Value;
+            }
+
+            decimal? slippage1 = reader.ReadDecimal("sec1_slippage", 0, false);
+            if (slippage1 != null)
+            {
+                pair.Sec1Slippage = slippage1.Value;
+            }
+
+            decimal? slippage2 = reader.ReadDecimal("sec2_slippage", 0, false);
+            if (slippage2 != null)
+            {
+                pair.Sec2Slippage = slippage2.Value;
+            }
+
+            decimal? volume1 = reader.ReadDecimal("sec1_volume", 0, true);
+            if (volume1 != null)
+            {
+                pair.Sec1Volume = volume1.Value;
+            }
+
+            decimal? volume2 = reader.ReadDecimal("sec2_volume", 0, true);
+            if (volume2 != null)
+            {
+                pair.Sec2Volume = volume2.Value;
+            }
+
+            int? correlationLookBack = reader.ReadInt("correlation_look_back", 2);
+            if (correlationLookBack != null)
+            {
+                pair.CorrelationLookBack = correlationLookBack.Value;
+            }
+
+            int? cointegrationLookBack = reader.ReadInt("cointegration_look_back", 2);
+            if (cointegrationLookBack != null)
+            {
+                pair.CointegrationLookBack = cointegrationLookBack.Value;
+            }
+
+            decimal? cointegrationDeviation = reader.ReadDecimal("cointegration_deviation", 0, true);
+            if (cointegrationDeviation != null)
+            {
+                pair.CointegrationDeviation = cointegrationDeviation.Value;
+            }
+
+            bool? autoRebuildCorrelation = reader.ReadBool("auto_rebuild_correlation");
+            if (autoRebuildCorrelation != null)
+            {
+                pair.AutoRebuildCorrelation = autoRebuildCorrelation.Value;
+            }
+
+            bool? autoRebuildCointegration = reader.ReadBool("auto_rebuild_cointegration");
+            if (autoRebuildCointegration != null)
+            {
+                pair.AutoRebuildCointegration = autoRebuildCointegration.Value;
+            }
+        }
+
+        /// <summary>
+        /// Validation before any write: every provided field must parse and stay in range,
+        /// otherwise the call throws and the state is untouched
+        /// </summary>
+        private void ValidatePairConfigFields(PairConfigReader reader, string[] prefixes)
+        {
+            for (int leg = 0; leg < 2; leg++)
+            {
+                reader.ReadEnum<ServerType>(prefixes[leg] + "server_type");
+                reader.ReadString(prefixes[leg] + "server_full_name");
+                reader.ReadString(prefixes[leg] + "portfolio_name");
+                reader.ReadEnum<TimeFrame>(prefixes[leg] + "time_frame");
+                reader.ReadEnum<CommissionType>(prefixes[leg] + "commission_type");
+                reader.ReadDecimal(prefixes[leg] + "commission_value", 0, false);
+
+                string securityClass = reader.ReadString(prefixes[leg] + "security_class");
+                if (securityClass != null && securityClass.Trim().Length == 0)
+                {
+                    throw new ArgumentException($"{prefixes[leg]}security_class must not be empty");
+                }
+
+                string securityName = reader.ReadString(prefixes[leg] + "security_name");
+                if (securityName != null && securityName.Trim().Length == 0)
+                {
+                    throw new ArgumentException($"{prefixes[leg]}security_name must not be empty");
+                }
+
+                if (securityClass != null && HasIllegalNameContent(securityClass))
+                {
+                    throw new ArgumentException($"{prefixes[leg]}security_class must not contain control characters or the '_|_' key separator");
+                }
+
+                if (securityName != null && HasIllegalNameContent(securityName))
+                {
+                    throw new ArgumentException($"{prefixes[leg]}security_name must not contain control characters or the '_|_' key separator");
+                }
+            }
+
+            reader.ReadEnum<PairTraderSecurityTradeRegime>("sec1_trade_regime");
+            reader.ReadEnum<PairTraderSecurityTradeRegime>("sec2_trade_regime");
+            reader.ReadEnum<PairTraderVolumeType>("sec1_volume_type");
+            reader.ReadEnum<PairTraderVolumeType>("sec2_volume_type");
+            reader.ReadEnum<PairTraderSlippageType>("sec1_slippage_type");
+            reader.ReadEnum<PairTraderSlippageType>("sec2_slippage_type");
+            reader.ReadDecimal("sec1_slippage", 0, false);
+            reader.ReadDecimal("sec2_slippage", 0, false);
+            reader.ReadDecimal("sec1_volume", 0, true);
+            reader.ReadDecimal("sec2_volume", 0, true);
+            reader.ReadInt("correlation_look_back", 2);
+            reader.ReadInt("cointegration_look_back", 2);
+            reader.ReadDecimal("cointegration_deviation", 0, true);
+            reader.ReadBool("auto_rebuild_correlation");
+            reader.ReadBool("auto_rebuild_cointegration");
+            reader.ReadBool("emulator_is_on");
+        }
+
+        /// <summary>
+        /// security_key and CreatedPairs join names with the "_|_" separator; control characters
+        /// break the line-based Engine\*.txt formats. Both must stay out of names and classes
+        /// </summary>
+        private static bool HasIllegalNameContent(string value)
+        {
+            if (value.IndexOf("_|_", StringComparison.Ordinal) >= 0)
+            {
+                return true;
+            }
+
+            for (int i = 0; i < value.Length; i++)
+            {
+                if (char.IsControl(value[i]))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static object BuildPairConfigNode(PairToTrade pair)
+        {
+            ConnectorCandles leg1 = pair.Tab1.Connector;
+            ConnectorCandles leg2 = pair.Tab2.Connector;
+
+            // leg fields are read from the connector: Security stays null until the tester set is loaded, get must not fail
+            return new
+            {
+                pair_num = pair.PairNum,
+                pair_name = pair.Name,
+                security_key = leg1.SecurityName + "_|_" + leg2.SecurityName,
+                events_is_on = pair.EventsIsOn,
+                emulator_is_on = pair.EmulatorIsOn,
+                sec1_security_name = leg1.SecurityName,
+                sec1_security_class = leg1.SecurityClass,
+                sec1_time_frame = leg1.TimeFrame.ToString(),
+                sec1_server_type = leg1.ServerType.ToString(),
+                sec1_server_full_name = leg1.ServerFullName,
+                sec1_portfolio_name = leg1.PortfolioName,
+                sec1_commission_type = leg1.CommissionType.ToString(),
+                sec1_commission_value = leg1.CommissionValue,
+                sec2_security_name = leg2.SecurityName,
+                sec2_security_class = leg2.SecurityClass,
+                sec2_time_frame = leg2.TimeFrame.ToString(),
+                sec2_server_type = leg2.ServerType.ToString(),
+                sec2_server_full_name = leg2.ServerFullName,
+                sec2_portfolio_name = leg2.PortfolioName,
+                sec2_commission_type = leg2.CommissionType.ToString(),
+                sec2_commission_value = leg2.CommissionValue,
+                sec1_trade_regime = pair.Sec1TradeRegime.ToString(),
+                sec2_trade_regime = pair.Sec2TradeRegime.ToString(),
+                sec1_volume_type = pair.Sec1VolumeType.ToString(),
+                sec2_volume_type = pair.Sec2VolumeType.ToString(),
+                sec1_slippage_type = pair.Sec1SlippageType.ToString(),
+                sec2_slippage_type = pair.Sec2SlippageType.ToString(),
+                sec1_slippage = pair.Sec1Slippage,
+                sec2_slippage = pair.Sec2Slippage,
+                sec1_volume = pair.Sec1Volume,
+                sec2_volume = pair.Sec2Volume,
+                correlation_look_back = pair.CorrelationLookBack,
+                cointegration_look_back = pair.CointegrationLookBack,
+                cointegration_deviation = pair.CointegrationDeviation,
+                auto_rebuild_correlation = pair.AutoRebuildCorrelation,
+                auto_rebuild_cointegration = pair.AutoRebuildCointegration,
+                correlation_last = pair.CorrelationLast,
+                cointegration_last = pair.CointegrationLast
+            };
+        }
+
+        /// <summary>
+        /// Dedup for create_pair, mirrors BotTabPair.HaveThisPairInTrade but allows different
+        /// security classes on the legs (engine check takes one class for both)
+        /// </summary>
+        private static bool HavePairConfigDuplicate(BotTabPair tab,
+            string sec1, string sec2, string class1, string class2,
+            TimeFrame timeFrame1, TimeFrame timeFrame2, ServerType serverType, string serverFullName)
+        {
+            if (class1 == class2
+                && tab.HaveThisPairInTrade(sec1, sec2, class1, timeFrame1, serverType, serverFullName))
+            {
+                return true;
+            }
+
+            for (int i = 0; i < tab.Pairs.Count; i++)
+            {
+                ConnectorCandles leg1 = tab.Pairs[i].Tab1.Connector;
+                ConnectorCandles leg2 = tab.Pairs[i].Tab2.Connector;
+
+                bool sameOrder = sec1 == leg1.SecurityName && sec2 == leg2.SecurityName;
+                bool swapped = sec1 == leg2.SecurityName && sec2 == leg1.SecurityName;
+
+                if (!sameOrder && !swapped)
+                {
+                    continue;
+                }
+
+                bool timeFramesMatch =
+                    (timeFrame1 == leg1.TimeFrame && timeFrame2 == leg2.TimeFrame)
+                    || (timeFrame1 == leg2.TimeFrame && timeFrame2 == leg1.TimeFrame);
+
+                if (!timeFramesMatch
+                    || leg1.ServerType != serverType || leg2.ServerType != serverType
+                    || !string.Equals(leg1.ServerFullName, serverFullName)
+                    || !string.Equals(leg2.ServerFullName, serverFullName))
+                {
+                    continue;
+                }
+
+                bool classesMatch = class1 == null || class2 == null
+                    || (class1 == leg1.SecurityClass && class2 == leg2.SecurityClass)
+                    || (class1 == leg2.SecurityClass && class2 == leg1.SecurityClass);
+
+                if (classesMatch)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private BotTabPair FindBotTabPair(BotPanel bot, string tabName)
+        {
+            if (bot.TabsPair == null)
+            {
+                throw new InvalidOperationException($"Bot '{bot.NameStrategyUniq}' has no Pair tabs");
+            }
+
+            for (int i = 0; i < bot.TabsPair.Count; i++)
+            {
+                if (bot.TabsPair[i].TabName == tabName)
+                {
+                    return bot.TabsPair[i];
+                }
+            }
+
+            throw new ArgumentException($"Pair tab '{tabName}' not found in bot '{bot.NameStrategyUniq}'");
+        }
+
+        private static PairToTrade FindBotPairByNum(BotTabPair tab, int pairNum)
+        {
+            for (int i = 0; i < tab.Pairs.Count; i++)
+            {
+                if (tab.Pairs[i].PairNum == pairNum)
+                {
+                    return tab.Pairs[i];
+                }
+            }
+
+            throw new ArgumentException($"Pair {pairNum} not found in tab '{tab.TabName}'");
+        }
+
+        /// <summary>
+        /// Strict reader of optional set fields: wrong kind, unknown enum name or out-of-range
+        /// value throws a named error before any state is touched
+        /// </summary>
+        private sealed class PairConfigReader
+        {
+            private readonly JsonElement _parameters;
+
+            public PairConfigReader(JsonElement parameters)
+            {
+                _parameters = parameters;
+            }
+
+            public bool Has(string name)
+            {
+                return _parameters.TryGetProperty(name, out _);
+            }
+
+            public string ReadString(string name)
+            {
+                if (!_parameters.TryGetProperty(name, out JsonElement element))
+                {
+                    return null;
+                }
+
+                if (element.ValueKind != JsonValueKind.String)
+                {
+                    throw new ArgumentException($"{name} must be a string");
+                }
+
+                return element.GetString();
+            }
+
+            public bool? ReadBool(string name)
+            {
+                if (!_parameters.TryGetProperty(name, out JsonElement element))
+                {
+                    return null;
+                }
+
+                if (element.ValueKind != JsonValueKind.True && element.ValueKind != JsonValueKind.False)
+                {
+                    throw new ArgumentException($"{name} must be a boolean");
+                }
+
+                return element.GetBoolean();
+            }
+
+            public decimal? ReadDecimal(string name, decimal minimum, bool exclusive)
+            {
+                if (!_parameters.TryGetProperty(name, out JsonElement element))
+                {
+                    return null;
+                }
+
+                if (element.ValueKind != JsonValueKind.Number || !element.TryGetDecimal(out decimal value))
+                {
+                    throw new ArgumentException($"{name} must be a number");
+                }
+
+                if (exclusive ? value <= minimum : value < minimum)
+                {
+                    throw new ArgumentException($"Invalid {name} {value}. {name} must be {(exclusive ? "greater than" : "not less than")} {minimum}");
+                }
+
+                return value;
+            }
+
+            public int? ReadInt(string name, int minimum)
+            {
+                if (!_parameters.TryGetProperty(name, out JsonElement element))
+                {
+                    return null;
+                }
+
+                if (element.ValueKind != JsonValueKind.Number || !element.TryGetInt32(out int value))
+                {
+                    throw new ArgumentException($"{name} must be an integer");
+                }
+
+                if (value < minimum)
+                {
+                    throw new ArgumentException($"Invalid {name} {value}. {name} must be {minimum} or greater");
+                }
+
+                return value;
+            }
+
+            public T? ReadEnum<T>(string name) where T : struct
+            {
+                if (!_parameters.TryGetProperty(name, out JsonElement element))
+                {
+                    return null;
+                }
+
+                string text = element.ValueKind == JsonValueKind.String ? element.GetString() : null;
+
+                // "+1" and " 1" parse as enum values (leading sign and whitespace are allowed by Enum.TryParse),
+                // so only plain identifier-shaped member names are accepted
+                T parsed;
+                if (text != null && text.Length > 0 && char.IsLetter(text[0])
+                    && text.All(c => char.IsLetterOrDigit(c) || c == '_')
+                    && Enum.TryParse<T>(text, true, out parsed)
+                    && Enum.IsDefined(typeof(T), parsed))
+                {
+                    return parsed;
+                }
+
+                throw new ArgumentException($"Invalid {name} '{element.GetRawText()}'. Allowed values: "
+                    + string.Join(", ", Enum.GetNames(typeof(T))));
+            }
+        }
+
+        #endregion
+
         #region Journal settings
 
         private object GetJournalSettings(JsonElement parameters)
@@ -5889,12 +7598,7 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
-            string botName = GetOptionalBotName(parameters);
-
-            if (botName != null && !BotWithNameExists(master, botName))
-            {
-                throw new ArgumentException($"Robot '{botName}' not found");
-            }
+            string botName = ResolveOptionalBotName(master, parameters);
 
             List<JournalBotSetting> settings = LoadJournalSettings(master, botName);
 
@@ -5910,12 +7614,7 @@ namespace OsEngine.MCP.Modules
                 throw new ArgumentException("Parameters must be an object");
             }
 
-            string botName = GetOptionalBotName(parameters);
-
-            if (botName != null && !BotWithNameExists(master, botName))
-            {
-                throw new ArgumentException($"Robot '{botName}' not found");
-            }
+            string botName = ResolveOptionalBotName(master, parameters);
 
             if (!parameters.TryGetProperty("settings", out JsonElement settingsElement)
                 || settingsElement.ValueKind != JsonValueKind.Array)
@@ -5933,13 +7632,7 @@ namespace OsEngine.MCP.Modules
                     continue;
                 }
 
-                if (!item.TryGetProperty("bot_name", out JsonElement nameElement)
-                    || nameElement.ValueKind != JsonValueKind.String)
-                {
-                    continue;
-                }
-
-                string name = nameElement.GetString() ?? string.Empty;
+                string name = ResolveOptionalBotName(master, item) ?? string.Empty;
 
                 if (string.IsNullOrWhiteSpace(name))
                 {
@@ -6102,21 +7795,53 @@ namespace OsEngine.MCP.Modules
             }
         }
 
-        private string GetOptionalBotName(JsonElement parameters)
+        private string ResolveOptionalBotName(OsTraderMaster master, JsonElement parameters)
         {
             if (parameters.ValueKind != JsonValueKind.Object)
             {
                 return null;
             }
 
+            string resolvedByName = null;
             if (parameters.TryGetProperty("bot_name", out JsonElement botNameElement)
-                && botNameElement.ValueKind == JsonValueKind.String)
+                && botNameElement.ValueKind != JsonValueKind.Null)
             {
-                string name = botNameElement.GetString() ?? string.Empty;
-                return string.IsNullOrWhiteSpace(name) ? null : name;
+                if (botNameElement.ValueKind != JsonValueKind.String)
+                {
+                    throw new ArgumentException("bot_name must be a string");
+                }
+
+                string candidate = botNameElement.GetString() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(candidate))
+                {
+                    if (!BotWithNameExists(master, candidate))
+                    {
+                        throw new ArgumentException($"Robot '{candidate}' not found");
+                    }
+
+                    resolvedByName = candidate;
+                }
             }
 
-            return null;
+            string resolvedById = null;
+            if (parameters.TryGetProperty("bot_id", out JsonElement botIdElement)
+                && botIdElement.ValueKind != JsonValueKind.Null)
+            {
+                if (botIdElement.ValueKind != JsonValueKind.String
+                    || !string.IsNullOrWhiteSpace(botIdElement.GetString()))
+                {
+                    BotPanel bot = FindBot(master, botIdElement);
+                    resolvedById = bot.NameStrategyUniq;
+                }
+            }
+
+            if (resolvedByName != null && resolvedById != null && resolvedByName != resolvedById)
+            {
+                throw new ArgumentException(
+                    $"Conflicting 'bot_name' ('{resolvedByName}') and 'bot_id' ('{resolvedById}') refer to different robots");
+            }
+
+            return resolvedByName ?? resolvedById;
         }
 
         private bool BotWithNameExists(OsTraderMaster master, string name)
@@ -6270,8 +7995,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalSummary(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
 
             List<Position> positions = GetPositions(master, botName, PositionSet.ClosedAndOpen);
             List<Position> deals = positions.FindAll(p => p.State != PositionStateType.OpeningFail);
@@ -6308,8 +8032,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalEquity(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
 
             string chartType = GetOptionalString(parameters, "chart_type") ?? "DepositPercent";
 
@@ -6341,8 +8064,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalStatistics(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
 
             string side = GetOptionalString(parameters, "side") ?? "All";
 
@@ -6383,7 +8105,8 @@ namespace OsEngine.MCP.Modules
                     avg_loss_percent = 0m,
                     avg_loss_abs_to_deposit = 0m,
                     avg_loss_percent_to_deposit = 0m,
-                    max_loss_streak = 0
+                    max_loss_streak = 0,
+                    capital_utilization_percent = 0m
                 };
             }
 
@@ -6392,16 +8115,16 @@ namespace OsEngine.MCP.Modules
             return new
             {
                 net_profit = PositionStatisticGenerator.GetAllProfitInAbsolute(dealsArray, false),
-                net_profit_percent = PositionStatisticGenerator.GetAllProfitPercent(dealsArray, false),
+                net_profit_percent = Math.Round(PositionStatisticGenerator.GetAllProfitPercent(dealsArray, false), 4),
                 deals_count = PositionStatisticGenerator.GetAllDealsCount(dealsArray),
                 average_holding_time = PositionStatisticGenerator.GetAverageTimeOnPoses(dealsArray),
-                sharpe = PositionStatisticGenerator.GetSharpRatio(dealsArray, 7),
-                profit_factor = PositionStatisticGenerator.GetProfitFactor(dealsArray),
-                recovery = PositionStatisticGenerator.GetRecovery(dealsArray),
+                sharpe = Math.Round(PositionStatisticGenerator.GetSharpRatio(dealsArray, 7), 4),
+                profit_factor = Math.Round(PositionStatisticGenerator.GetProfitFactor(dealsArray), 4),
+                recovery = Math.Round(PositionStatisticGenerator.GetRecovery(dealsArray), 4),
                 profitable_deals = PositionStatisticGenerator.GetProfitDeal(dealsArray),
                 losing_deals = deals.Count - PositionStatisticGenerator.GetProfitDeal(dealsArray),
-                max_drawdown_percent = PositionStatisticGenerator.GetMaxDownPercent(dealsArray),
-                commission = PositionStatisticGenerator.GetCommissionAmount(dealsArray),
+                max_drawdown_percent = Math.Round(PositionStatisticGenerator.GetMaxDownPercent(dealsArray), 4),
+                commission = Math.Round(PositionStatisticGenerator.GetCommissionAmount(dealsArray), 4),
                 // средний П/У на 1 контракт / на депозит — раздельно по всем/прибыльным/убыточным сделкам,
                 // как в оригинальном PositionStatisticGenerator.GetStatisticNew (строки 8-11,15-19,23-27)
                 avg_profit_abs_1_contract = PositionStatisticGenerator.GetMiddleProfitInAbsolute(dealsArray),
@@ -6417,15 +8140,15 @@ namespace OsEngine.MCP.Modules
                 avg_loss_percent = PositionStatisticGenerator.GetAllMiddleLossInLossInPercent(dealsArray),
                 avg_loss_abs_to_deposit = PositionStatisticGenerator.GetAllMiddleLossInLossInAbsoluteOnDeposit(dealsArray),
                 avg_loss_percent_to_deposit = PositionStatisticGenerator.GetAllMiddleLossInLossInPercentOnDeposit(dealsArray),
-                max_loss_streak = PositionStatisticGenerator.GetMaxLossSeries(dealsArray)
+                max_loss_streak = PositionStatisticGenerator.GetMaxLossSeries(dealsArray),
+                capital_utilization_percent = Math.Round(PositionStatisticGenerator.GetCapitalUtilizationPercent(dealsArray), 4)
             };
         }
 
         private object GetJournalDrawdown(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
 
             List<Position> positions = GetPositions(master, botName, PositionSet.ClosedAndOpen);
             List<Position> deals = positions.FindAll(p => p.State != PositionStateType.OpeningFail);
@@ -6468,8 +8191,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalVolume(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
 
             List<Position> positions = GetPositions(master, botName, PositionSet.ClosedAndOpen);
             List<Position> deals = positions.FindAll(p => p.State != PositionStateType.OpeningFail);
@@ -6516,8 +8238,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalOpenPositions(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
 
             int limit = GetOptionalInt(parameters, "limit") ?? int.MaxValue;
             int offset = GetOptionalInt(parameters, "offset") ?? 0;
@@ -6536,8 +8257,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalClosedPositions(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
 
             bool includeFailed = GetOptionalBool(parameters, "include_failed") ?? false;
             int limit = GetOptionalInt(parameters, "limit") ?? int.MaxValue;
@@ -6566,8 +8286,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalPanels(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
             List<object> bots = new List<object>();
 
             if (master.PanelsArray != null)
@@ -6738,8 +8457,7 @@ namespace OsEngine.MCP.Modules
         private object GetJournalStopLimitPositions(JsonElement parameters)
         {
             OsTraderMaster master = GetMasterRequired();
-            string botName = GetOptionalBotName(parameters);
-            ValidateBotNameIfSpecified(master, botName);
+            string botName = ResolveOptionalBotName(master, parameters);
             List<object> result = new List<object>();
 
             if (master.PanelsArray != null)
@@ -6935,6 +8653,9 @@ namespace OsEngine.MCP.Modules
                 // просто не появлялись на графике.
                 time_create = pos.TimeCreate == DateTime.MinValue ? null : pos.TimeCreate.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
                 open_time = pos.TimeOpen == DateTime.MinValue ? null : pos.TimeOpen.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                // время первого исполнения заявки открытия: Position.TimeOpen в ядре возвращает TimeCreate, а у сеток
+                // позиции создаются при выставлении лимиток - графику клиента нужно время сделки
+                first_trade_time = FirstOpenTradeTimeUtc(pos),
                 close_time = pos.TimeClose == DateTime.MinValue ? null : pos.TimeClose.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
                 entry_price = pos.EntryPrice,
                 close_price = pos.ClosePrice,
@@ -6957,11 +8678,32 @@ namespace OsEngine.MCP.Modules
             };
         }
 
-        private void ValidateBotNameIfSpecified(OsTraderMaster master, string botName)
+        private static string FirstOpenTradeTimeUtc(Position pos)
         {
-            if (botName != null && !BotWithNameExists(master, botName))
+            try
             {
-                throw new ArgumentException($"Robot '{botName}' not found");
+                DateTime first = DateTime.MaxValue;
+                List<Order> orders = pos.OpenOrders;
+
+                if (orders != null)
+                {
+                    for (int i = 0; i < orders.Count; i++)
+                    {
+                        Order order = orders[i];
+
+                        if (order != null && order.TradesIsComing && order.TimeExecuteFirstTrade != DateTime.MinValue
+                            && order.TimeExecuteFirstTrade < first)
+                        {
+                            first = order.TimeExecuteFirstTrade;
+                        }
+                    }
+                }
+
+                return first == DateTime.MaxValue ? null : first.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return null;
             }
         }
 
@@ -7021,5 +8763,227 @@ namespace OsEngine.MCP.Modules
         {
             NewLogMessageEvent?.Invoke(message, type);
         }
+
+        #region Bot log buffer
+
+        private class BotLogEntry
+        {
+            public string Message;
+            public string Type;
+        }
+
+        private class BotLogBuffer
+        {
+            public readonly List<BotLogEntry> Messages = new List<BotLogEntry>();
+            public int Cursor;
+            public readonly AutoResetEvent Signal = new AutoResetEvent(false);
+            public Action<string, LogMessageType> Handler;
+        }
+
+        private void AttachBotLog(BotPanel bot)
+        {
+            if (bot == null)
+            {
+                return;
+            }
+
+            string botName = bot.NameStrategyUniq;
+
+            Action<string, LogMessageType> handler = (message, type) => AppendBotLog(botName, message, type);
+
+            lock (_botLogLocker)
+            {
+                if (_botLogBuffers.ContainsKey(botName))
+                {
+                    return;
+                }
+
+                BotLogBuffer buffer = new BotLogBuffer { Handler = handler };
+                _botLogBuffers[botName] = buffer;
+
+                bot.LogMessageEvent += handler;
+            }
+        }
+
+        private void DetachBotLog(BotPanel bot)
+        {
+            if (bot == null)
+            {
+                return;
+            }
+
+            lock (_botLogLocker)
+            {
+                if (_botLogBuffers.TryGetValue(bot.NameStrategyUniq, out BotLogBuffer buffer))
+                {
+                    bot.LogMessageEvent -= buffer.Handler;
+                    _botLogBuffers.Remove(bot.NameStrategyUniq);
+                }
+            }
+        }
+
+        private void AppendBotLog(string botName, string message, LogMessageType type)
+        {
+            lock (_botLogLocker)
+            {
+                if (_botLogBuffers.TryGetValue(botName, out BotLogBuffer buffer))
+                {
+                    buffer.Messages.Add(new BotLogEntry { Message = message, Type = type.ToString() });
+                    buffer.Signal.Set();
+                }
+            }
+        }
+
+        private BotLogBuffer GetOrCreateBuffer(BotPanel bot)
+        {
+            string botName = bot.NameStrategyUniq;
+
+            lock (_botLogLocker)
+            {
+                if (_botLogBuffers.TryGetValue(botName, out BotLogBuffer buffer))
+                {
+                    return buffer;
+                }
+            }
+
+            AttachBotLog(bot);
+
+            lock (_botLogLocker)
+            {
+                return _botLogBuffers[botName];
+            }
+        }
+
+        private object WaitBotMessage(JsonElement parameters)
+        {
+            OsTraderMaster master = GetMasterRequired();
+
+            if (parameters.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException("Parameters must be an object");
+            }
+
+            if (!parameters.TryGetProperty("bot_id", out JsonElement botIdElement))
+            {
+                throw new ArgumentException("bot_id is required");
+            }
+
+            if (!parameters.TryGetProperty("marker", out JsonElement markerElement)
+                || markerElement.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(markerElement.GetString()))
+            {
+                throw new ArgumentException("marker is required and must be a non-empty string");
+            }
+
+            string marker = markerElement.GetString();
+
+            int timeoutSeconds = 0;
+
+            if (parameters.TryGetProperty("timeout_seconds", out JsonElement timeoutElement)
+                && timeoutElement.ValueKind == JsonValueKind.Number
+                && timeoutElement.TryGetInt32(out int timeout))
+            {
+                timeoutSeconds = Math.Max(0, timeout);
+            }
+
+            BotPanel bot = FindBot(master, botIdElement);
+            BotLogBuffer buffer = GetOrCreateBuffer(bot);
+
+            DateTime startedAt = DateTime.Now;
+
+            while (true)
+            {
+                BotLogEntry found = null;
+                int elapsed = (int)(DateTime.Now - startedAt).TotalSeconds;
+
+                lock (_botLogLocker)
+                {
+                    for (int i = buffer.Cursor; i < buffer.Messages.Count; i++)
+                    {
+                        if (buffer.Messages[i].Message.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            found = buffer.Messages[i];
+                            buffer.Cursor = i + 1;
+                            break;
+                        }
+                    }
+                }
+
+                if (found != null)
+                {
+                    return new
+                    {
+                        found = true,
+                        message = found.Message,
+                        type = found.Type,
+                        elapsed_seconds = elapsed
+                    };
+                }
+
+                if (timeoutSeconds > 0 && elapsed >= timeoutSeconds)
+                {
+                    return new
+                    {
+                        found = false,
+                        timed_out = true,
+                        elapsed_seconds = elapsed
+                    };
+                }
+
+                if (timeoutSeconds > 0)
+                {
+                    buffer.Signal.WaitOne(TimeSpan.FromSeconds(timeoutSeconds - elapsed));
+                }
+                else
+                {
+                    buffer.Signal.WaitOne();
+                }
+            }
+        }
+
+        #endregion
+
+        #region Data freshness
+
+        private static double? AgeSeconds(DateTime serverTime, DateTime? eventTime)
+        {
+            if (serverTime <= DateTime.MinValue || eventTime == null || eventTime <= DateTime.MinValue) return null;
+            double age = (serverTime - eventTime.Value).TotalSeconds;
+            return age < 0 ? 0 : age;
+        }
+
+        private static DataFreshnessVerdict ClassifyFreshness(bool isConnected, bool isNonTradePeriod, bool timeframeBased,
+            double timeFrameSeconds, double? tickAgeSeconds, double? candleAgeSeconds, out string reason)
+        {
+            reason = string.Empty;
+            if (!isConnected) return DataFreshnessVerdict.Disconnected;
+            if (tickAgeSeconds == null && candleAgeSeconds == null) return DataFreshnessVerdict.NoData;
+            double threshold = timeframeBased ? Math.Max(2 * timeFrameSeconds, 30) : 60; // shortcut: порог = 2 пропущенных бара с floor 30с, для не-временных серий фикс. 60с; параметризация при жалобах
+            DataFreshnessVerdict verdict = DataFreshnessVerdict.Fresh;
+            if (tickAgeSeconds > threshold) { reason = $"no ticks for {tickAgeSeconds.Value:F0}s"; verdict = DataFreshnessVerdict.Stale; }
+            else if (timeframeBased && candleAgeSeconds > threshold) { reason = $"last candle not advanced for {candleAgeSeconds.Value:F0}s"; verdict = DataFreshnessVerdict.Stale; }
+            if (isNonTradePeriod) reason = reason.Length == 0 ? "non-trade" : reason + "; non-trade";
+            return verdict;
+        }
+
+        private static Trade LastTradeSafe(List<Trade> trades)
+        {
+            // живой список AServer: только Count + последний индекс, без foreach/копирования; гонка индекса и null-элемент -> null
+            try { return trades == null || trades.Count == 0 ? null : trades[trades.Count - 1]; }
+            catch { return null; }
+        }
+
+        private static Candle LastCandleSafe(List<Candle> candles)
+        {
+            try { return candles == null || candles.Count == 0 ? null : candles[candles.Count - 1]; }
+            catch { return null; }
+        }
+
+        #endregion
     }
+
+    /// <summary>
+    /// Verdict of bot_get_data_freshness for one Simple tab.
+    /// </summary>
+    internal enum DataFreshnessVerdict { Disconnected, NoData, Stale, Fresh }
 }

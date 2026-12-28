@@ -468,9 +468,7 @@ namespace OsEngine.OsOptimizer
             _chartRobustness.Series.Clear();
             _chartRobustness.Series.Add(series);
 
-            _hostRobustness.Child = _chartRobustness;
-
-            _chartRobustness.SuppressExceptions = true;
+            ChartHostSafety.Attach(_hostRobustness, _chartRobustness);
         }
 
         private void UpdateRobustnessChart()
@@ -641,8 +639,19 @@ namespace OsEngine.OsOptimizer
 
                 if (max != decimal.MinValue)
                 {
-                    _chartRobustness.ChartAreas[0].AxisY.Maximum = Convert.ToDouble(max);
-                    _chartRobustness.ChartAreas[0].AxisY.Minimum = 0;
+                    double axisMax = Convert.ToDouble(max);
+                    double safeMin;
+                    double safeMax;
+
+                    if (!AxisBoundsGuard.TryFiniteBounds(0, axisMax, out safeMin, out safeMax))
+                    {
+                        SendLogMessage("OptimizerReportCharting. Robustness chart axis bounds rejected as not decimal-representable: max=" + axisMax, LogMessageType.Error);
+                    }
+                    else
+                    {
+                        _chartRobustness.ChartAreas[0].AxisY.Maximum = safeMax;
+                        _chartRobustness.ChartAreas[0].AxisY.Minimum = safeMin;
+                    }
                 }
             }
             catch (Exception ex)
@@ -712,9 +721,7 @@ namespace OsEngine.OsOptimizer
             _chartTotalProfit.Series.Clear();
             _chartTotalProfit.Series.Add(series);
 
-            _hostTotalProfit.Child = _chartTotalProfit;
-
-            _chartTotalProfit.SuppressExceptions = true;
+            ChartHostSafety.Attach(_hostTotalProfit, _chartTotalProfit);
         }
 
         private void UpdateTotalProfitChart()
@@ -897,8 +904,18 @@ namespace OsEngine.OsOptimizer
 
                     if (max > min)
                     {
-                        _chartTotalProfit.ChartAreas[0].AxisY.Maximum = Convert.ToDouble(max);
-                        _chartTotalProfit.ChartAreas[0].AxisY.Minimum = Convert.ToDouble(min);
+                        double safeMin;
+                        double safeMax;
+
+                        if (!AxisBoundsGuard.TryFiniteBounds(Convert.ToDouble(min), Convert.ToDouble(max), out safeMin, out safeMax))
+                        {
+                            SendLogMessage("OptimizerReportCharting. Total profit chart axis bounds rejected as not decimal-representable: min=" + min + " max=" + max, LogMessageType.Error);
+                        }
+                        else
+                        {
+                            _chartTotalProfit.ChartAreas[0].AxisY.Maximum = safeMax;
+                            _chartTotalProfit.ChartAreas[0].AxisY.Minimum = safeMin;
+                        }
                     }
                 }
             }
@@ -964,9 +981,7 @@ namespace OsEngine.OsOptimizer
             _chartAverageProfit.Series.Add(series3);
 
 
-            _hostAverageProfitChart.Child = _chartAverageProfit;
-
-            _chartAverageProfit.SuppressExceptions = true;
+            ChartHostSafety.Attach(_hostAverageProfitChart, _chartAverageProfit);
         }
 
         private void UpdateAverageProfitChart()
@@ -1133,8 +1148,18 @@ namespace OsEngine.OsOptimizer
 
                     if (max > min)
                     {
-                        _chartAverageProfit.ChartAreas[0].AxisY.Maximum = Convert.ToDouble(max);
-                        _chartAverageProfit.ChartAreas[0].AxisY.Minimum = Convert.ToDouble(min);
+                        double safeMin;
+                        double safeMax;
+
+                        if (!AxisBoundsGuard.TryFiniteBounds(Convert.ToDouble(min), Convert.ToDouble(max), out safeMin, out safeMax))
+                        {
+                            SendLogMessage("OptimizerReportCharting. Average profit chart axis bounds rejected as not decimal-representable: min=" + min + " max=" + max, LogMessageType.Error);
+                        }
+                        else
+                        {
+                            _chartAverageProfit.ChartAreas[0].AxisY.Maximum = safeMax;
+                            _chartAverageProfit.ChartAreas[0].AxisY.Minimum = safeMin;
+                        }
                     }
                 }
 
@@ -1202,9 +1227,7 @@ namespace OsEngine.OsOptimizer
             _chartProfitFactor.Series.Add(series3);
 
 
-            _hostProfitFactor.Child = _chartProfitFactor;
-
-            _chartProfitFactor.SuppressExceptions = true;
+            ChartHostSafety.Attach(_hostProfitFactor, _chartProfitFactor);
         }
 
         private void UpdateProfitFactorChart()
@@ -1365,8 +1388,18 @@ namespace OsEngine.OsOptimizer
 
                     if (max > min)
                     {
-                        _chartProfitFactor.ChartAreas[0].AxisY.Maximum = Convert.ToDouble(max);
-                        _chartProfitFactor.ChartAreas[0].AxisY.Minimum = Convert.ToDouble(min);
+                        double safeMin;
+                        double safeMax;
+
+                        if (!AxisBoundsGuard.TryFiniteBounds(Convert.ToDouble(min), Convert.ToDouble(max), out safeMin, out safeMax))
+                        {
+                            SendLogMessage("OptimizerReportCharting. Profit factor chart axis bounds rejected as not decimal-representable: min=" + min + " max=" + max, LogMessageType.Error);
+                        }
+                        else
+                        {
+                            _chartProfitFactor.ChartAreas[0].AxisY.Maximum = safeMax;
+                            _chartProfitFactor.ChartAreas[0].AxisY.Minimum = safeMin;
+                        }
                     }
                 }
             }

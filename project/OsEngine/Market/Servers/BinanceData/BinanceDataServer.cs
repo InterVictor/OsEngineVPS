@@ -32,17 +32,26 @@ namespace OsEngine.Market.Servers.BinanceData
         public BinanceDataServerRealization()
         {
             ServerStatus = ServerConnectStatus.Disconnect;
-
-            if (!Directory.Exists(_tempDirectory))
-            {
-                Directory.CreateDirectory(_tempDirectory);
-            }
         }
 
         public void Connect(WebProxy proxy)
         {
             try
             {
+                try
+                {
+                    if (!Directory.Exists(_tempDirectory))
+                    {
+                        Directory.CreateDirectory(_tempDirectory);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // tmp-путь залочен/недоступен — отказ от коннекта с различимым Error, не HTTP-след
+                    SendLogMessage($"Temp files folder error.\n{ex.Message}", LogMessageType.Error);
+                    return;
+                }
+
                 RestRequest request = new(Method.GET);
                 RestClient client = new("https://data.binance.vision/?prefix=data/");
                 request.AddHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36");
@@ -52,11 +61,15 @@ namespace OsEngine.Market.Servers.BinanceData
                 if (response.StatusCode == HttpStatusCode.OK)
                 {
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
                 else
                 {
-                    SendLogMessage($"Connect server error: {response.StatusCode}", LogMessageType.Error);
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Connect server error: {response.StatusCode}. Error: {err}", LogMessageType.Error);
                 }
 
             }
@@ -68,20 +81,31 @@ namespace OsEngine.Market.Servers.BinanceData
 
         public void Dispose()
         {
-            string[] files = Directory.GetFiles(_tempDirectory);
-
-            if (files.Length > 0)
+            try
             {
-                for (int i = 0; i < files.Length; i++)
+                if (Directory.Exists(_tempDirectory))
                 {
-                    File.Delete(files[i]);
+                    string[] files = Directory.GetFiles(_tempDirectory);
+
+                    if (files.Length > 0)
+                    {
+                        for (int i = 0; i < files.Length; i++)
+                        {
+                            File.Delete(files[i]);
+                        }
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                // залоченный tmp не мешает отключению; каталога нет — Exists, не бросаем (F1: AServer Dispose :1362 до Connect)
+                SendLogMessage($"Temp files cleanup error.\n{ex.Message}", LogMessageType.Error);
             }
 
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -116,9 +140,27 @@ namespace OsEngine.Market.Servers.BinanceData
 
         List<Security> _securities = new List<Security>();
 
+        // reload не должен дописывать в список дубли — это бесконечная память; ключ тройной
+        // (NameId|Name|NameClass), как матчит слияние бумаг в AServer
+        private readonly HashSet<string> _knownSecurityKeys = new HashSet<string>();
+
+        private static string SecurityKey(Security security)
+        {
+            return security.NameId + "|" + security.Name + "|" + security.NameClass;
+        }
+
         public void GetSecurities()
         {
             SendLogMessage("Downloading the list of securities...", LogMessageType.System);
+
+            // набор ключей перестраивается от текущего списка на каждом входе, чтобы
+            // повторная загрузка не добавляла дубли
+            _knownSecurityKeys.Clear();
+
+            for (int i = 0; i < _securities.Count; i++)
+            {
+                _knownSecurityKeys.Add(SecurityKey(_securities[i]));
+            }
 
             GetSpotSecurities();
 
@@ -131,7 +173,7 @@ namespace OsEngine.Market.Servers.BinanceData
                 SendLogMessage($"{_securities.Count} securities loaded", LogMessageType.System);
             }
 
-            SecurityEvent(_securities);
+            SecurityEvent?.Invoke(_securities);
         }
 
         private void GetSpotSecurities()
@@ -139,6 +181,11 @@ namespace OsEngine.Market.Servers.BinanceData
             try
             {
                 string response = GetStringRequest("https://api.binance.com", "/api/v3/exchangeInfo");
+
+                if (string.IsNullOrEmpty(response))
+                {
+                    return;
+                }
 
                 BinanceSecurityResponse securityInfo = JsonConvert.DeserializeAnonymousType(response, new BinanceSecurityResponse());
 
@@ -153,11 +200,13 @@ namespace OsEngine.Market.Servers.BinanceData
                         security.NameFull = sec.symbol;
                         security.NameClass = "SPOT_" + sec.quoteAsset;
                         security.NameId = sec.symbol + ".S";
-                        security.PriceStep = 0;
-                        security.PriceStepCost = 0;
                         security.SecurityType = SecurityType.CurrencyPair;
+                        ApplySecurityInfo(security, sec, ServerType.Binance.ToString());
 
-                        _securities.Add(security);
+                        if (_knownSecurityKeys.Add(SecurityKey(security)))
+                        {
+                            _securities.Add(security);
+                        }
                     }
                 }
             }
@@ -173,6 +222,11 @@ namespace OsEngine.Market.Servers.BinanceData
             {
                 string response = GetStringRequest("https://fapi.binance.com", "/fapi/v1/exchangeInfo");
 
+                if (string.IsNullOrEmpty(response))
+                {
+                    return;
+                }
+
                 BinanceSecurityResponse securityInfo = JsonConvert.DeserializeAnonymousType(response, new BinanceSecurityResponse());
 
                 if (securityInfo.symbols != null && securityInfo.symbols.Count > 0)
@@ -186,11 +240,13 @@ namespace OsEngine.Market.Servers.BinanceData
                         security.NameFull = sec.symbol;
                         security.NameClass = "FUT_USDT-M_" + sec.quoteAsset;
                         security.NameId = sec.symbol + ".F";
-                        security.PriceStep = 0;
-                        security.PriceStepCost = 0;
                         security.SecurityType = SecurityType.Futures;
+                        ApplySecurityInfo(security, sec, ServerType.BinanceFutures.ToString());
 
-                        _securities.Add(security);
+                        if (_knownSecurityKeys.Add(SecurityKey(security)))
+                        {
+                            _securities.Add(security);
+                        }
                     }
                 }
             }
@@ -205,6 +261,11 @@ namespace OsEngine.Market.Servers.BinanceData
             try
             {
                 string response = GetStringRequest("https://dapi.binance.com", "/dapi/v1/exchangeInfo");
+
+                if (string.IsNullOrEmpty(response))
+                {
+                    return;
+                }
 
                 BinanceSecurityResponse securityInfo = JsonConvert.DeserializeAnonymousType(response, new BinanceSecurityResponse());
 
@@ -224,11 +285,13 @@ namespace OsEngine.Market.Servers.BinanceData
                             security.NameClass = "FUT_COIN-M_Delivery";
 
                         security.NameId = sec.symbol + ".F";
-                        security.PriceStep = 0;
-                        security.PriceStepCost = 0;
                         security.SecurityType = SecurityType.Futures;
+                        ApplySecurityInfo(security, sec, ServerType.BinanceFutures.ToString());
 
-                        _securities.Add(security);
+                        if (_knownSecurityKeys.Add(SecurityKey(security)))
+                        {
+                            _securities.Add(security);
+                        }
                     }
                 }
             }
@@ -238,6 +301,84 @@ namespace OsEngine.Market.Servers.BinanceData
             }
         }
 
+
+        private static BinanceFilter FindFilter(List<BinanceFilter> filters, string filterType)
+        {
+            if (filters == null)
+            {
+                return null;
+            }
+            for (int i = 0; i < filters.Count; i++)
+            {
+                if (filters[i] != null && filters[i].filterType == filterType)
+                {
+                    return filters[i];
+                }
+            }
+            return null;
+        }
+
+        private static int CountDecimals(decimal value)
+        {
+            string stepInStr = value.ToStringWithNoEndZero().Replace(",", ".");
+            string[] split = stepInStr.Split('.');
+            return split.Length > 1 ? split[1].Length : 0;
+        }
+
+        private static void ApplySecurityInfo(Security security, BinanceSecurityInfo sec, string exchange)
+        {
+            security.Exchange = exchange;
+
+            // dapi reports tradability in contractStatus, spot and fapi in status
+            string status = string.IsNullOrEmpty(sec.status) ? sec.contractStatus : sec.status;
+            if (status == "TRADING" || status == "HALT" || status == "BREAK")
+            {
+                security.State = SecurityStateType.Activ;
+            }
+            else
+            {
+                security.State = SecurityStateType.Close;
+            }
+
+            security.Lot = 1;
+
+            // exact filterType match: MARKET_LOT_SIZE contains LOT_SIZE and can carry stepSize 0
+            BinanceFilter priceFilter = FindFilter(sec.filters, "PRICE_FILTER");
+            decimal priceStep = 1;
+            if (priceFilter != null)
+            {
+                decimal tickSize = priceFilter.tickSize.ToDecimal();
+                if (tickSize > 0)
+                {
+                    priceStep = tickSize;
+                }
+            }
+            security.PriceStep = priceStep;
+            // Binance has no per-step contract cost, the price step itself is the accepted value
+            security.PriceStepCost = priceStep;
+
+            BinanceFilter lotFilter = FindFilter(sec.filters, "LOT_SIZE");
+            decimal volumeStep = 0;
+            decimal minQty = 0;
+            if (lotFilter != null)
+            {
+                volumeStep = lotFilter.stepSize.ToDecimal();
+                minQty = lotFilter.minQty.ToDecimal();
+                if (volumeStep <= 0)
+                {
+                    volumeStep = minQty;
+                }
+            }
+            if (volumeStep <= 0)
+            {
+                volumeStep = 1;
+            }
+            security.VolumeStep = volumeStep;
+
+            // security checkers re-derive decimals from the step, so both fields must share the formula
+            security.Decimals = CountDecimals(security.PriceStep);
+            security.DecimalsVolume = minQty > 0 ? CountDecimals(minQty) : 0;
+        }
 
         public event Action<List<Security>> SecurityEvent;
         #endregion
@@ -255,7 +396,7 @@ namespace OsEngine.Market.Servers.BinanceData
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
 
@@ -737,6 +878,11 @@ namespace OsEngine.Market.Servers.BinanceData
 
                 response = GetStreamS3(baseS3Url, s3Url);
 
+                if (response == null)
+                {
+                    return null;
+                }
+
                 serializer = new XmlSerializer(typeof(ListBucketResult));
 
                 listBucket = (ListBucketResult)serializer.Deserialize(response);
@@ -758,6 +904,11 @@ namespace OsEngine.Market.Servers.BinanceData
                         string additionalListUrl = s3Url + "&marker=" + markerUrl;
 
                         response = GetStreamS3(baseS3Url, additionalListUrl);
+
+                        if (response == null)
+                        {
+                            return null;
+                        }
 
                         serializer = new XmlSerializer(typeof(ListBucketResult));
 
@@ -870,11 +1021,11 @@ namespace OsEngine.Market.Servers.BinanceData
                 ? DateTime.ParseExact(fullMonths[0] + "-01", "yyyy-MM-dd", null)
                 : endTime.AddDays(1);
 
-            while (tempDate < firstFullMonthStart && tempDate <= endTime)
+            while (tempDate.Date < firstFullMonthStart && tempDate.Date <= endTime.Date)
             {
-                remainingDays.Add(tempDate.ToString("yyyy-MM-dd"));
+                remainingDays.Add(tempDate.Date.ToString("yyyy-MM-dd"));
 
-                tempDate = tempDate.AddDays(1);
+                tempDate = tempDate.Date.AddDays(1);
             }
 
             //  Processing of days after last full month
@@ -926,7 +1077,12 @@ namespace OsEngine.Market.Servers.BinanceData
                 }
                 else
                 {
-                    SendLogMessage($"Error response: {response.StatusCode}-{response.Content}", LogMessageType.Error);
+                    // RestSharp.Execute не бросает сетевые сбои, а кладёт их в ErrorMessage/ErrorException — иначе в логе только «Error response: 0-»
+                    string err = response.ErrorException == null
+                        ? response.ErrorMessage
+                        : response.ErrorException.GetType().Name + ": " + response.ErrorException.Message;
+
+                    SendLogMessage($"Error response: {response.StatusCode}-{response.Content}. Error: {err}. Url: {baseUrl}{url}", LogMessageType.Error);
                     return null;
                 }
             }
@@ -1008,7 +1164,28 @@ namespace OsEngine.Market.Servers.BinanceData
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "BinanceData";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

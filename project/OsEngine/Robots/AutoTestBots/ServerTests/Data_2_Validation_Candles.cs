@@ -93,6 +93,13 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
             // запрашиваем данные и проверяем свечи на задвоенность и прочие странности
 
             ValidateCandles(permission, security, lastMidnightTime);
+
+            // Day по текущему незакрытому дню, bug-0064
+
+            if (permission.DataFeedTfDayCanLoad)
+            {
+                ValidateCurrentDay(security, lastMidnightTime);
+            }
         }
 
         // странные вопросы
@@ -110,39 +117,43 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTf1MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf2MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf5MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf10MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf15MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf30MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf1HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf2HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
             if (permission.DataFeedTf4HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, actualTime, "FakeActualDate");
+                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, actualTime, "FakeActualDate", false);
+            }
+            if (permission.DataFeedTfDayCanLoad)
+            {
+                CheckCandleFakeData(TimeFrame.Day, security, startTime, endTime, actualTime, "FakeActualDate", false);
             }
         }
 
@@ -157,39 +168,43 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTf1MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf2MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf5MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf10MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf15MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf30MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf1HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf2HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
             if (permission.DataFeedTf4HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, startTime, "FakeStartTime");
+                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, startTime, "FakeStartTime", false);
+            }
+            if (permission.DataFeedTfDayCanLoad)
+            {
+                CheckCandleFakeData(TimeFrame.Day, security, startTime, endTime, startTime, "FakeStartTime", false);
             }
         }
 
@@ -203,40 +218,42 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTf1MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf2MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf5MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf10MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf15MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf30MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf1HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf2HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, startTime, "FutureDate", false);
             }
             if (permission.DataFeedTf4HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, startTime, "FutureDate");
+                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, startTime, "FutureDate", false);
             }
+            // Day в Future не дёрнут намеренно, см. shortcut в CheckOldData. Day с
+            // аномальными параметрами ловят FakeStartTime/FakeActualDate выше.
         }
 
         private void CheckOldData(IServerPermission permission, Security security, DateTime lastMidnightTime)
@@ -249,43 +266,45 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
             if (permission.DataFeedTf1MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Min1, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf2MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Min2, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf5MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Min5, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf10MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Min10, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf15MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Min15, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf30MinuteCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Min30, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf1HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Hour1, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf2HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Hour2, security, startTime, endTime, startTime, "oldDate", true);
             }
             if (permission.DataFeedTf4HourCanLoad)
             {
-                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, startTime, "oldDate");
+                CheckCandleFakeData(TimeFrame.Hour4, security, startTime, endTime, startTime, "oldDate", true);
             }
+            // shortcut: Day здесь и в Future не дёрнут намеренно: на по-дневной загрузке
+            // истории 20-летнее окно = тысячи запросов бирже (TInvest GetCandleHistoryFromDays).
         }
 
-        private void CheckCandleFakeData(TimeFrame timeFrame, Security security, DateTime startTime, DateTime endTime, DateTime actualTime, string typeRequest)
+        private void CheckCandleFakeData(TimeFrame timeFrame, Security security, DateTime startTime, DateTime endTime, DateTime actualTime, string typeRequest, bool allowInWindowData)
         {
             //SetNewServiceInfo("Type request: " +  typeRequest + ". Tf checked: " + timeFrame.ToString());
 
@@ -309,6 +328,25 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
             if (candles != null
                 && candles.Count != 0)
             {
+                // Deep archives return data; only the oldDate probe accepts candles inside the requested window.
+                if (allowInWindowData)
+                {
+                    TimeSpan tfSpan = GetTimeSpanFromTimeFrame(timeFrame);
+
+                    for (int i = 0; i < candles.Count; i++)
+                    {
+                        if (candles[i].TimeStart < startTime - tfSpan
+                            || candles[i].TimeStart > endTime + tfSpan)
+                        {
+                            SetNewError("RequestType: " + typeRequest + ".  Error 4. Array is note null. " + timeFrame.ToString() +
+                                " Candles: " + candles.Count.ToString() + " First time: " + candles[0].TimeStart.ToString());
+                            return;
+                        }
+                    }
+
+                    return;
+                }
+
                 SetNewError("RequestType: " + typeRequest + ".  Error 4. Array is note null. " + timeFrame.ToString());
                 return;
             }
@@ -377,6 +415,63 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                 List<Candle> candles = GetCandles(TimeFrame.Hour4, security, startTime, endTime);
                 ValidateCandles(candles, TimeFrame.Hour4);
             }
+            if (permission.DataFeedTfDayCanLoad)
+            {
+                List<Candle> candles = GetCandles(TimeFrame.Day, security, startTime, endTime);
+                ValidateCandles(candles, TimeFrame.Day);
+            }
+        }
+
+        // bug-0064: Day по окну с текущим незакрытым днём. Отсутствие сегодняшней свечи
+        // не ошибка (выходной / праздник / до открытия), задвоение — Error 21.
+
+        private void ValidateCurrentDay(Security security, DateTime lastMidnightTime)
+        {
+            DateTime startTime = lastMidnightTime.AddDays(-3);
+            DateTime endTime = lastMidnightTime.AddDays(1);
+
+            SetNewServiceInfo("Validation Current Day startTime: " + startTime.ToString());
+            SetNewServiceInfo("Validation Current Day endTime: " + endTime.ToString());
+
+            List<Candle> candles = GetCandles(TimeFrame.Day, security, startTime, endTime);
+
+            ValidateCurrentDayCandles(candles);
+        }
+
+        // GAP-1 seam: проверка списка отдельно от запроса, чтобы срабатывания
+        // Error 21 было чем доказать юнит-стендом без живого сервера.
+
+        private void ValidateCurrentDayCandles(List<Candle> candles)
+        {
+            if (candles == null || candles.Count == 0)
+            {
+                return;
+            }
+
+            int todayCount = CountCandlesOfDay(candles, DateTime.Now.Date);
+
+            if (todayCount > 1)
+            {
+                SetNewError("Error 21. Candles of today are duplicated. " + TimeFrame.Day.ToString() + " Count today: " + todayCount.ToString());
+                return;
+            }
+
+            ValidateCandles(candles, TimeFrame.Day);
+        }
+
+        private static int CountCandlesOfDay(List<Candle> candles, DateTime day)
+        {
+            int count = 0;
+
+            for (int i = 0; i < candles.Count; i++)
+            {
+                if (candles[i].TimeStart.Date == day)
+                {
+                    count++;
+                }
+            }
+
+            return count;
         }
 
         private List<Candle> GetCandles(TimeFrame timeFrame, Security security, DateTime startTime, DateTime endTime)
@@ -434,6 +529,15 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
                 if (candleLast.TimeStart == candleNow.TimeStart)
                 {
                     SetNewError("Error 9. Candle time is equal!" + timeFrame.ToString());
+                    return;
+                }
+
+                // Двух свечей одного календарного дня на Day не бывает, bug-0064
+
+                if (timeFrame == TimeFrame.Day
+                    && candleLast.TimeStart.Date == candleNow.TimeStart.Date)
+                {
+                    SetNewError("Error 20. Candle date is duplicated!" + timeFrame.ToString());
                     return;
                 }
             }
@@ -523,18 +627,107 @@ namespace OsEngine.Robots.AutoTestBots.ServerTests
 
                 TimeSpan span = candleNow.TimeStart - candleLast.TimeStart;
 
+                if (span > goodTimeSpan
+                    && IsIntradaySessionBreakGap(candleLast.TimeStart, candleNow.TimeStart, goodTimeSpan, Server.ServerType))
+                {
+                    continue;
+                }
+
                 if (span != goodTimeSpan)
                 {
+                    // Tick division rounds an irregular gap down to whole missed buckets.
+                    long missingBuckets = (long)(span.Ticks / goodTimeSpan.Ticks) - 1;
 
                     SetNewError(
                         "Error 19. The time distance between the candles is wrong. TimeFrame: " + timeFrame.ToString() +
                         " Good distance: " + goodTimeSpan.ToString() +
                         " Real distance: " + span.ToString() +
-                        " CandleTime: " + candleNow.TimeStart.ToString());
+                        " CandleTime: " + candleNow.TimeStart.ToString() +
+                        " After: " + candleLast.TimeStart.ToString() +
+                        " Missing buckets: " + missingBuckets);
                     return;
 
                 }
             }
+        }
+
+        // Each entry holds break window day-times at [0] start and [1] end.
+
+        private static readonly Dictionary<ServerType, TimeSpan[][]> _intradayBreakWindows = new Dictionary<ServerType, TimeSpan[][]>
+        {
+            { ServerType.Finam, new TimeSpan[][] { new TimeSpan[] { new TimeSpan(18, 50, 0), new TimeSpan(19, 7, 0) } } }
+        };
+
+        // MOEX main-to-evening break 18:50-19:00 is one exchange schedule fact shared by all its servers.
+
+        private static readonly TimeSpan[][] _moexSessionBreakWindows = new TimeSpan[][]
+        {
+            new TimeSpan[] { new TimeSpan(18, 50, 0), new TimeSpan(19, 0, 0) }
+        };
+
+        // Closed list of MOEX-schedule server types; servers on other schedules never get the general window.
+
+        private static readonly HashSet<ServerType> _moexSessionBreakServerTypes = new HashSet<ServerType>
+        {
+            ServerType.TInvest,
+            ServerType.Transaq,
+            ServerType.QuikLua,
+            ServerType.Plaza,
+            ServerType.Finam,
+            ServerType.FinamGrpc,
+            ServerType.AstsBridge,
+            ServerType.MoexDataServer,
+            ServerType.MfdWeb,
+            ServerType.Alor,
+            ServerType.MoexAlgopack,
+            ServerType.MoexFixFastSpot,
+            ServerType.MoexFixFastCurrency,
+            ServerType.MoexFixFastTwimeFutures,
+            ServerType.TDataHistory,
+            ServerType.BCS
+        };
+
+        // Window is a per-server fact on the raw connector TimeStart axis, no TZ conversion.
+
+        private bool IsIntradaySessionBreakGap(DateTime candleLastStart, DateTime candleNowStart, TimeSpan goodTimeSpan, ServerType serverType)
+        {
+            TimeSpan span = candleNowStart - candleLastStart;
+
+            if (span <= goodTimeSpan)
+            {
+                return false;
+            }
+
+            TimeSpan[][] windows;
+
+            if (!_intradayBreakWindows.TryGetValue(serverType, out windows))
+            {
+                if (!_moexSessionBreakServerTypes.Contains(serverType))
+                {
+                    return false;
+                }
+
+                windows = _moexSessionBreakWindows;
+            }
+
+            DateTime gapStart = candleLastStart + goodTimeSpan;
+            DateTime gapEnd = candleNowStart;
+
+            for (int w = 0; w < windows.Length; w++)
+            {
+                DateTime windowStart = candleLastStart.Date + windows[w][0];
+                DateTime windowEnd = candleLastStart.Date + windows[w][1];
+
+                if (gapStart < windowEnd
+                    && windowStart < gapEnd
+                    && candleNowStart <= windowEnd + goodTimeSpan
+                    && gapEnd - gapStart <= (windowEnd - windowStart) + goodTimeSpan)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private TimeSpan GetTimeSpanFromTimeFrame(TimeFrame timeFrame)

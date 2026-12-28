@@ -4,6 +4,7 @@ using OsEngine.Market.Servers.Entity;
 using RestSharp;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -46,7 +47,7 @@ namespace OsEngine.Market.Servers.MFD
             if (!string.IsNullOrEmpty(_connectResult))
             {
                 ServerStatus = ServerConnectStatus.Connect;
-                ConnectEvent();
+                ConnectEvent?.Invoke();
             }
             else
             {
@@ -59,7 +60,7 @@ namespace OsEngine.Market.Servers.MFD
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -76,6 +77,9 @@ namespace OsEngine.Market.Servers.MFD
         #region 2 Properties
 
         private string _connectResult;
+
+        // shared tmpData.txt is one file for all MfdWeb configurations in the process: AServer._loadDataLocker is per-instance, so the locker is static
+        private static readonly object _tmpDataLocker = new object();
 
         public ServerConnectStatus ServerStatus { get; set; }
 
@@ -113,10 +117,7 @@ namespace OsEngine.Market.Servers.MFD
                 }
             }
 
-            if (SecurityEvent != null)
-            {
-                SecurityEvent(securities);
-            }
+            SecurityEvent?.Invoke(securities);
 
             SendLogMessage("Securities downloaded. Count: " + securities.Count, LogMessageType.System);
         }
@@ -263,10 +264,7 @@ namespace OsEngine.Market.Servers.MFD
             portfolio.ValueCurrent = 1;
             portfolio.Number = "Mfd fake portfolio";
 
-            if (PortfolioEvent != null)
-            {
-                PortfolioEvent(new List<Portfolio>() { portfolio });
-            }
+            PortfolioEvent?.Invoke(new List<Portfolio>() { portfolio });
         }
 
         public event Action<List<Portfolio>> PortfolioEvent;
@@ -277,6 +275,15 @@ namespace OsEngine.Market.Servers.MFD
 
         public List<Candle> GetCandleDataToSecurity(Security security, TimeFrameBuilder timeFrameBuilder, DateTime startTime, DateTime endTime, DateTime actualTime)
         {
+            // mfd.ru clamps future windows to real data and ignores actualTime, so an invalid request would return candles.
+            // Invalid parameters -> null before the request (D2 7.2.2/7.2.3, GateIoData/Bcs pattern)
+            if (startTime >= endTime
+                || actualTime > endTime
+                || actualTime > DateTime.Now)
+            {
+                return null;
+            }
+
             string minutes = "";
 
             if (timeFrameBuilder.TimeFrameTimeSpan.TotalMinutes == 1)
@@ -304,6 +311,12 @@ namespace OsEngine.Market.Servers.MFD
                 minutes = "6";
             }
 
+            if (minutes == "")
+            {
+                // Экспорт mfd.ru знает только Period 1–6 (1m/5m/10m/15m/30m/1h); неподдерживаемый ТФ -> null по контракту OsEngine, запрос не уходит
+                return null;
+            }
+
             List<Candle> candles = GetCandles(security, startTime, endTime, minutes);
             return candles;
         }
@@ -324,7 +337,7 @@ namespace OsEngine.Market.Servers.MFD
             requestStr += "?TickerGroup=" + security.NameClass.Split('#')[1];
             requestStr += "&Tickers=" + security.NameId.Split('#')[1];
             requestStr += "&Alias=false&Period=" + minutesCount;
-            requestStr += "&timeframeValue =" + minutesCount;
+            requestStr += "&timeframeValue=" + "1"; // эталон формы mfd: множитель 1, код периода — в Period
             requestStr += "&timeframeDatePart=day&StartDate=" + startTime.Date.ToString("dd/MM/yyyy").Replace("/", ".");
             requestStr += "&EndDate=" + endTime.Date.ToString("dd/MM/yyyy").Replace("/", ".");
             requestStr += "&SaveFormat=0&SaveMode=1&FileName=" + fileName;
@@ -354,9 +367,17 @@ namespace OsEngine.Market.Servers.MFD
 
             string response = GetFileRequest(requestStr);
 
+            if (response == null)
+            {
+                // файл не загружен (отказ транспорта, HTTP != OK, пустое тело); GetFileRequest уже залогировал Error. null по контракту свечей — OsDataSet трактует как «нет данных»
+                return null;
+            }
+
             string[] lines = response.Split('\n');
 
             List<Candle> result = new List<Candle>();
+
+            int badLines = 0;
 
             for (int i = 1; i < lines.Length; i++)
             {
@@ -367,20 +388,64 @@ namespace OsEngine.Market.Servers.MFD
 
                 string[] line = lines[i].Split(';');
 
-                DateTime timeStart = DateTimeParseHelper.ParseFromTwoStrings(line[2], line[3]);
+                // HTTP 200 от mfd.ru может быть HTML/обрезком: string.ToDecimal молча превращает мусор в нули (данные-призрак).
+                // Валидация до присваивания; форма дат/времени задаётся запросом: DateFormat=yyyyMMdd, TimeFormat=HHmmss.
+                // Длины проверяются по отдельным полям: при mis-split конкатенация склеивает сдвиг в «валидную» 14-значную дату.
+                if (line.Length < 9 ||
+                    !TryParseMfdDecimal(line[4], out decimal open) ||
+                    !TryParseMfdDecimal(line[5], out decimal high) ||
+                    !TryParseMfdDecimal(line[6], out decimal low) ||
+                    !TryParseMfdDecimal(line[7], out decimal close) ||
+                    !TryParseMfdDecimal(line[8], out decimal volume) ||
+                    line[2].Length != 8 ||
+                    line[3].Length != 6 ||
+                    !DateTime.TryParseExact(line[2] + line[3], "yyyyMMddHHmmss",
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime timeStart))
+                {
+                    if (badLines++ == 0)
+                    {
+                        SendLogMessage($"GetCandles: invalid data line {i + 1}: {lines[i]}", LogMessageType.Error);
+                    }
+
+                    continue;
+                }
 
                 Candle candle = new Candle();
-                candle.Open = line[4].ToDecimal();
-                candle.High = line[5].ToDecimal();
-                candle.Low = line[6].ToDecimal();
-                candle.Close = line[7].ToDecimal();
-                candle.Volume = line[8].ToDecimal();
+                candle.Open = open;
+                candle.High = high;
+                candle.Low = low;
+                candle.Close = close;
+                candle.Volume = volume;
                 candle.TimeStart = timeStart;
 
                 result.Add(candle);
             }
 
+            if (badLines > 0)
+            {
+                SendLogMessage($"GetCandles: skipped {badLines} invalid lines", LogMessageType.Error);
+            }
+
             return result;
+        }
+
+        /// <summary>
+        /// Копия семантики string.ToDecimal с явным сигналом провала: мусор возвращает false, а не молчаливый ноль.
+        /// E-форма отклоняется: контракт запроса её не порождает
+        /// Используется для цен/объёмов OHLC и тиков
+        /// </summary>
+        private static bool TryParseMfdDecimal(string value, out decimal result)
+        {
+            result = 0m;
+
+            if (string.IsNullOrEmpty(value))
+            {
+                return false;
+            }
+
+            return decimal.TryParse(
+                value.Replace(",", CultureInfo.InvariantCulture.NumberFormat.NumberDecimalSeparator),
+                NumberStyles.Number, CultureInfo.InvariantCulture, out result);
         }
 
         //  private object locker = new object();
@@ -424,7 +489,9 @@ namespace OsEngine.Market.Servers.MFD
 
             List<Trade> trades = new List<Trade>();
 
-            for (int i = 1; i < lines.Length; i++)
+            int badTicks = 0;
+
+            for (int i = 0; i < lines.Length; i++)
             {
                 if (string.IsNullOrWhiteSpace(lines[i]))
                 {
@@ -433,15 +500,37 @@ namespace OsEngine.Market.Servers.MFD
 
                 string[] line = lines[i].Split(';');
 
-                DateTime timeStart = DateTimeParseHelper.ParseFromTwoStrings(line[2], line[3]);
+                // HTTP 200 от mfd.ru может быть HTML/обрезком: string.ToDecimal молча превращает мусор в нулевые тики (данные-призрак).
+                // Валидация до присваивания; форма дат/времени задаётся запросом: DateFormat=yyyyMMdd, TimeFormat=HHmmss.
+                // Длины проверяются по отдельным полям: при mis-split конкатенация склеивает сдвиг в «валидную» 14-значную дату.
+                if (line.Length < 6 ||
+                    !TryParseMfdDecimal(line[4], out decimal price) ||
+                    !TryParseMfdDecimal(line[5], out decimal volume) ||
+                    line[2].Length != 8 ||
+                    line[3].Length != 6 ||
+                    !DateTime.TryParseExact(line[2] + line[3], "yyyyMMddHHmmss",
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime timeStart))
+                {
+                    if (badTicks++ == 0)
+                    {
+                        SendLogMessage($"GetTickDataToSecurity: invalid data line {i + 1}: {lines[i]}", LogMessageType.Error);
+                    }
+
+                    continue;
+                }
 
                 Trade trade = new Trade();
-                trade.Price = line[4].ToDecimal();
-                trade.Volume = line[5].ToDecimal();
+                trade.Price = price;
+                trade.Volume = volume;
                 trade.Time = timeStart;
                 trade.SecurityNameCode = security.Name;
 
                 trades.Add(trade);
+            }
+
+            if (badTicks > 0)
+            {
+                SendLogMessage($"GetTickDataToSecurity: skipped {badTicks} invalid lines", LogMessageType.Error);
             }
 
             return trades;
@@ -458,9 +547,19 @@ namespace OsEngine.Market.Servers.MFD
                 RestRequest requestRest = new(Method.GET);
                 RestClient client = new(url);
 
-                string responseMessage = client.Execute(requestRest).Content;
+                IRestResponse response = client.Execute(requestRest);
 
-                return responseMessage;
+                // bug-0663: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+                {
+                    SendLogMessage("GetStringRequest error. Url: " + url + ". ResponseStatus: "
+                        + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                        + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                        LogMessageType.Error);
+                    return null;
+                }
+
+                return response.Content;
             }
             catch (Exception error)
             {
@@ -471,60 +570,81 @@ namespace OsEngine.Market.Servers.MFD
         }
 
         private string GetFileRequest(string url)
-        {
-            if (!Directory.Exists(@"Data\Temp\MfdTempFiles\"))
+        {            // Общий tmpData.txt: сериализация всех конфигураций MFD в процессе. AServer._loadDataLocker — на экземпляр и межэкземплярно не действует.
+            // shortcut: скоуп — один процесс; межпроцессный доступ к Temp не поддерживался и ранее. Лок держится через HTTP-вызов: подвешенный сервер тормозит все Mfd-конфигурации процесса — осознанный размен «тихая порча данных → ожидание».
+            lock (_tmpDataLocker)
             {
-                Directory.CreateDirectory(@"Data\Temp\MfdTempFiles\");
-            }
+                string fileName = @"Data\Temp\MfdTempFiles\tmpData" + ".txt";
 
-            string fileName = @"Data\Temp\MfdTempFiles\tmpData" + ".txt";
-
-            if (File.Exists(fileName))
-            {
-                File.Delete(fileName);
-            }
-
-            RestRequest request = new RestRequest(Method.GET);
-            RestClient client = new RestClient(url);
-
-            try
-            {
-                IRestResponse response = client.Execute(request);
-
-                if (response.StatusCode == HttpStatusCode.OK && response.RawBytes != null && response.RawBytes.Length > 0)
+                try
                 {
-                    using (FileStream fileStream = new FileStream(fileName, FileMode.Create, FileAccess.Write, FileShare.None))
+                    if (!Directory.Exists(@"Data\Temp\MfdTempFiles\"))
                     {
-                        fileStream.Write(response.RawBytes, 0, response.RawBytes.Length);
+                        Directory.CreateDirectory(@"Data\Temp\MfdTempFiles\");
+                    }
+
+                    if (File.Exists(fileName))
+                    {
+                        File.Delete(fileName);
                     }
                 }
-                else
+                catch (Exception ex)
                 {
-                    SendLogMessage($"File downloading error: {response.ErrorMessage}, Status: {response.StatusCode}", LogMessageType.Error);
+                    // tmp-путь залочен/недоступен (AV, backup, чужой handle) — не выпускать IOException в AServer; старый tmpData не читать как свежий
+                    SendLogMessage($"File downloading error.\n{ex.Message}", LogMessageType.Error);
+                    return null;
                 }
+
+                RestRequest request = new RestRequest(Method.GET);
+                RestClient client = new RestClient(url);
+
+                try
+                {
+                    IRestResponse response = client.Execute(request);
+
+                    if (response.StatusCode == HttpStatusCode.OK && response.RawBytes != null && response.RawBytes.Length > 0)
+                    {
+                        using (FileStream fileStream = new FileStream(fileName, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            fileStream.Write(response.RawBytes, 0, response.RawBytes.Length);
+                        }
+                    }
+                    else
+                    {
+                        SendLogMessage($"File downloading error: {response.ErrorMessage}, Status: {response.StatusCode}", LogMessageType.Error);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SendLogMessage($"File downloading error.\n{ex.Message}", LogMessageType.Error);
+                }
+
+                if (!File.Exists(fileName))
+                { // file is not uploaded / файл не загружен
+                    return null;
+                }
+
+                StringBuilder builder = new StringBuilder();
+
+                try
+                {
+                    using (StreamReader reader = new StreamReader(fileName))
+                    {
+                        while (!reader.EndOfStream)
+                        {
+                            builder.Append(reader.ReadLine() + "\n");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // tmpData залочен/удалён в окне между записью и чтением (AV, backup, чужой handle) — не выпускать сырой IOException в AServer
+                    SendLogMessage($"File downloading error.\n{ex.Message}", LogMessageType.Error);
+                    return null;
+                }
+
+                return builder.ToString();
             }
-            catch (Exception ex)
-            {
-                SendLogMessage($"File downloading error.\n{ex.Message}", LogMessageType.Error);
-            }
-
-            if (!File.Exists(fileName))
-            { // file is not uploaded / файл не загружен
-                return null;
-            }
-
-            StringBuilder builder = new StringBuilder();
-
-            StreamReader reader = new StreamReader(fileName);
-
-            while (!reader.EndOfStream)
-            {
-                builder.Append(reader.ReadLine() + "\n");
-            }
-
-            reader.Close();
-
-            return builder.ToString();
         }
 
         #endregion
@@ -533,14 +653,30 @@ namespace OsEngine.Market.Servers.MFD
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler != null)
             {
-                LogMessageEvent(message, type);
+                try
+                {
+                    handler(message, type);
+                }
+                catch (Exception error)
+                {
+                    ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+                }
             }
             else
             {
-                MessageBox.Show(message);
+                ServerMaster.SendNewLogMessage(message, type);
             }
+        }
+
+        private const string LogParkConnectorName = "Mfd";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

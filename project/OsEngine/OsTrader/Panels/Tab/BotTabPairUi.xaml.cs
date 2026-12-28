@@ -518,11 +518,17 @@ namespace OsEngine.OsTrader.Panels.Tab
                     return;
                 }
 
-                List<BotPanelJournal> panelsJournal = new List<BotPanelJournal>();
-                List<Journal.Journal> journals = new List<Journal.Journal>();
+                // A pair deleted in parallel has no journals: BotTabPair.Delete() does not close this window.
+                // One payload slot per leg, so an absent journal must abort, not shift Tab2 into the Tab1 panel
+                Journal.Journal journal1 = _pair.Tab1.GetJournal();
+                Journal.Journal journal2 = _pair.Tab2.GetJournal();
+                if (journal1 == null || journal2 == null)
+                {
+                    ServerMaster.SendNewLogMessage("Pair journal is not available: the pair was deleted", LogMessageType.Error);
+                    return;
+                }
 
-                journals.Add(_pair.Tab1.GetJournal());
-                journals.Add(_pair.Tab2.GetJournal());
+                List<BotPanelJournal> panelsJournal = new List<BotPanelJournal>();
 
                 BotPanelJournal botPanel = new BotPanelJournal();
                 botPanel.BotName = _pair.Name + " sec1 " + _pair.Tab1.Connector.SecurityName;
@@ -531,7 +537,7 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                 BotTabJournal botTabJournal = new BotTabJournal();
                 botTabJournal.TabNum = 1;
-                botTabJournal.Journal = journals[0];
+                botTabJournal.Journal = journal1;
 
                 botPanel._Tabs.Add(botTabJournal);
                 panelsJournal.Add(botPanel);
@@ -544,7 +550,7 @@ namespace OsEngine.OsTrader.Panels.Tab
 
                 botTabJournal = new BotTabJournal();
                 botTabJournal.TabNum = 1;
-                botTabJournal.Journal = journals[1];
+                botTabJournal.Journal = journal2;
 
                 botPanel._Tabs.Add(botTabJournal);
                 panelsJournal.Add(botPanel);
@@ -858,8 +864,8 @@ namespace OsEngine.OsTrader.Panels.Tab
 
             _chartSec1.StartPaint(null, HostSec1, null);
             _chartSec2.StartPaint(null, HostSec2, null);
-            HostCorrelation.Child = _chartCorrelation;
-            HostCointegration.Child = _chartCointegration;
+            ChartHostSafety.Attach(HostCorrelation, _chartCorrelation);
+            ChartHostSafety.Attach(HostCointegration, _chartCointegration);
         }
 
         private void Server_TestingFastEvent()
@@ -879,8 +885,8 @@ namespace OsEngine.OsTrader.Panels.Tab
             { // нужно показывать
                 _chartSec1.StartPaint(null, HostSec1, null);
                 _chartSec2.StartPaint(null, HostSec2, null);
-                HostCorrelation.Child = _chartCorrelation;
-                HostCointegration.Child = _chartCointegration;
+                ChartHostSafety.Attach(HostCorrelation, _chartCorrelation);
+                ChartHostSafety.Attach(HostCointegration, _chartCointegration);
             }
             else
             { // нужно прятать
@@ -907,8 +913,8 @@ namespace OsEngine.OsTrader.Panels.Tab
             _chartSec1.StartPaint(null, HostSec1, null);
             _chartSec1.BindOn();
             _chartSec2.StartPaint(null, HostSec2, null);
-            HostCorrelation.Child = _chartCorrelation;
-            HostCointegration.Child = _chartCointegration;
+            ChartHostSafety.Attach(HostCorrelation, _chartCorrelation);
+            ChartHostSafety.Attach(HostCointegration, _chartCointegration);
         }
 
         // обработка нажатий на кнопки
@@ -1009,7 +1015,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             _chartCorrelation.Series.Clear();
             _chartCorrelation.Series.Add(series);
 
-            HostCorrelation.Child = _chartCorrelation;
+            ChartHostSafety.Attach(HostCorrelation, _chartCorrelation);
         }
 
         private void UpdateCorrelationChart()
@@ -1133,7 +1139,7 @@ namespace OsEngine.OsTrader.Panels.Tab
             seriesDownLine.Color = Themes.ThemeManager.GetColorWinForms("JournalEquityTotalColor");
             _chartCointegration.Series.Add(seriesDownLine);
 
-            HostCointegration.Child = _chartCointegration;
+            ChartHostSafety.Attach(HostCointegration, _chartCointegration);
         }
 
         private void UpdateCointegrationChart()

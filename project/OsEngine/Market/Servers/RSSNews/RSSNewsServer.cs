@@ -111,7 +111,7 @@ namespace OsEngine.Market.Servers.RSSNews
             if (_availableUrls.Count > 0)
             {
                 ServerStatus = ServerConnectStatus.Connect;
-                ConnectEvent();
+                ConnectEvent?.Invoke();
             }
             else
             {
@@ -120,7 +120,7 @@ namespace OsEngine.Market.Servers.RSSNews
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
 
@@ -134,7 +134,7 @@ namespace OsEngine.Market.Servers.RSSNews
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -249,7 +249,7 @@ namespace OsEngine.Market.Servers.RSSNews
 
                         for (int k = _newsList.Count - 1; _additionsSum > 0; k--)
                         {
-                            NewsEvent(_newsList[k]);
+                            NewsEvent?.Invoke(_newsList[k]);
 
                             _additionsSum--;
                         }
@@ -266,7 +266,7 @@ namespace OsEngine.Market.Servers.RSSNews
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
             }
@@ -321,7 +321,28 @@ namespace OsEngine.Market.Servers.RSSNews
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "RSSNews";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         #endregion
@@ -384,10 +405,7 @@ namespace OsEngine.Market.Servers.RSSNews
             portfolio.ValueCurrent = 1;
             portfolio.Number = "RSSNews fake portfolio";
 
-            if (PortfolioEvent != null)
-            {
-                PortfolioEvent(new List<Portfolio>() { portfolio });
-            }
+            PortfolioEvent?.Invoke(new List<Portfolio>() { portfolio });
         }
 
         public void GetSecurities()
@@ -402,7 +420,7 @@ namespace OsEngine.Market.Servers.RSSNews
 
             securities.Add(fakeSec);
 
-            SecurityEvent(securities);
+            SecurityEvent?.Invoke(securities);
         }
 
         public List<Trade> GetTickDataToSecurity(Security security, DateTime startTime, DateTime endTime, DateTime actualTime)

@@ -60,6 +60,11 @@ namespace OsEngine.Market.Servers
 
         bool _fullLogIsOn = false;
 
+        // Invariant: SaveOrdersInFile is called only from the hub thread (ThreadWorkerArea). If a second caller appears, guard these two fields with a lock.
+        DateTime _lastSaveErrorMessageTime;
+
+        int _saveFailuresCount;
+
         #endregion
 
         #region Set orders
@@ -171,6 +176,8 @@ namespace OsEngine.Market.Servers
                     {
                         CheckOrdersStatus();
                         CheckMyTradesStatus();
+                        CheckTtlExpiredOrders();
+                        DrainStatusCheckRequests();
                     }
                 }
                 catch (Exception e)
@@ -208,9 +215,10 @@ namespace OsEngine.Market.Servers
             {
                 _checkOrdersAfterLastConnect = true;
 
-                if (GetAllActiveOrdersOnReconnectEvent != null)
+                Action handler = GetAllActiveOrdersOnReconnectEvent;
+                if (handler != null)
                 {
-                    GetAllActiveOrdersOnReconnectEvent();
+                    handler();
 
                     if (_fullLogIsOn)
                     {
@@ -230,7 +238,7 @@ namespace OsEngine.Market.Servers
                         if (_ordersActive[i].IsFinallyLost == false
                             && _ordersActive[i].CountTriesToGetOrderStatus < 5)
                         {
-                            ActiveStateOrderCheckStatusEvent(_ordersActive[i].Order);
+                            ActiveStateOrderCheckStatusEvent?.Invoke(_ordersActive[i].Order);
                         }
                     }
 
@@ -283,7 +291,7 @@ namespace OsEngine.Market.Servers
 
         private void TryRemoveOrders()
         {
-            // 1 удаляем все ордера старше 24 часов
+            // 1 entries older than the TTL enter status escalation instead of being removed
 
             bool orderIsDelete = false;
 
@@ -297,32 +305,38 @@ namespace OsEngine.Market.Servers
                     continue;
                 }
 
-                if(order.TimeCreate != DateTime.MinValue 
-                    && order.TimeCreate.AddDays(1) < DateTime.Now)
+                bool timeIsExpired = (order.TimeCreate != DateTime.MinValue
+                        && order.TimeCreate.AddDays(1) < DateTime.Now)
+                    || (order.TimeCallBack != DateTime.MinValue
+                        && order.TimeCallBack.AddDays(1) < DateTime.Now);
+
+                if (timeIsExpired == false)
                 {
-                    SendLogMessage("Order remove BY TIME 1. NumUser: " + order.NumberUser
+                    continue;
+                }
+
+                OrderToWatch watch = _ordersActive[i];
+
+                // lost entries are removed in the second loop below
+                if (watch.IsFinallyLost)
+                {
+                    continue;
+                }
+
+                // the MinValue timestamp means this process has not flagged the entry yet.
+                // After a live API status cleared the flag, TtlNextProbeTime stays set and TTL does not re-trigger in the session.
+                if (watch.TtlNextProbeTime == DateTime.MinValue)
+                {
+                    watch.TtlExpired = true;
+                    watch.TtlProbes = 0;
+                    watch.TtlNextProbeTime = DateTime.Now;
+
+                    SendLogMessage("TTL expired. NumUser: " + order.NumberUser
                      + " NumMarket: " + order.NumberMarket
                      + " Status: " + order.State
                      + " TimeCreate: " + order.TimeCreate
-                     , LogMessageType.System);
-
-                    _ordersActive.RemoveAt(i);
-                    i--;
-                    orderIsDelete = true;
-                }
-
-                else if (order.TimeCallBack != DateTime.MinValue
-                    && order.TimeCallBack.AddDays(1) < DateTime.Now)
-                {
-                    SendLogMessage("Order remove BY TIME 2. NumUser: " + order.NumberUser
-                    + " NumMarket: " + order.NumberMarket
-                    + " Status: " + order.State
-                    + " TimeCallBack: " + order.TimeCallBack
-                    , LogMessageType.System);
-
-                    _ordersActive.RemoveAt(i);
-                    i--;
-                    orderIsDelete = true;
+                     + ". Order state not confirmed by broker, status escalation started"
+                     , LogMessageType.Warning);
                 }
             }
 
@@ -405,6 +419,8 @@ namespace OsEngine.Market.Servers
                     
                     _ordersActive[i].Order = orderFromApi;
                     _ordersActive[i].CountEventsFromApi++;
+                    // a live broker status outranks the local TTL suspicion
+                    _ordersActive[i].TtlExpired = false;
 
                     if (_fullLogIsOn)
                     {
@@ -445,19 +461,20 @@ namespace OsEngine.Market.Servers
 
         private void LoadOrdersFromFile()
         {
+            string dbPath = "";
+
             try
             {
-                string dir = Directory.GetCurrentDirectory();
-                dir += "\\Engine\\DataBases\\";
+                string dir = EnginePaths.Get(@"DataBases");
 
                 if (Directory.Exists(dir) == false)
                 {
                     Directory.CreateDirectory(dir);
                 }
 
-                dir += _server.ServerNameUnique + "_active_orders.db";
+                dbPath = Path.Combine(dir, _server.ServerNameUnique + "_active_orders.db");
 
-                using (LiteDatabase db = new LiteDatabase(dir))
+                using (LiteDatabase db = new LiteDatabase(dbPath))
                 {
                     var collection = db.GetCollection<OrderToSave>("orders");
 
@@ -467,39 +484,72 @@ namespace OsEngine.Market.Servers
                     {
                         OrderToSave curOrdInBd = col[i];
 
-                        string orderInString = curOrdInBd.SaveString;
-
-                        if (string.IsNullOrEmpty(orderInString) == false)
+                        // one damaged record must not drop the rest of the journal
+                        try
                         {
-                            Order newOrder = new Order();
-                            newOrder.SetOrderFromString(orderInString);
+                            string orderInString = curOrdInBd.SaveString;
 
-                            if (newOrder.State == OrderStateType.Fail
-                                || newOrder.State == OrderStateType.Cancel
-                                || newOrder.State == OrderStateType.Done)
+                            if (string.IsNullOrEmpty(orderInString) == false)
                             {
+                                Order newOrder = new Order();
+                                newOrder.SetOrderFromString(orderInString);
+
+                                if (newOrder.State == OrderStateType.Fail
+                                    || newOrder.State == OrderStateType.Cancel
+                                    || newOrder.State == OrderStateType.Done
+                                    || newOrder.State == OrderStateType.LostAfterActive)
+                                {
+                                    if (_fullLogIsOn)
+                                    {
+                                        SendLogMessage("Bad State order LOAD. Ignore. NumUser: " + newOrder.NumberUser
+                                            + " NumMarket: " + newOrder.NumberMarket
+                                            + " Status: " + newOrder.State, LogMessageType.System);
+                                    }
+                                    continue;
+                                }
+                                OrderToWatch orderToWatch = new OrderToWatch();
+                                orderToWatch.Order = newOrder;
+
+                                _ordersActive.Add(orderToWatch);
+
                                 if (_fullLogIsOn)
                                 {
-                                    SendLogMessage("Bad State order LOAD. Ignore. NumUser: " + newOrder.NumberUser
+                                    SendLogMessage("New alive order LOAD. NumUser: " + newOrder.NumberUser
                                         + " NumMarket: " + newOrder.NumberMarket
                                         + " Status: " + newOrder.State, LogMessageType.System);
                                 }
-                                continue;
                             }
-                            OrderToWatch orderToWatch = new OrderToWatch();
-                            orderToWatch.Order = newOrder;
-
-                            _ordersActive.Add(orderToWatch);
-
-                            if (_fullLogIsOn)
+                        }
+                        catch (Exception e)
+                        {
+                            string badData = "";
+                            int badNumUser = 0;
+                            if (curOrdInBd != null)
                             {
-                                SendLogMessage("New alive order LOAD. NumUser: " + newOrder.NumberUser
-                                    + " NumMarket: " + newOrder.NumberMarket
-                                    + " Status: " + newOrder.State, LogMessageType.System);
+                                badNumUser = curOrdInBd.NumberUser;
+                                badData = curOrdInBd.SaveString;
                             }
+                            if (badData == null)
+                            {
+                                badData = "";
+                            }
+                            else if (badData.Length > 200)
+                            {
+                                badData = badData.Substring(0, 200);
+                            }
+
+                            SendLogMessage("Bad order record in journal. Skip. Index: " + i
+                                + " NumUser: " + badNumUser
+                                + " Data: " + badData
+                                + " " + e.ToString(), LogMessageType.Error);
                         }
                     }
                 }
+            }
+            catch (LiteDB.LiteException liteEx)
+            {
+                SendLogMessage("Active orders DB corrupted. Recreating empty. " + liteEx.Message, LogMessageType.Error);
+                RecoverCorruptedOrdersDb(dbPath);
             }
             catch (Exception e)
             {
@@ -509,19 +559,20 @@ namespace OsEngine.Market.Servers
 
         private void SaveOrdersInFile()
         {
+            string dbPath = "";
+
             try
             {
-                string dir = Directory.GetCurrentDirectory();
-                dir += "\\Engine\\DataBases\\";
+                string dir = EnginePaths.Get(@"DataBases");
 
                 if (Directory.Exists(dir) == false)
                 {
                     Directory.CreateDirectory(dir);
                 }
 
-                dir += _server.ServerNameUnique + "_active_orders.db";
+                dbPath = Path.Combine(dir, _server.ServerNameUnique + "_active_orders.db");
 
-                using (LiteDatabase db = new LiteDatabase(dir))
+                using (LiteDatabase db = new LiteDatabase(dbPath))
                 {
                     var collection = db.GetCollection<OrderToSave>("orders");
 
@@ -617,16 +668,165 @@ namespace OsEngine.Market.Servers
 
                     db.Commit();
                 }
+
+                if (_saveFailuresCount > 0)
+                {
+                    SendLogMessage("SaveOrdersInFile restored. Saved after " + _saveFailuresCount + " failures", LogMessageType.System);
+                    _saveFailuresCount = 0;
+                    _lastSaveErrorMessageTime = DateTime.MinValue;
+                }
             }
-            catch //(Exception e)
+            catch (LiteDB.LiteException liteEx)
             {
-                //SendLogMessage(e.ToString(), LogMessageType.Error);
+                // throttled: вызывается из потока хаба каждый тик
+                if (_lastSaveErrorMessageTime == DateTime.MinValue
+                    || (DateTime.Now - _lastSaveErrorMessageTime).TotalSeconds >= 60)
+                {
+                    _lastSaveErrorMessageTime = DateTime.Now;
+                    SendLogMessage("Active orders DB corrupted. Recreating empty. " + liteEx.Message, LogMessageType.Error);
+                }
+
+                RecoverCorruptedOrdersDb(dbPath);
+            }
+            catch (Exception e)
+            {
+                _saveFailuresCount++;
+
+                // throttled: the method is called from the hub thread on every tick
+                if (_lastSaveErrorMessageTime == DateTime.MinValue
+                    || (DateTime.Now - _lastSaveErrorMessageTime).TotalSeconds >= 60)
+                {
+                    _lastSaveErrorMessageTime = DateTime.Now;
+                    SendLogMessage("SaveOrdersInFile error. Active orders are not saved. " + e, LogMessageType.Error);
+                }
+            }
+        }
+
+        // при повреждении базы активных ордеров (LiteDB) — отодвигаем файлы db и WAL в сторону,
+        // при следующем обращении LiteDatabase создаст чистую пару
+        private void RecoverCorruptedOrdersDb(string dbPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dbPath)
+                    || File.Exists(dbPath) == false)
+                {
+                    return;
+                }
+
+                string corruptSuffix = ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                string corruptPath = dbPath + corruptSuffix;
+
+                File.Move(dbPath, corruptPath);
+
+                SendLogMessage("Corrupted active orders DB moved to: " + corruptPath, LogMessageType.System);
+
+                string logPath = Path.Combine(Path.GetDirectoryName(dbPath),
+                    Path.GetFileNameWithoutExtension(dbPath) + "-log.db");
+
+                if (File.Exists(logPath))
+                {
+                    string corruptLogPath = logPath + corruptSuffix;
+
+                    File.Move(logPath, corruptLogPath);
+
+                    SendLogMessage("Corrupted active orders DB log moved to: " + corruptLogPath, LogMessageType.System);
+                }
+            }
+            catch (Exception e)
+            {
+                SendLogMessage(e.ToString(), LogMessageType.Error);
             }
         }
 
         #endregion
 
         #region Query order status
+
+        // TTL entries are still probed by the plain loop. The ladder bounds the wait when the broker never confirms.
+        private void CheckTtlExpiredOrders()
+        {
+            if (_server == null
+                || _server.ServerStatus != ServerConnectStatus.Connect)
+            {
+                return;
+            }
+
+            int[] backoffSeconds = new int[] { 5, 5, 10, 15, 20 };
+
+            for (int i = 0; i < _ordersActive.Count; i++)
+            {
+                OrderToWatch order = _ordersActive[i];
+
+                if (order.TtlExpired == false
+                    || order.IsFinallyLost
+                    || order.TtlNextProbeTime > DateTime.Now)
+                {
+                    continue;
+                }
+
+                order.TtlProbes++;
+
+                int gapIndex = order.TtlProbes - 1;
+
+                if (gapIndex >= backoffSeconds.Length)
+                {
+                    gapIndex = backoffSeconds.Length - 1;
+                }
+
+                order.TtlNextProbeTime = DateTime.Now.AddSeconds(backoffSeconds[gapIndex]);
+
+                ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
+
+                if (order.TtlProbes >= 5)
+                {
+                    order.IsFinallyLost = true;
+                    order.Order.State = OrderStateType.LostAfterActive; // the robot must not keep a stale Active
+
+                    SendLogMessage("TTL escalation finally lost. NumUser: " + order.Order.NumberUser
+                        + " NumMarket: " + order.Order.NumberMarket
+                        + ". Five status probes after TTL, broker never confirmed the order"
+                        , LogMessageType.Error);
+
+                    LostOrderEvent?.Invoke(order.Order);
+                }
+            }
+        }
+
+        // Status re-check runs on this thread. The grid thread only enqueues.
+        private void DrainStatusCheckRequests()
+        {
+            if (_server == null
+                || _server.ServerStatus != ServerConnectStatus.Connect)
+            {
+                return;
+            }
+
+            for (int i = 0; i < 20; i++)
+            {
+                Order order;
+
+                if (_statusCheckRequests.TryDequeue(out order) == false)
+                {
+                    break;
+                }
+
+                ActiveStateOrderCheckStatusEvent?.Invoke(order);
+            }
+        }
+
+        ConcurrentQueue<Order> _statusCheckRequests = new ConcurrentQueue<Order>();
+
+        public void RequestOrderStatusCheck(Order order)
+        {
+            if (_canQueryOrderStatus == false
+                || order == null)
+            {
+                return;
+            }
+
+            _statusCheckRequests.Enqueue(order);
+        }
 
         private void CheckOrdersStatus()
         {
@@ -651,11 +851,9 @@ namespace OsEngine.Market.Servers
             if(order.CountTriesToGetOrderStatus >= 5)
             {
                 order.IsFinallyLost = true;
+                order.Order.State = OrderStateType.LostAfterActive; // BUG-0123: робот не должен оставаться с залипшей Active
 
-                if(LostOrderEvent != null)
-                {
-                    LostOrderEvent(order.Order);
-                }
+                    LostOrderEvent?.Invoke(order.Order);
             }
 
             if (order.LastTryGetStatusTime == DateTime.MinValue)
@@ -692,7 +890,7 @@ namespace OsEngine.Market.Servers
                 }
 
                 order.CountTriesToGetOrderStatus++;
-                ActiveStateOrderCheckStatusEvent(order.Order);
+                ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
                 order.LastTryGetStatusTime = DateTime.Now;
 
                 return;
@@ -714,7 +912,7 @@ namespace OsEngine.Market.Servers
                 }
 
                 order.CountTriesToGetOrderStatus++;
-                ActiveStateOrderCheckStatusEvent(order.Order);
+                ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
                 order.LastTryGetStatusTime = DateTime.Now;
                 return;
             }
@@ -737,7 +935,7 @@ namespace OsEngine.Market.Servers
                 }
 
                 order.CountTriesToGetOrderStatus++;
-                ActiveStateOrderCheckStatusEvent(order.Order);
+                ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
                 order.LastTryGetStatusTime = DateTime.Now;
 
                 return;
@@ -759,7 +957,7 @@ namespace OsEngine.Market.Servers
                 }
 
                 order.CountTriesToGetOrderStatus++;
-                ActiveStateOrderCheckStatusEvent(order.Order);
+                ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
                 order.LastTryGetStatusTime = DateTime.Now;
 
                 return;
@@ -776,7 +974,7 @@ namespace OsEngine.Market.Servers
                         , LogMessageType.System);
                 }
 
-                ActiveStateOrderCheckStatusEvent(order.Order);
+                ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
                 order.LastTryGetStatusTime = DateTime.Now;
                 return;
             }
@@ -890,10 +1088,7 @@ namespace OsEngine.Market.Servers
                 {
                     order.IsFinallyLost = true;
 
-                    if (LostMyTradesEvent != null)
-                    {
-                        LostMyTradesEvent(order.Order);
-                    }
+                        LostMyTradesEvent?.Invoke(order.Order);
                 }
 
                 if (order.LastTryGetStatusTime == DateTime.MinValue)
@@ -920,7 +1115,7 @@ namespace OsEngine.Market.Servers
                     }
 
                     order.CountTriesToGetOrderStatus++;
-                    ActiveStateOrderCheckStatusEvent(order.Order);
+                    ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
                     order.LastTryGetStatusTime = DateTime.Now;
 
                 }
@@ -940,7 +1135,7 @@ namespace OsEngine.Market.Servers
                     }
 
                     order.CountTriesToGetOrderStatus++;
-                    ActiveStateOrderCheckStatusEvent(order.Order);
+                    ActiveStateOrderCheckStatusEvent?.Invoke(order.Order);
                     order.LastTryGetStatusTime = DateTime.Now;
                 }
                 else if((order.Order.State == OrderStateType.Cancel
@@ -1008,10 +1203,7 @@ namespace OsEngine.Market.Servers
         /// </summary>
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
-            {
-                LogMessageEvent("AServerOrderHub: " + message, type);
-            }
+            LogMessageEvent?.Invoke("AServerOrderHub: " + message, type);
         }
 
         /// <summary>
@@ -1033,6 +1225,13 @@ namespace OsEngine.Market.Servers
         public bool IsFinallyLost;
 
         public DateTime LastTryGetStatusTime;
+
+        // Runtime-only fields: the orders journal format is frozen, a restart re-arms escalation.
+        public bool TtlExpired;
+
+        public int TtlProbes;
+
+        public DateTime TtlNextProbeTime;
 
     }
 

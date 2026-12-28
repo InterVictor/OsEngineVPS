@@ -185,7 +185,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
         }
@@ -212,7 +212,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                         {
                             SendLogMessage("MFIX Trade server connection lost. No response for too long", LogMessageType.Error);
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     } else
                     {  // 1. send Test Request (1)
@@ -239,7 +239,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                     {
                         SendLogMessage("MOEX FIX/FAST Multicast server connection lost. No data over UDP for too long.", LogMessageType.Error);
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
                 }
             }
@@ -266,7 +266,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
             if (ServerStatus != ServerConnectStatus.Disconnect)
             {
                 ServerStatus = ServerConnectStatus.Disconnect;
-                DisconnectEvent();
+                DisconnectEvent?.Invoke();
             }
         }
 
@@ -359,7 +359,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
 
             if (_myPortfolios.Count != 0)
             {
-                PortfolioEvent(_myPortfolios);                
+                PortfolioEvent?.Invoke(_myPortfolios);
             }
         }
                
@@ -389,12 +389,12 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
 
         #region 6 Socket creation
 
-        private string _socketLockerHistoricalReplay = "socketLockerMoexFixFastSpotHistoricalReplay";
-        private string _socketLockerInstruments = "socketLockerMoexFixFastSpotInstruments";
-        private string _socketLockerTradesSnapshots = "socketLockerMoexFixFastSpotTradeSnapshots";
-        private string _socketLockerTradesIncremental = "socketLockerMoexFixFastSpotTradesIncremental";
-        private string _socketLockerOrdersSnapshots = "socketLockerMoexFixFastSpotOrdersSnapshots";
-        private string _socketLockerOrdersIncremental = "socketLockerMoexFixFastSpotOrdersIncremental";
+        private readonly object _socketLockerHistoricalReplay = new object();
+        private readonly object _socketLockerInstruments = new object();
+        private readonly object _socketLockerTradesSnapshots = new object();
+        private readonly object _socketLockerTradesIncremental = new object();
+        private readonly object _socketLockerOrdersSnapshots = new object();
+        private readonly object _socketLockerOrdersIncremental = new object();
         
         private void CreateSocketConnections()
         {
@@ -560,7 +560,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                 {
                     SendLogMessage("All streams activated. Connect State", LogMessageType.System);
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
                 catch (Exception ex)
                 {
@@ -593,7 +593,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
 
@@ -650,7 +650,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                     if (ServerStatus != ServerConnectStatus.Disconnect)
                     {
                         ServerStatus = ServerConnectStatus.Disconnect;
-                        DisconnectEvent();
+                        DisconnectEvent?.Invoke();
                     }
 
                     return false;
@@ -668,7 +668,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -774,19 +774,24 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
             }
         }
 
+        // EnginePaths.Get has no trailing separator, so the file name must be combined, not concatenated.
+        private static string GetSecuritiesDbPath()
+        {
+            string dir = EnginePaths.Get("DataBases");
+
+            if (Directory.Exists(dir) == false)
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            return Path.Combine(dir, "MoexFixFastSpotSecurities.db");
+        }
+
         private void LoadSecuritiesFromFile()
         {
             try
             {
-                string dir = Directory.GetCurrentDirectory();
-                dir += "\\Engine\\DataBases\\";
-
-                if (Directory.Exists(dir) == false)
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
-                dir += "MoexFixFastSpotSecurities.db";
+                string dir = GetSecuritiesDbPath();
 
                 if (File.Exists(dir) == false)
                 {
@@ -849,15 +854,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
         {
             try
             {
-                string dir = Directory.GetCurrentDirectory();
-                dir += "\\Engine\\DataBases\\";
-
-                if (Directory.Exists(dir) == false)
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
-                dir += "MoexFixFastSpotSecurities.db";
+                string dir = GetSecuritiesDbPath();
 
                 using (LiteDatabase db = new LiteDatabase(dir))
                 {
@@ -898,7 +895,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                 _allSecuritiesLoaded = true;
 
                 SendLogMessage("Securities count: " + _securities.Count, LogMessageType.System);
-                SecurityEvent(_securities);
+                SecurityEvent?.Invoke(_securities);
                 return;
             }
 
@@ -918,7 +915,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
             
             SaveSecuritiesToFile();
 
-            SecurityEvent(_securities);
+            SecurityEvent?.Invoke(_securities);
             
             SendLogMessage("Securities count: " + _securities.Count, LogMessageType.System);
         }
@@ -1202,7 +1199,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -1463,7 +1460,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -1596,7 +1593,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -1648,7 +1645,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
             }
         }       
 
-        private string _ordersIncrementalLocker = "OrdersIncrementalLocker";
+        private readonly object _ordersIncrementalLocker = new object();
         private Dictionary<long, OpenFAST.Message> _ordersIncremental = new Dictionary<long, OpenFAST.Message>();
         // накапливаем все сообщения из снэпшотов 
         private Dictionary<long, OpenFAST.Message> _tradesIncremental = new Dictionary<long, OpenFAST.Message>();
@@ -1709,7 +1706,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -1838,7 +1835,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -1948,7 +1945,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -2082,7 +2079,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                             if (ServerStatus != ServerConnectStatus.Disconnect)
                             {
                                 ServerStatus = ServerConnectStatus.Disconnect;
-                                DisconnectEvent();
+                                DisconnectEvent?.Invoke();
                             }
                         }
 
@@ -2098,7 +2095,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
                         }
@@ -2120,7 +2117,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
 
@@ -2188,7 +2185,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                                 if (ServerStatus != ServerConnectStatus.Disconnect)
                                 {
                                     ServerStatus = ServerConnectStatus.Disconnect;
-                                    DisconnectEvent();
+                                    DisconnectEvent?.Invoke();
                                 }
                             }
 
@@ -2204,7 +2201,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
                             }
@@ -2226,7 +2223,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                                     if (ServerStatus != ServerConnectStatus.Disconnect)
                                     {
                                         ServerStatus = ServerConnectStatus.Disconnect;
-                                        DisconnectEvent();
+                                        DisconnectEvent?.Invoke();
                                     }
                                 }
 
@@ -2600,7 +2597,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                                 // отправляем все трейды из снэпшота
                                 for (int i = 0; i < tradeSnapshots[name].Trades.Count; i++)
                                 {
-                                    NewTradesEvent(tradeSnapshots[name].Trades[i]);                                    
+                                    NewTradesEvent?.Invoke(tradeSnapshots[name].Trades[i]);                                    
                                 }
                                 lastRptSeqProcessed[name] = tradeSnapshots[name].RptSeq;
                             }
@@ -2703,7 +2700,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                                 trade.Side = tradeDef.GetString("OrderSide") == "B" ? Side.Buy : Side.Sell;
                                 trade.Volume = tradeDef.GetString("MDEntrySize").ToDecimal();
 
-                                NewTradesEvent(trade);
+                                NewTradesEvent?.Invoke(trade);
                             }
 
                             lastRptSeqProcessed[name] = RptSeq;
@@ -2725,7 +2722,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                             // отправляем все трейды из снэпшота
                             for (int k = 0; k < tradeSnapshots[name].Trades.Count; k++)
                             {
-                                NewTradesEvent(tradeSnapshots[name].Trades[k]);                                
+                                NewTradesEvent?.Invoke(tradeSnapshots[name].Trades[k]);                                
                             }
                             lastRptSeqProcessed[name] = tradeSnapshots[name].RptSeq;
                         }
@@ -3296,7 +3293,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
             }
 
             // отправляем на сервер
-            MarketDepthEvent(md);
+            MarketDepthEvent?.Invoke(md);
         }
 
         private void MFIXTradeServerConnection()
@@ -3331,7 +3328,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                         if (ServerStatus != ServerConnectStatus.Disconnect)
                         {
                             ServerStatus = ServerConnectStatus.Disconnect;
-                            DisconnectEvent();
+                            DisconnectEvent?.Invoke();
                         }
                     }
 
@@ -3490,10 +3487,10 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
                             trade.Time = TransactionTime;
                             trade.Side = order.Side;
 
-                            MyTradeEvent(trade);
+                            MyTradeEvent?.Invoke(trade);
                         }                                               
 
-                        MyOrderEvent(order);
+                        MyOrderEvent?.Invoke(order);
                     }
 
                     // 2. Обрабатываем Reject
@@ -3831,7 +3828,7 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
 
         #region 11 Log
 
-        private string _logLock = "locker for stream writer";
+        private readonly object _logLock = new object();
         private StreamWriter _logFile = new StreamWriter("Engine\\Log\\FIXFAST_Multicast_UDP-log.txt");
         private StreamWriter _logFileXOrders = new StreamWriter("Engine\\Log\\FIXFAST_Multicast_UDP-log-XOrders.txt");
 
@@ -3859,7 +3856,28 @@ namespace OsEngine.Market.Servers.MoexFixFastSpot
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent?.Invoke(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "MoexFixFastSpot";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

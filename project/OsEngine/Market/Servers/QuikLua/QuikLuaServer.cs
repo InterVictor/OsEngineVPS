@@ -229,7 +229,7 @@ namespace OsEngine.Market.Servers.QuikLua
                     if (ServerStatus != ServerConnectStatus.Connect)
                     {
                         ServerStatus = ServerConnectStatus.Connect;
-                        ConnectEvent();
+                        ConnectEvent?.Invoke();
                     }
 
                     _portfolioCounter = 0;
@@ -308,7 +308,7 @@ namespace OsEngine.Market.Servers.QuikLua
                 if (ServerStatus != ServerConnectStatus.Disconnect)
                 {
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception error)
@@ -456,10 +456,7 @@ namespace OsEngine.Market.Servers.QuikLua
 
                 SendLogMessage(OsLocalization.Market.Message52 + _securities.Count, LogMessageType.System);
 
-                if (SecurityEvent != null)
-                {
-                    SecurityEvent(_securities);
-                }
+                SecurityEvent?.Invoke(_securities);
             }
             catch (Exception error)
             {
@@ -720,10 +717,7 @@ namespace OsEngine.Market.Servers.QuikLua
 
                 _lastTimeUpdatePortfolio = DateTime.Now;
 
-                if (PortfolioEvent != null)
-                {
-                    PortfolioEvent(_portfolios);
-                }
+                PortfolioEvent?.Invoke(_portfolios);
             }
             catch (Exception error)
             {
@@ -1049,10 +1043,7 @@ namespace OsEngine.Market.Servers.QuikLua
                             }
                             else continue;
 
-                            if (PortfolioEvent != null)
-                            {
-                                PortfolioEvent(_portfolios);
-                            }
+                            PortfolioEvent?.Invoke(_portfolios);
                         }
                     }
                     else if (_queueMoneyLimitEx.IsEmpty == false)
@@ -1123,10 +1114,7 @@ namespace OsEngine.Market.Servers.QuikLua
 
                                     portfolio.SetNewPosition(positionRub);
 
-                                    if (PortfolioEvent != null)
-                                    {
-                                        PortfolioEvent(_portfolios);
-                                    }
+                                    PortfolioEvent?.Invoke(_portfolios);
                                 }
                             }
                         }
@@ -1149,10 +1137,7 @@ namespace OsEngine.Market.Servers.QuikLua
                             needPortf.ValueBlocked = futuresLimits.CbpLUsedForOrders.ToDecimal() + futuresLimits.CbpLUsedForPositions.ToDecimal();
                             needPortf.UnrealizedPnl = futuresLimits.VarMargin.ToDecimal();
 
-                            if (PortfolioEvent != null)
-                            {
-                                PortfolioEvent(_portfolios);
-                            }
+                            PortfolioEvent?.Invoke(_portfolios);
                         }
                     }
                     else if (_queueFuturesClientHolding.IsEmpty == false)
@@ -1182,10 +1167,7 @@ namespace OsEngine.Market.Servers.QuikLua
 
                             portfolio.SetNewPosition(position);
 
-                            if (PortfolioEvent != null)
-                            {
-                                PortfolioEvent(_portfolios);
-                            }
+                            PortfolioEvent?.Invoke(_portfolios);
                         }
                     }
                     else if (_portfolioCounter <= 10 && _lastTimeUpdatePortfolio != DateTime.MinValue && _lastTimeUpdatePortfolio.AddMinutes(1) < DateTime.Now)
@@ -1221,10 +1203,7 @@ namespace OsEngine.Market.Servers.QuikLua
 
                         if (_needRequestPositions == false)
                         {
-                            if (PortfolioEvent != null)
-                            {
-                                PortfolioEvent(_portfolios);
-                            }
+                            PortfolioEvent?.Invoke(_portfolios);
                         }
 
                         Thread.Sleep(1000);
@@ -1748,10 +1727,7 @@ namespace OsEngine.Market.Servers.QuikLua
                     trade.OpenInterest = Convert.ToInt32(allTrade.OpenInterest);
                 }
 
-                if (NewTradesEvent != null)
-                {
-                    NewTradesEvent(trade);
-                }
+                    NewTradesEvent?.Invoke(trade);
 
                 // write last tick time in server time / перегружаем последним временем тика время сервера
                 ServerTime = trade.Time;
@@ -1895,10 +1871,7 @@ namespace OsEngine.Market.Servers.QuikLua
                         $"Volume: {trade.Volume}, Time: {trade.Time}, Side: {trade.Side}", LogMessageType.System);
                 }
 
-                if (MyTradeEvent != null)
-                {
-                    MyTradeEvent(trade);
-                }
+                MyTradeEvent?.Invoke(trade);
             }
             catch (Exception error)
             {
@@ -1971,12 +1944,6 @@ namespace OsEngine.Market.Servers.QuikLua
                     order.VolumeExecute = qOrder.Quantity - qOrder.Balance;
                 }
 
-                if (_ordersAllReadyCanseled.Find(o => o.NumberUser == qOrder.TransID) != null)
-                {
-                    order.State = OrderStateType.Cancel;
-                    order.TimeCancel = order.TimeCallBack;
-                }
-
                 order.NumberMarket = qOrder.OrderNum.ToString() + "+" + order.NumberUser.ToString();
 
                 if (qOrder.Operation == Operation.Buy)
@@ -1994,10 +1961,7 @@ namespace OsEngine.Market.Servers.QuikLua
                         $"Volume: {order.Volume}, VolumeExecute: {order.VolumeExecute}, Time: {order.TimeCallBack}, Side: {order.Side}", LogMessageType.System);
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(order);
-                }
+                MyOrderEvent?.Invoke(order);
             }
             catch (Exception error)
             {
@@ -2074,7 +2038,7 @@ namespace OsEngine.Market.Servers.QuikLua
                 if (ServerStatus != ServerConnectStatus.Connect)
                 {
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
             }
             catch (Exception error)
@@ -2108,7 +2072,7 @@ namespace OsEngine.Market.Servers.QuikLua
                 if (ServerStatus != ServerConnectStatus.Connect)
                 {
                     ServerStatus = ServerConnectStatus.Connect;
-                    ConnectEvent();
+                    ConnectEvent?.Invoke();
                 }
             }
             catch (Exception error)
@@ -2124,7 +2088,8 @@ namespace OsEngine.Market.Servers.QuikLua
         {
             try
             {
-                if (transReply.Status == 0 || transReply.Status == 3 || transReply.Status == 1)
+                if (transReply.Status == 0 || transReply.Status == 3 || transReply.Status == 1
+                    || transReply.Status == 12 || transReply.Status == 15) // The outcome is still unknown.
                 {
                     return;
                 }
@@ -2158,10 +2123,7 @@ namespace OsEngine.Market.Servers.QuikLua
                         $"Volume: {order.Volume}, VolumeExecute: {order.VolumeExecute}, Time: {order.TimeCallBack}, Side: {order.Side}", LogMessageType.System);
                 }
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(order);
-                }
+                MyOrderEvent?.Invoke(order);
 
                 SendLogMessage("Transaction  " + order.NumberUser + "  error: " + transReply.ResultMsg, LogMessageType.Error);
             }
@@ -2241,6 +2203,8 @@ namespace OsEngine.Market.Servers.QuikLua
 
         public void SendOrder(Order order)
         {
+            bool sendStarted = false;
+
             try
             {
                 _rateGateSendOrder.WaitToProceed();
@@ -2267,7 +2231,12 @@ namespace OsEngine.Market.Servers.QuikLua
 
                 lock (_serverLocker)
                 {
-                    long res = QuikLua.Orders.CreateOrder(qOrder).Result;
+                    var orders = QuikLua.Orders;
+
+                    order.State = OrderStateType.Pending;
+                    sendStarted = true;
+
+                    long res = orders.CreateOrder(qOrder).Result;
 
                     if (res > 0)
                     {
@@ -2279,26 +2248,18 @@ namespace OsEngine.Market.Servers.QuikLua
                     if (res < 0)
                     {
                         order.State = OrderStateType.Fail;
-                        if (MyOrderEvent != null)
-                        {
-                            MyOrderEvent(order);
-                        }
+                        MyOrderEvent?.Invoke(order);
                     }
                 }
             }
             catch (Exception error)
             {
                 SendLogMessage(error.ToString(), LogMessageType.Error);
-                order.State = OrderStateType.Fail;
+                order.State = sendStarted ? OrderStateType.Pending : OrderStateType.Fail;
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(order);
-                }
+                MyOrderEvent?.Invoke(order);
             }
         }
-
-        private List<Order> _ordersAllReadyCanseled = new List<Order>();
 
         public bool CancelOrder(Order order)
         {
@@ -2306,7 +2267,6 @@ namespace OsEngine.Market.Servers.QuikLua
             {
                 _rateGateSendOrder.WaitToProceed();
 
-                _ordersAllReadyCanseled.Add(order);
                 QuikSharp.DataStructures.Transaction.Order qOrder = new QuikSharp.DataStructures.Transaction.Order();
                 qOrder.SecCode = order.SecurityNameCode.Split('+')[0];
                 qOrder.Account = order.PortfolioNumber;
@@ -2426,12 +2386,6 @@ namespace OsEngine.Market.Servers.QuikLua
                         needTrade = true;
                     }
 
-                    if (_ordersAllReadyCanseled.Find(o => o.NumberUser == foundOrder.TransID) != null)
-                    {
-                        order.State = OrderStateType.Cancel;
-                        order.TimeCancel = order.TimeCallBack;
-                    }
-
                     if (foundOrder.Operation == Operation.Buy)
                     {
                         order.Side = Side.Buy;
@@ -2443,10 +2397,7 @@ namespace OsEngine.Market.Servers.QuikLua
 
                     order.NumberMarket = foundOrder.OrderNum.ToString() + "+" + order.NumberUser.ToString();
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(order);
-                    }
+                    MyOrderEvent?.Invoke(order);
 
                     if (needTrade)
                     {
@@ -2481,10 +2432,7 @@ namespace OsEngine.Market.Servers.QuikLua
 
                                 trade.MicroSeconds = quikTrade.QuikDateTime.mcs;
 
-                                if (MyTradeEvent != null)
-                                {
-                                    MyTradeEvent(trade);
-                                }
+                                MyTradeEvent?.Invoke(trade);
                             }
                         }
                     }
@@ -2659,10 +2607,28 @@ namespace OsEngine.Market.Servers.QuikLua
         /// </summary>
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "QuikLua";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         #endregion

@@ -31,6 +31,7 @@ final class JournalPage {
     private final ScrollView outer;
     private final boolean tablet;
     private final Runnable onTabChanged;
+    private final PositionsPage.RowAction onPositionHold;
     private Map<String, Object> data = new HashMap<>();
     private String error;
     private String updatedAt = "";
@@ -40,13 +41,17 @@ final class JournalPage {
     private HorizontalScrollView tabsScroll;
 
     JournalPage(Activity activity, LinearLayout target, ScrollView outer, boolean tablet,
-                Runnable onTabChanged) {
+                Runnable onTabChanged, PositionsPage.RowAction onPositionHold) {
         this.activity = activity;
         this.target = target;
         this.outer = outer;
         this.tablet = tablet;
         this.onTabChanged = onTabChanged;
+        this.onPositionHold = onPositionHold;
     }
+
+    /** Positions can be acted on only while the last snapshot is fresh. */
+    boolean canAct() { return loaded && error == null; }
 
     void selectTab(int index) { selected = Math.max(0, Math.min(2, index)); }
 
@@ -193,6 +198,8 @@ final class JournalPage {
             target.addView(text("Позиций нет", 15, R.color.text_secondary));
             return;
         }
+        target.addView(text("Удерживайте позицию — откроется список действий", 12,
+            R.color.text_secondary));
         for (int i = 0; i < positions.length(); i++) {
             JSONObject position = positions.optJSONObject(i);
             if (position == null) continue;
@@ -203,6 +210,13 @@ final class JournalPage {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
             params.bottomMargin = dp(8);
             target.addView(card, params);
+            // section as in PositionsPage: 0 = open positions, 2 = closed ones
+            int section = "bot_journal_get_open_positions".equals(tool) ? 0 : 2;
+            card.setOnLongClickListener(view -> {
+                view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+                onPositionHold.select(section, position);
+                return true;
+            });
             TextView title = text("№ " + position.optString("number") + " · "
                 + position.optString("security_name"), 15, R.color.text_primary);
             title.setTypeface(null, Typeface.BOLD);

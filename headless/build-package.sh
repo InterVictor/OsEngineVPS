@@ -57,4 +57,15 @@ SHA=$(sha256sum "$PACKAGE" | cut -c1-64)
 SIZE=$(du -m "$PACKAGE" | cut -f1)
 
 echo "OK package $SIZE MB, build ${SHA:0:8} (sha256 $SHA)"
+
+# The same package into the shared folder every copy of OsEngineVPS on this computer reads (%LOCALAPPDATA%\OsEngineVPS\VpsServer;
+# the program takes the newer of it and its own VpsServer): a client started from another clone sees the new build at once.
+# cp -p keeps the file time — OsEngineVPS compares it with the install time of the terminals' builds.
+if [ -n "${LOCALAPPDATA:-}" ]; then
+    SHARED="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || echo "$LOCALAPPDATA")/OsEngineVPS/VpsServer"
+    mkdir -p "$SHARED"
+    [ -f "$SHARED/osengine-headless-linux-x64.tgz" ] && mv -f "$SHARED/osengine-headless-linux-x64.tgz" "$SHARED/osengine-headless-linux-x64.tgz.prev"
+    cp -p "$PACKAGE" "$SHARED/osengine-headless-linux-x64.tgz"
+    echo "   also copied to $SHARED (seen by every OsEngineVPS on this computer)"
+fi
 echo "   Robots.VPS -> VPS window -> \"Update build\" installs it on the running terminals."

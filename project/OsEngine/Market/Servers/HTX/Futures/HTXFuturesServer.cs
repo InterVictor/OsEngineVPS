@@ -104,6 +104,15 @@ namespace OsEngine.Market.Servers.HTX.Futures
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("Connect error. Url: " + "https://" + _baseUrl + "/api/v1/timestamp" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     CreatePublicWebSocketConnect();
@@ -128,7 +137,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
             try
             {
                 UnsubscribeFromAllWebSockets();
-                DeleteWebscoektConnection();
+                DeleteWebSocketConnection();
             }
             catch (Exception exception)
             {
@@ -210,6 +219,15 @@ namespace OsEngine.Market.Servers.HTX.Futures
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetSecurities error. Url: " + "https://" + _baseUrl + "/api/v1/contract_contract_info" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (responseMessage.StatusCode == HttpStatusCode.OK)
                 {
                     ResponseMessageSecurities response = JsonConvert.DeserializeObject<ResponseMessageSecurities>(responseMessage.Content); ;
@@ -289,6 +307,15 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
+
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("GetContractSize error. Url: " + "https://" + _baseUrl + "/linear-swap-api/v1/swap_contract_info" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
 
                 if (!responseMessage.Content.Contains("error"))
                 {
@@ -587,6 +614,15 @@ namespace OsEngine.Market.Servers.HTX.Futures
                 RestRequest request = new RestRequest(Method.GET);
                 IRestResponse responseMessage = client.Execute(request);
 
+                // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+                if (responseMessage.ResponseStatus != ResponseStatus.Completed || responseMessage.ErrorException != null)
+                {
+                    SendLogMessage("RequestCandleHistory error. Url: " + "https://" + _baseUrl + "/market/history/kline" + ". ResponseStatus: "
+                        + responseMessage.ResponseStatus + ". StatusCode: " + responseMessage.StatusCode + ". Error: "
+                        + (responseMessage.ErrorException != null ? responseMessage.ErrorException.ToString() : responseMessage.ErrorMessage),
+                        LogMessageType.Error);
+                }
+
                 if (!responseMessage.Content.Contains("error"))
                 {
                     return ConvertCandles(responseMessage.Content);
@@ -670,6 +706,8 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
         private void CreatePublicWebSocketConnect()
         {
+            WebSocket newSocket = null;
+
             try
             {
                 if (_FIFOListWebSocketPublicMessage == null)
@@ -677,12 +715,20 @@ namespace OsEngine.Market.Servers.HTX.Futures
                     _FIFOListWebSocketPublicMessage = new ConcurrentQueue<string>();
                 }
 
-                _webSocketPublic.Add(CreateNewPublicSocket());
+                newSocket = CreateNewPublicSocket();
             }
             catch (Exception ex)
             {
                 SendLogMessage($"{ex.Message} {ex.StackTrace}", LogMessageType.Error);
             }
+
+            // The local catch swallows factory failure. The throw outside it rejects the session.
+            if (newSocket == null)
+            {
+                throw new InvalidOperationException("HTXFutures public socket creation failed.");
+            }
+
+            _webSocketPublic.Add(newSocket);
         }
 
         private WebSocket CreateNewPublicSocket()
@@ -741,7 +787,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
             }
         }
 
-        private void DeleteWebscoektConnection()
+        private void DeleteWebSocketConnection()
         {
             if (_webSocketPublic != null)
             {
@@ -750,6 +796,12 @@ namespace OsEngine.Market.Servers.HTX.Futures
                     for (int i = 0; i < _webSocketPublic.Count; i++)
                     {
                         WebSocket webSocketPublic = _webSocketPublic[i];
+
+                        // A null must not abort unsubscribe of the remaining sockets.
+                        if (webSocketPublic == null)
+                        {
+                            continue;
+                        }
 
                         webSocketPublic.OnOpen -= webSocketPublic_OnOpen;
                         webSocketPublic.OnClose -= webSocketPublic_OnClose;
@@ -791,7 +843,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
             }
         }
 
-        private string _lockerCheckActivateionSockets = "lockerCheckActivateionSocketsHtxSwap";
+        private readonly object _lockerCheckActivateionSockets = new object();
 
         private void CheckActivationSockets()
         {
@@ -909,7 +961,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1008,7 +1060,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
                     SendLogMessage(message, LogMessageType.Error);
                     ServerStatus = ServerConnectStatus.Disconnect;
-                    DisconnectEvent();
+                    DisconnectEvent?.Invoke();
                 }
             }
             catch (Exception ex)
@@ -1148,22 +1200,31 @@ namespace OsEngine.Market.Servers.HTX.Futures
                 // creating a new socket
                 WebSocket newSocket = CreateNewPublicSocket();
 
-                DateTime timeEnd = DateTime.Now.AddSeconds(10);
-
-                while (newSocket.ReadyState != WebSocketState.Open)
+                if (newSocket == null)
                 {
-                    Thread.Sleep(1000);
-
-                    if (timeEnd < DateTime.Now)
-                    {
-                        break;
-                    }
+                    SendLogMessage($"{this.GetType().Name} Public socket creation failed during subscription split. Rotation aborted.", LogMessageType.Error);
                 }
-
-                if (newSocket.ReadyState == WebSocketState.Open)
+                else
                 {
-                    _webSocketPublic.Add(newSocket);
-                    webSocketPublic = newSocket;
+                    DateTime timeEnd = DateTime.Now.AddSeconds(10);
+
+                    while (newSocket.ReadyState != WebSocketState.Open)
+                    {
+                        Thread.Sleep(1000);
+
+                        if (timeEnd < DateTime.Now)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (newSocket.ReadyState == WebSocketState.Open)
+                    {
+                        _webSocketPublic.Add(newSocket);
+                        webSocketPublic = newSocket;
+                    }
+                    // Abandoned on timeout. Helper detaches handlers first: no false DisconnectEvent.
+                    else { AbandonPublicSocket(newSocket); }
                 }
             }
 
@@ -1176,6 +1237,33 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
                 topic = $"market.{security.Name}.trade.detail";
                 webSocketPublic.SendAsync($"{{ \"sub\": \"{topic}\",\"id\": \"{clientId}\" }}");
+            }
+        }
+
+        private void AbandonPublicSocket(WebSocket socket)
+        {
+            try
+            {
+                if (socket == null)
+                {
+                    return;
+                }
+
+                socket.OnOpen -= webSocketPublic_OnOpen;
+                socket.OnClose -= webSocketPublic_OnClose;
+                socket.OnMessage -= webSocketPublic_OnMessage;
+                socket.OnError -= webSocketPublic_OnError;
+
+                if (socket.ReadyState == WebSocketState.Open)
+                {
+                    socket.CloseAsync();
+                }
+
+                socket.Dispose();
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
             }
         }
 
@@ -2056,10 +2144,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
                 orders[i].TimeCreate = orders[i].TimeCallBack;
 
-                if (MyOrderEvent != null)
-                {
-                    MyOrderEvent(orders[i]);
-                }
+                MyOrderEvent?.Invoke(orders[i]);
             }
         }
 
@@ -2161,7 +2246,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
             if (orderOnMarket != null &&
                 MyOrderEvent != null)
             {
-                MyOrderEvent(orderOnMarket);
+                MyOrderEvent?.Invoke(orderOnMarket);
             }
 
             if (orderOnMarket.State == OrderStateType.Done
@@ -2187,10 +2272,7 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
                 for (int i = 0; i < tradesByMyOrder.Count; i++)
                 {
-                    if (MyTradeEvent != null)
-                    {
-                        MyTradeEvent(tradesByMyOrder[i]);
-                    }
+                    MyTradeEvent?.Invoke(tradesByMyOrder[i]);
                 }
             }
 
@@ -2399,6 +2481,15 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
             IRestResponse response = client.Execute(request);
 
+            // bug-0749: RestSharp не бросает сетевые/TLS-ошибки, они в ответе; без этой ветки отказ молча проглатывается
+            if (response.ResponseStatus != ResponseStatus.Completed || response.ErrorException != null)
+            {
+                SendLogMessage("CreatePrivateQuery error. Url: " + "https://" + _baseUrl + path + ". ResponseStatus: "
+                    + response.ResponseStatus + ". StatusCode: " + response.StatusCode + ". Error: "
+                    + (response.ErrorException != null ? response.ErrorException.ToString() : response.ErrorMessage),
+                    LogMessageType.Error);
+            }
+
             return response;
         }
 
@@ -2481,7 +2572,28 @@ namespace OsEngine.Market.Servers.HTX.Futures
 
         private void SendLogMessage(string message, LogMessageType messageType)
         {
-            LogMessageEvent(message, messageType);
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
+            {
+                return;
+            }
+
+            try
+            {
+                handler(message, messageType);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, messageType, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "HTXFutures";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;

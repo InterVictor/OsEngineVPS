@@ -51,6 +51,7 @@ namespace OsEngine.Market.Servers.Transaq
             CreateParameterBoolean(OsLocalization.Market.FullLogConnector, false); // 12
             CreateParameterButton(OsLocalization.Market.ButtonNameChangePassword); // 13
             CreateParameterBoolean(OsLocalization.Market.ReconnectingAfterNoneOrder, true); // 14
+            CreateParameterBoolean(OsLocalization.Market.UseCreditMargin, true); // 15
 
             ServerParameters[4].Comment = OsLocalization.Market.Label160;
             ServerParameters[5].Comment = OsLocalization.Market.Label193;
@@ -63,6 +64,7 @@ namespace OsEngine.Market.Servers.Transaq
             ServerParameters[12].Comment = OsLocalization.Market.Label309;
             ServerParameters[13].Comment = OsLocalization.Market.Label105;
             ServerParameters[14].Comment = OsLocalization.Market.Label315;
+            ServerParameters[15].Comment = OsLocalization.Market.UseCreditMarginDescription;
         }
     }
 
@@ -168,6 +170,7 @@ namespace OsEngine.Market.Servers.Transaq
             _fullLog = ((ServerParameterBool)ServerParameters[12]).Value;
             ServerParameterButton btn = ((ServerParameterButton)ServerParameters[13]);
             _reconectingAfterNone = ((ServerParameterBool)ServerParameters[14]).Value;
+            _useCredit = ((ServerParameterBool)ServerParameters[15]).Value;
 
             IServerParameter fullDepthParam = ServerParameters.Find(p => p.Name == OsLocalization.Market.ServerParam10);
 
@@ -335,8 +338,6 @@ namespace OsEngine.Market.Servers.Transaq
                     _allCandleSeries?.Clear();
                 }
 
-                _allTicks?.Clear();
-
                 _newMessage = new ConcurrentQueue<string>();
 
                 _transaqSecuritiesInString = new ConcurrentQueue<string>();
@@ -369,9 +370,14 @@ namespace OsEngine.Market.Servers.Transaq
 
                 _candlesQueue = new ConcurrentQueue<string>();
 
-                _historicalTradesQueue = new ConcurrentQueue<string>();
-
                 _activeOrders = new List<InfoActiveOrder>();
+
+                lock (_orderKeysLocker)
+                {
+                    _tidToKey.Clear();
+                    _keyToTid.Clear();
+                    _tidInsertionOrder.Clear();
+                }
 
                 _securitiesUpdateExpiration = new List<Security>();
 
@@ -412,7 +418,9 @@ namespace OsEngine.Market.Servers.Transaq
 
         public event Action DisconnectEvent;
 
-        public event Action ForceCheckOrdersAfterReconnectEvent { add { } remove { } }
+        // Field-like event: AServer subscribes here and the Converter thread raises
+        // it on the soft-reconnect branch below.
+        public event Action ForceCheckOrdersAfterReconnectEvent;
 
         public bool IsCompletelyDeleted { get; set; }
 
@@ -439,6 +447,10 @@ namespace OsEngine.Market.Servers.Transaq
         private bool _fullMarketDepthIsOn;
 
         private bool _reconectingAfterNone = false;
+
+        private bool _useCredit = true;
+
+        private ConcurrentDictionary<string, bool> _securityUseCredit = new ConcurrentDictionary<string, bool>();
 
         #endregion
 
@@ -543,6 +555,93 @@ namespace OsEngine.Market.Servers.Transaq
 
         private List<SecurityInfoUpd> _secsSpecification = new List<SecurityInfoUpd>();
 
+        private static readonly string[] _transaqDateFormats = new string[]
+        {
+            "dd.MM.yyyy",
+            "dd.MM.yyyy HH:mm:ss",
+            "yyyy-MM-dd",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-ddTHH:mm:ss",
+            "yyyyMMdd"
+        };
+
+        private readonly HashSet<string> _badExpirationValuesLogged = new HashSet<string>();
+
+        private const int BadExpirationLogCap = 100;
+
+        /// <summary>
+        /// Разбор дат из sec_info. Сервер может прислать мусор вместо даты (например ".000"),
+        /// Convert.ToDateTime на таком значении бросал FormatException и останавливал
+        /// ThreadUpdateAndSubscribeSecurity, а инструмент навсегда оставался без спецификации.
+        /// </summary>
+        private bool TryParseTransaqDate(string value, out DateTime date)
+        {
+            date = DateTime.MinValue;
+
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return false;
+            }
+
+            string trimmed = value.Trim();
+
+            if (DateTime.TryParseExact(trimmed, _transaqDateFormats, CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out date))
+            {
+                return true;
+            }
+
+            if (DateTime.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
+            {
+                return true;
+            }
+
+            date = DateTime.MinValue;
+
+            return false;
+        }
+
+        private void LogBadExpirationValue(SecurityInfo info, string value)
+        {
+            try
+            {
+                string secId = info != null ? info.SecId : null;
+                string secCode = info != null ? info.SecCode : null;
+                string secName = info != null ? info.SecName : null;
+                string market = info != null ? info.Market : null;
+
+                string key = secId + "|" + value;
+
+                lock (_badExpirationValuesLogged)
+                {
+                    if (_badExpirationValuesLogged.Count > BadExpirationLogCap)
+                    {
+                        return;
+                    }
+
+                    if (!_badExpirationValuesLogged.Add(key))
+                    {
+                        return;
+                    }
+
+                    if (_badExpirationValuesLogged.Count == BadExpirationLogCap)
+                    {
+                        SendLogMessage("sec_info. Слишком много неизвестных форматов mat_date ("
+                            + BadExpirationLogCap + "). Дальше такие сообщения не логируются.",
+                            LogMessageType.Warning);
+                    }
+                }
+
+                SendLogMessage("sec_info. mat_date в неизвестном формате: '" + value + "'. Бумага: secid "
+                    + secId + ", seccode " + secCode + ", " + secName + ", market " + market
+                    + ". Дата экспирации не установлена.", LogMessageType.Warning);
+            }
+            catch (Exception error)
+            {
+                SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
+
         private void ThreadUpdateAndSubscribeSecurity()
         {
             while (true)
@@ -615,18 +714,31 @@ namespace OsEngine.Market.Servers.Transaq
 
                         if (_securityInfoQueue.TryDequeue(out data))
                         {
-                            for (int i = 0; i < _securitiesUpdateExpiration.Count; i++)
-                            {
-                                SecurityInfo transaqSecurities = _deserializer.Deserialize<SecurityInfo>(new RestResponse() { Content = data });
+                            SecurityInfo transaqSecurities = _deserializer.Deserialize<SecurityInfo>(new RestResponse() { Content = data });
 
-                                if (_securitiesUpdateExpiration[i].NameId == transaqSecurities.SecId)
+                            if (transaqSecurities != null
+                                && !string.IsNullOrEmpty(transaqSecurities.SecId))
+                            {
+                                for (int i = 0; i < _securitiesUpdateExpiration.Count; i++)
                                 {
-                                    if (transaqSecurities.MatDate != null)
+                                    if (_securitiesUpdateExpiration[i].NameId != transaqSecurities.SecId)
                                     {
-                                        _securitiesUpdateExpiration[i].Expiration = Convert.ToDateTime(transaqSecurities.MatDate);
+                                        continue;
                                     }
 
+                                    if (TryParseTransaqDate(transaqSecurities.MatDate, out DateTime expiration))
+                                    {
+                                        _securitiesUpdateExpiration[i].Expiration = expiration;
+                                    }
+                                    else if (!string.IsNullOrEmpty(transaqSecurities.MatDate))
+                                    {
+                                        LogBadExpirationValue(transaqSecurities, transaqSecurities.MatDate);
+                                    }
+
+                                    // инструмент вынимаем из очереди ожидания в любом случае,
+                                    // иначе одного кривого mat_date хватит, чтобы список никогда не опустел
                                     _securitiesUpdateExpiration.RemoveAt(i);
+
                                     break;
                                 }
                             }
@@ -901,6 +1013,11 @@ namespace OsEngine.Market.Servers.Transaq
                             security.SecurityType = SecurityType.Bond;
                         }
 
+                        bool useCreditAllowed = securityData.Opmask != null
+                            && securityData.Opmask.Usecredit == "yes";
+
+                        _securityUseCredit[security.Name + "_" + security.NameClass] = useCreditAllowed;
+
                         security.Lot = securityData.Lotsize.ToDecimal();
 
                         if (security.Lot == 0)
@@ -1138,27 +1255,210 @@ namespace OsEngine.Market.Servers.Transaq
 
         private List<Client> _clients;
 
+        /// <summary>
+        /// Соответствие борд -> market id. Заполняется из сообщения &lt;boards&gt;, которое сервер
+        /// присылает при подключении. Нужен для выбора конкретного торгового счёта под заявку.
+        /// </summary>
+        private readonly Dictionary<string, string> _boardMarket = new Dictionary<string, string>();
+
+        private readonly object _boardMarketLocker = new object();
+
+        private readonly object _clientsLocker = new object();
+
+        private void ParseBoards(string data)
+        {
+            try
+            {
+                Boards boards = Deserialize<Boards>(data);
+
+                if (boards == null || boards.List == null)
+                {
+                    return;
+                }
+
+                lock (_boardMarketLocker)
+                {
+                    for (int i = 0; i < boards.List.Count; i++)
+                    {
+                        BoardInfo board = boards.List[i];
+
+                        if (board == null
+                            || string.IsNullOrEmpty(board.Id)
+                            || string.IsNullOrEmpty(board.Market))
+                        {
+                            continue;
+                        }
+
+                        _boardMarket[board.Id] = board.Market;
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                SendLogMessage("ParseBoards error: " + error, LogMessageType.Error);
+            }
+        }
+
+        /// <summary>
+        /// Ищет id торгового счёта (client), который обслуживает указанный борд в рамках объединённого счёта (union).
+        /// Возвращает null, если однозначно выбрать счёт нельзя.
+        /// clientsLoaded = false означает, что сервер ещё не присылал список счетов (данные не готовы),
+        /// diagnostic — текст причины для лога заявки.
+        /// </summary>
+        private string ResolveClientForBoard(string union, string board, out bool clientsLoaded, out string diagnostic)
+        {
+            clientsLoaded = false;
+            diagnostic = null;
+
+            try
+            {
+                if (string.IsNullOrEmpty(union))
+                {
+                    diagnostic = "пустой union в имени портфеля";
+                    return null;
+                }
+
+                string market = null;
+
+                lock (_boardMarketLocker)
+                {
+                    if (!string.IsNullOrEmpty(board))
+                    {
+                        _boardMarket.TryGetValue(board, out market);
+                    }
+                }
+
+                lock (_clientsLocker)
+                {
+                    if (_clients == null || _clients.Count == 0)
+                    {
+                        diagnostic = "список торговых счетов ещё не загружен";
+                        return null;
+                    }
+
+                    clientsLoaded = true;
+
+                    List<Client> candidates = _clients.FindAll(
+                        c => c != null
+                        && !string.IsNullOrEmpty(c.Id)
+                        && string.Equals(c.Union, union, StringComparison.OrdinalIgnoreCase));
+
+                    if (candidates.Count == 0)
+                    {
+                        diagnostic = "в union " + union + " нет ни одного торгового счёта";
+                        return null;
+                    }
+
+                    if (!string.IsNullOrEmpty(market))
+                    {
+                        List<Client> byMarket = candidates.FindAll(c => c.Market == market);
+
+                        if (byMarket.Count == 1)
+                        {
+                            return byMarket[0].Id;
+                        }
+
+                        if (byMarket.Count > 1)
+                        {
+                            // валюта счёта — второй признак после рынка
+                            Client rub = byMarket.Find(c => c.Currency == "RUB");
+                            Client usd = byMarket.Find(c => c.Currency == "USD");
+
+                            if (rub != null && usd == null)
+                            {
+                                return rub.Id;
+                            }
+
+                            if (usd != null && rub == null)
+                            {
+                                return usd.Id;
+                            }
+
+                            diagnostic = "для борда " + board + " (market " + market + ") в union "
+                                + union + " несколько счетов: " + FormatClients(byMarket);
+
+                            return null;
+                        }
+                    }
+
+                    if (candidates.Count == 1)
+                    {
+                        return candidates[0].Id;
+                    }
+
+                    string marketText = string.IsNullOrEmpty(market) ? "неизвестен" : market;
+
+                    diagnostic = "для борда " + board + " (market " + marketText + ") в union " + union
+                        + " подходящий счёт не найден. Есть счета: " + FormatClients(candidates);
+
+                    return null;
+                }
+            }
+            catch (Exception error)
+            {
+                diagnostic = "ошибка подбора торгового счёта: " + error.Message;
+
+                SendLogMessage("ResolveClientForBoard error: " + error, LogMessageType.Error);
+
+                return null;
+            }
+        }
+
+        private static string FormatClients(List<Client> clients)
+        {
+            string result = string.Empty;
+
+            for (int i = 0; i < clients.Count; i++)
+            {
+                result += clients[i].Id + "(market " + clients[i].Market + ", " + clients[i].Currency
+                    + ", " + clients[i].Type + ") ";
+            }
+
+            return result;
+        }
+
         private void ClientsInfoUpdate(Client clientInfo)
         {
             try
             {
-                if (_clients == null)
+                if (clientInfo == null || string.IsNullOrEmpty(clientInfo.Id))
                 {
-                    _clients = new List<Client>();
+                    return;
                 }
 
-                if (!string.IsNullOrEmpty(clientInfo.Union))
+                lock (_clientsLocker)
                 {
-                    Client needClient = _clients.Find(c => string.IsNullOrEmpty(clientInfo.Union));
+                    if (_clients == null)
+                    {
+                        _clients = new List<Client>();
+                    }
+
+                    // дедупликация по id: сервер повторяет <client> на каждый RELOAD CLN,
+                    // раньше счёт находился по константному предикату и список разрастался копиями
+                    Client needClient = _clients.Find(c => c != null && c.Id == clientInfo.Id);
+
+                    if (clientInfo.Remove == "true")
+                    {
+                        if (needClient != null)
+                        {
+                            _clients.Remove(needClient);
+                        }
+
+                        return;
+                    }
 
                     if (needClient == null)
                     {
                         _clients.Add(clientInfo);
                     }
-                }
-                else
-                {
-                    _clients.Add(clientInfo);
+                    else
+                    {
+                        needClient.Market = clientInfo.Market;
+                        needClient.Currency = clientInfo.Currency;
+                        needClient.Type = clientInfo.Type;
+                        needClient.Union = clientInfo.Union;
+                        needClient.Forts_acc = clientInfo.Forts_acc;
+                    }
                 }
             }
             catch (Exception error)
@@ -1422,87 +1722,7 @@ namespace OsEngine.Market.Servers.Transaq
 
         public List<Trade> GetTickDataToSecurity(Security security, DateTime startTime, DateTime endTime, DateTime actualTime)
         {
-            List<Trade> trades = new List<Trade>();
-
-            string cmd = "<command id=\"subscribe_ticks\">";
-            cmd += "<security>";
-
-            string board = security.NameClass;
-
-            if (board == "FUTSPREAD")
-            {
-                board = "FUT";
-            }
-
-            cmd += "<board>" + board + "</board>";
-            cmd += "<seccode>" + security.Name + "</seccode>";
-            cmd += "<tradeno>1</tradeno>";
-            cmd += "</security>";
-            cmd += "<filter>true</filter>";
-            cmd += "</command>";
-
-            string res = ConnectorSendCommand(cmd);
-
-            if (res != "<result success=\"true\"/>")
-            {
-                SendLogMessage("GetTickDataToSecurity method error " + res, LogMessageType.Error);
-                return null;
-            }
-
-            DateTime lastTickTime = DateTime.MinValue;
-            List<Tick> ticks = new List<Tick>();
-
-            while (true)
-            {
-                try
-                {
-                    ticks = _allTicks.Where(x => x.Seccode == security.Name).ToList();
-                    if (ticks.Count > 0)
-                    {
-                        lastTickTime = DateTime.Parse(ticks.Last().Tradetime);
-                    }
-                }
-                catch
-                {
-
-                }
-
-                if (lastTickTime >= actualTime)
-                {
-                    for (int i = 0; i < ticks.Count; i++)
-                    {
-                        Tick tick = ticks[i];
-                        trades.Add(new Trade()
-                        {
-                            SecurityNameCode = tick.Seccode,
-                            Id = tick.Tradeno,
-                            Price = tick.Price.ToDecimal(),
-                            Side = tick.Buysell == "B" ? Side.Buy : Side.Sell,
-                            Volume = tick.Quantity.ToDecimal(),
-                            Time = DateTime.Parse(tick.Tradetime),
-                        });
-                    }
-
-                    string cmd_uns = "<command id=\"subscribe_ticks\">";
-                    cmd_uns += "<filter>true</filter>";
-                    cmd_uns += "</command>";
-
-                    string res2 = ConnectorSendCommand(cmd_uns);
-
-                    _allTicks.RemoveAll(x => x.Seccode == security.Name);
-
-                    if (res2 != "<result success=\"true\"/>")
-                    {
-                        SendLogMessage("GetTickDataToSecurity method error 2 " + res2, LogMessageType.Error);
-                    }
-
-                    break;
-                }
-
-                Thread.Sleep(300);
-            }
-
-            return trades;
+            return null;
         }
 
         public List<Candle> GetCandleDataToSecurity(Security security, TimeFrameBuilder timeFrameBuilder, DateTime startTime, DateTime endTime,
@@ -1513,7 +1733,22 @@ namespace OsEngine.Market.Servers.Transaq
 
         public List<Candle> GetLastCandleHistory(Security security, TimeFrameBuilder timeFrameBuilder, int candleCount)
         {
+            // stopped or disconnected — don't send command and don't raise Error (server stop is a routine, not a failure)
+            if (ServerStatus != ServerConnectStatus.Connect)
+            {
+                // security?.Name: this log runs outside try, a raw NRE here would escape the method (master threw inside try -> Error + null)
+                SendLogMessage($"Candle history request for {security?.Name} skipped: not connected. ServerStatus before rate gate wait: {ServerStatus}", LogMessageType.System);
+                return null;
+            }
+
             _rateGateCandle.WaitToProceed();
+
+            // the status can drop while the rate gate holds the thread. TML rejects commands without connection
+            if (ServerStatus != ServerConnectStatus.Connect)
+            {
+                SendLogMessage($"Candle history request for {security?.Name} aborted after rate-gate wait. ServerStatus: {ServerStatus}", LogMessageType.System);
+                return null;
+            }
 
             try
             {
@@ -1547,8 +1782,17 @@ namespace OsEngine.Market.Servers.Transaq
                 // sending command / отправка команды
                 string res = ConnectorSendCommand(cmd);
 
+                SendLogMessage($"Candle history command sent for {security.Name}. ServerStatus: {ServerStatus}, result: {res}", LogMessageType.System);
+
                 if (res != "<result success=\"true\"/>")
                 {
+                    // connection was closed after the re-check (Stop/rate-gate race): DLL rejects the command — routine, not Error, and no reason to wait
+                    if (ServerStatus != ServerConnectStatus.Connect)
+                    {
+                        SendLogMessage(OsLocalization.Market.Message95 + "  " + res, LogMessageType.System);
+                        return null;
+                    }
+
                     SendLogMessage(OsLocalization.Market.Message95 + "  " + res, LogMessageType.Error);
                 }
 
@@ -1592,6 +1836,22 @@ namespace OsEngine.Market.Servers.Transaq
 
                     if (isComplete == false)
                     {
+                        // connection closed while waiting for history — abort quietly, without Error and without the full timeout
+                        if (ServerStatus != ServerConnectStatus.Connect)
+                        {
+                            SendLogMessage($"Waiting for candle history for {security.Name} aborted: connection closed.", LogMessageType.System);
+
+                            lock (_allCandleSeriesLocker)
+                            {
+                                if (candles != null)
+                                {
+                                    _allCandleSeries.Remove(candles);
+                                }
+                            }
+
+                            return null;
+                        }
+
                         if (startLoadingTime.AddSeconds(20) > DateTime.Now)
                         {
                             Thread.Sleep(200);
@@ -1948,8 +2208,6 @@ namespace OsEngine.Market.Servers.Transaq
 
         private readonly object _allCandleSeriesLocker = new object();
 
-        private List<Tick> _allTicks = new List<Tick>();
-
         #endregion
 
         #region 7 Security subscribe
@@ -2027,6 +2285,9 @@ namespace OsEngine.Market.Servers.Transaq
 
             if (ServerStatus == ServerConnectStatus.Disconnect)
             {
+                // the re-subscribe loop popped this security. Abandoning it here would drop the subscription forever
+                SendLogMessage($"Subscribe to {security.Name} skipped after rate-gate wait. ServerStatus: {ServerStatus}", LogMessageType.System);
+                RequeueUnsignedSecurity(security);
                 return;
             }
 
@@ -2048,6 +2309,11 @@ namespace OsEngine.Market.Servers.Transaq
 
             // sending command / отправка команды
             string resTrades = ConnectorSendCommand(cmdTrades);
+
+            if (resTrades != "<result success=\"true\"/>")
+            {
+                SendLogMessage($"Trades subscribe command rejected for {security.Name}. ServerStatus: {ServerStatus}, result: {resTrades}", LogMessageType.System);
+            }
 
             string cmdDepth = "<command id=\"subscribe\">";
 
@@ -2076,7 +2342,20 @@ namespace OsEngine.Market.Servers.Transaq
 
             cmdDepth += "</command>";
 
+            // the connection can drop between the two subscribe commands
+            if (ServerStatus == ServerConnectStatus.Disconnect)
+            {
+                SendLogMessage($"Market depth subscribe to {security.Name} skipped before command. ServerStatus: {ServerStatus}", LogMessageType.System);
+                RequeueUnsignedSecurity(security);
+                return;
+            }
+
             string resDepth = ConnectorSendCommand(cmdDepth);
+
+            if (resDepth != "<result success=\"true\"/>")
+            {
+                SendLogMessage($"Market depth subscribe command rejected for {security.Name}. ServerStatus: {ServerStatus}, result: {resDepth}", LogMessageType.System);
+            }
 
             bool tradesFailed = resTrades != "<result success=\"true\"/>";
             bool depthFailed = resDepth != "<result success=\"true\"/>";
@@ -2121,6 +2400,8 @@ namespace OsEngine.Market.Servers.Transaq
                 {
                     if (ServerStatus == ServerConnectStatus.Disconnect)
                     {
+                        SendLogMessage($"Subscribe retry to {security.Name} stopped. ServerStatus: {ServerStatus}", LogMessageType.System);
+                        RequeueUnsignedSecurity(security);
                         return;
                     }
 
@@ -2134,6 +2415,37 @@ namespace OsEngine.Market.Servers.Transaq
             {
                 _subscribeSecurities.Add(security);
                 _subscribeFailLogged.Remove(security.Name + "_" + security.NameClass);
+            }
+        }
+
+        private void RequeueUnsignedSecurity(Security security)
+        {
+            bool requeued = false;
+
+            lock (_subscribeSecuritiesLocker)
+            {
+                bool isInQueue = false;
+
+                for (int i = 0; i < _unsignedSecurities.Count; i++)
+                {
+                    if (_unsignedSecurities[i].Name == security.Name
+                        && _unsignedSecurities[i].NameClass == security.NameClass)
+                    {
+                        isInQueue = true;
+                        break;
+                    }
+                }
+
+                if (isInQueue == false)
+                {
+                    _unsignedSecurities.Add(security);
+                    requeued = true;
+                }
+            }
+
+            if (requeued)
+            {
+                SendLogMessage($"Security {security.Name} re-queued for subscribe retry", LogMessageType.System);
             }
         }
 
@@ -2190,8 +2502,42 @@ namespace OsEngine.Market.Servers.Transaq
 
                 if (order.PortfolioNumber.StartsWith("United_"))
                 {
-                    string union = order.PortfolioNumber.Split('_')[1];
-                    cmd += "<union>" + union + "</union>";
+                    string union = order.PortfolioNumber.Substring("United_".Length);
+
+                    // Заявка по <union> на объединённом счёте Финама отвергается сервером
+                    // ответом "Нет подходящего торгового счёта", если в union несколько счетов.
+                    // Поэтому явно указываем счёт (client), подходящий борду заявки.
+                    string resolveError;
+                    bool clientsLoaded;
+
+                    string clientId = ResolveClientForBoard(union, board, out clientsLoaded, out resolveError);
+
+                    if (!string.IsNullOrEmpty(clientId))
+                    {
+                        cmd += "<client>" + clientId + "</client>";
+
+                        SendLogMessage("SendOrder. Portfolio " + order.PortfolioNumber + " -> client "
+                            + clientId + ", board " + board, LogMessageType.System);
+                    }
+                    else if (!clientsLoaded)
+                    {
+                        // счета ещё не пришли от сервера — шлём как раньше, по union
+                        SendLogMessage("SendOrder. " + resolveError + ". Заявка будет отправлена по union "
+                            + union + ".", LogMessageType.Warning);
+
+                        cmd += "<union>" + union + "</union>";
+                    }
+                    else
+                    {
+                        // неоднозначность нельзя решать догадкой: сервер отклонит заявку без объяснения
+                        SendLogMessage("SendOrderFall. Заявка не отправлена. " + resolveError, LogMessageType.Error);
+
+                        order.State = OrderStateType.Fail;
+
+                        MyOrderEvent?.Invoke(order);
+
+                        return;
+                    }
                 }
                 else
                 {
@@ -2218,14 +2564,12 @@ namespace OsEngine.Market.Servers.Transaq
 
                 order.Comment = order.NumberUser.ToString();
 
-                if (needSec.NameClass == "TQBR")
+                if (_useCredit
+                    && needSec.SecurityType != SecurityType.Futures
+                    && needSec.SecurityType != SecurityType.Option
+                    && IsUseCreditAllowed(needSec))
                 {
-                    cmd += "<usecredit> true </usecredit>";
-                }
-
-                if (needSec.NameClass == "FUT")
-                {
-                    cmd += "<brokerref>" + order.NumberUser + "</brokerref>";
+                    cmd += "<usecredit/>";
                 }
 
                 cmd += "</command>";
@@ -2238,6 +2582,10 @@ namespace OsEngine.Market.Servers.Transaq
                         _sendOrders.RemoveAt(0);
                     }
                 }
+
+                // bug-0058: одна строка на фактическую отправку, после всех гейтов сборки команды
+                SendLogMessage("SendOrder. NumberUser " + order.NumberUser + ", Seccode " + needSec.Name
+                    + ", " + side + " " + order.TypeOrder + ", Volume " + volume, LogMessageType.System);
 
                 // sending command / отправка команды
                 string res = ConnectorSendCommand(cmd);
@@ -2255,14 +2603,15 @@ namespace OsEngine.Market.Servers.Transaq
                     order.State = OrderStateType.Fail;
                     SendLogMessage("SendOrderFall" + result.Message, LogMessageType.Error);
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(order);
-                    }
+                    MyOrderEvent?.Invoke(order);
                 }
                 else
                 {
-                    order.NumberUser = result.TransactionId;
+                    // NumberUser вызывающей заявки не мутируем (bug-0058): transactionid живёт только в маппинге
+                    RegisterOrderKey(result.TransactionId, order);
+
+                    SendLogMessage("SendOrder accepted. NumberUser " + order.NumberUser
+                        + ", Transactionid " + result.TransactionId, LogMessageType.System);
                 }
 
                 order.TimeCallBack = ServerTime;
@@ -2273,27 +2622,249 @@ namespace OsEngine.Market.Servers.Transaq
             }
         }
 
+        private bool IsUseCreditAllowed(Security security)
+        {
+            string key = security.Name + "_" + security.NameClass;
+
+            if (_securityUseCredit.TryGetValue(key, out bool allowed))
+            {
+                return allowed;
+            }
+
+            return false;
+        }
+
         private List<Order> _sendOrders = new List<Order>();
 
-        private string _sendOrdersLocker = "sendOrdersLocker";
+        private readonly object _sendOrdersLocker = new object();
+
+        // bug-0058: сервер назначает transactionid, наружу отдаём локальный NumberUser (контракт Entity/Order.cs).
+        // Пары tid<->NumberUser живут здесь; в статусах локальный номер берём из эхо brokerref,
+        // команды после реконнекта резолвятся через _activeOrders (перестроится из потока статусов).
+        private readonly Dictionary<int, (int NumberUser, OrderPriceType Type)> _tidToKey =
+            new Dictionary<int, (int NumberUser, OrderPriceType Type)>();
+
+        private readonly Dictionary<int, int> _keyToTid = new Dictionary<int, int>();
+
+        // FIFO-трекер вставки: Dictionary порядка не хранит, evict по нему. Лимит как у _sendOrders
+        private readonly Queue<int> _tidInsertionOrder = new Queue<int>();
+
+        private readonly object _orderKeysLocker = new object();
+
+        private const int OrderKeysCap = 500;
+
+        /// <summary>
+        /// Биржевой номер заявки (orderno) -> локальный номер (NumberUser).
+        /// Нужен после переподключения: в истории заявок сервер уже не присылает brokerref,
+        /// а transactionid выдаёт новый, поэтому пару приходится восстанавливать по orderno.
+        /// Живёт в памяти, переживает реконнект внутри процесса (капу сбрасываем целиком).
+        /// </summary>
+        private readonly Dictionary<string, int> _numberUserByOrderno = new Dictionary<string, int>();
+
+        private readonly object _ordernoKeysLocker = new object();
+
+        private const int OrdernoKeysCap = 1000;
+
+        private void RegisterOrdernoKey(string orderno, int numberUser)
+        {
+            if (string.IsNullOrEmpty(orderno)
+                || orderno == "0"
+                || numberUser == 0)
+            {
+                return;
+            }
+
+            lock (_ordernoKeysLocker)
+            {
+                if (_numberUserByOrderno.Count > OrdernoKeysCap)
+                {
+                    _numberUserByOrderno.Clear();
+                }
+
+                _numberUserByOrderno[orderno] = numberUser;
+            }
+        }
+
+        private bool TryGetNumberUserByOrderno(string orderno, out int numberUser)
+        {
+            numberUser = 0;
+
+            if (string.IsNullOrEmpty(orderno))
+            {
+                return false;
+            }
+
+            lock (_ordernoKeysLocker)
+            {
+                return _numberUserByOrderno.TryGetValue(orderno, out numberUser);
+            }
+        }
+
+        private void RegisterOrderKey(int transactionId, Order order)
+        {
+            lock (_orderKeysLocker)
+            {
+                if (_tidToKey.ContainsKey(transactionId) == false)
+                {
+                    _tidInsertionOrder.Enqueue(transactionId);
+                }
+
+                _tidToKey[transactionId] = (order.NumberUser, order.TypeOrder);
+                _keyToTid[order.NumberUser] = transactionId;
+
+                // Relocating appends to the queue; draining evicts old and new tids together.
+                while ((_tidToKey.Count > OrderKeysCap || _tidInsertionOrder.Count > OrderKeysCap)
+                    && _tidInsertionOrder.Count > 0)
+                {
+                    int oldTid = _tidInsertionOrder.Dequeue();
+
+                    if (_tidToKey.TryGetValue(oldTid, out var oldKey))
+                    {
+                        _tidToKey.Remove(oldTid);
+                        _keyToTid.Remove(oldKey.NumberUser);
+                    }
+                }
+            }
+        }
+
+        private void RemoveOrderKey(int transactionId)
+        {
+            lock (_orderKeysLocker)
+            {
+                if (_tidToKey.TryGetValue(transactionId, out var key))
+                {
+                    _tidToKey.Remove(transactionId);
+                    _keyToTid.Remove(key.NumberUser);
+                }
+            }
+        }
+
+        private void RelocateOrderKey(int oldTransactionId, int newTransactionId)
+        {
+            lock (_orderKeysLocker)
+            {
+                if (_tidToKey.TryGetValue(oldTransactionId, out var key) == false)
+                {
+                    return;
+                }
+
+                _tidToKey.Remove(oldTransactionId);
+                _keyToTid.Remove(key.NumberUser);
+                _tidToKey[newTransactionId] = key;
+                _keyToTid[key.NumberUser] = newTransactionId;
+                _tidInsertionOrder.Enqueue(newTransactionId);
+            }
+        }
+
+        private bool TryGetTransactionId(Order order, out int transactionId)
+        {
+            for (int i = _activeOrders.Count - 1; i > -1; i--)
+            {
+                if (_activeOrders[i].NumberMarket == order.NumberMarket
+                    && _activeOrders[i].Transactionid != 0)
+                {
+                    transactionId = _activeOrders[i].Transactionid;
+                    return true;
+                }
+            }
+
+            lock (_orderKeysLocker)
+            {
+                if (_keyToTid.TryGetValue(order.NumberUser, out transactionId))
+                {
+                    return true;
+                }
+            }
+
+            transactionId = 0;
+            return false;
+        }
+
+        private int ResolveLocalNumberUser(TransaqEntity.Order order)
+        {
+            if (string.IsNullOrEmpty(order.Brokerref) == false
+                && int.TryParse(order.Brokerref, out int brokerref)
+                && brokerref != 0)
+            {
+                RegisterOrdernoKey(order.Orderno, brokerref);
+
+                return brokerref;
+            }
+
+            if (int.TryParse(order.Transactionid, out int msgTid))
+            {
+                lock (_orderKeysLocker)
+                {
+                    if (_tidToKey.TryGetValue(msgTid, out var key))
+                    {
+                        RegisterOrdernoKey(order.Orderno, key.NumberUser);
+
+                        return key.NumberUser;
+                    }
+                }
+            }
+
+            // заявка пришла из истории сервера (после переподключения brokerref не присылается,
+            // а transactionid новый) — узнаём свою заявку по биржевому номеру
+            if (TryGetNumberUserByOrderno(order.Orderno, out int byOrderno))
+            {
+                return byOrderno;
+            }
+
+            if (int.TryParse(order.Transactionid, out msgTid))
+            {
+                // сюда попадают только заявки, выставленные до старта этого процесса: их локальный номер
+                // действительно неизвестен, это штатная ситуация, а не ошибка коннектора
+                LogRestoredOrderWithoutNumber(order, msgTid);
+
+                return msgTid;
+            }
+
+            return 0;
+        }
+
+        private readonly HashSet<string> _restoredOrderLogged = new HashSet<string>();
+
+        private void LogRestoredOrderWithoutNumber(TransaqEntity.Order order, int transactionId)
+        {
+            try
+            {
+                string key = string.IsNullOrEmpty(order.Orderno) ? order.Transactionid : order.Orderno;
+
+                lock (_restoredOrderLogged)
+                {
+                    if (_restoredOrderLogged.Count > 200
+                        || !_restoredOrderLogged.Add(key))
+                    {
+                        return;
+                    }
+                }
+
+                SendLogMessage("Заявка из истории сервера без brokerref: локальный номер неизвестен, "
+                    + $"используем transactionid. Status {order.Status}, Orderno {order.Orderno}, Transactionid {transactionId}",
+                    LogMessageType.Warning);
+            }
+            catch (Exception error)
+            {
+                SendLogMessage(error.ToString(), LogMessageType.Error);
+            }
+        }
 
         public bool CancelOrder(Order order)
         {
             try
             {
-                if (_activeOrders.Count > 0)
+                SendLogMessage("CancelOrder. NumberUser " + order.NumberUser + ", NumberMarket " + order.NumberMarket
+                    + ", Seccode " + order.SecurityNameCode, LogMessageType.System);
+
+                if (TryGetTransactionId(order, out int transactionId) == false)
                 {
-                    for (int i = 0; i < _activeOrders.Count; i++)
-                    {
-                        if (_activeOrders[i].NumberMarket == order.NumberMarket)
-                        {
-                            order.NumberUser = _activeOrders[i].Transactionid;
-                        }
-                    }
+                    SendLogMessage("CancelOrder. Transactionid not found. NumberUser: " + order.NumberUser + ", NumberMarket: " + order.NumberMarket, LogMessageType.Error);
+                    return false;
                 }
 
                 string cmd = "<command id=\"cancelorder\">";
-                cmd += "<transactionid>" + order.NumberUser + "</transactionid>";
+                cmd += "<transactionid>" + transactionId + "</transactionid>";
                 cmd += "</command>";
 
                 // отправка команды
@@ -2305,6 +2876,9 @@ namespace OsEngine.Market.Servers.Transaq
                 }
                 else
                 {
+                    SendLogMessage("CancelOrder sent. NumberUser " + order.NumberUser
+                        + ", Transactionid " + transactionId, LogMessageType.System);
+
                     return true;
                 }
             }
@@ -2322,12 +2896,62 @@ namespace OsEngine.Market.Servers.Transaq
         {
             try
             {
+                SendLogMessage("ChangeOrderPrice. NumberUser " + order.NumberUser + ", NumberMarket " + order.NumberMarket
+                    + ", Seccode " + order.SecurityNameCode + ", new Price " + newPrice, LogMessageType.System);
+
                 _rateGateChangePriceOrder.WaitToProceed();
 
+                if (TryGetTransactionId(order, out int transactionId) == false)
+                {
+                    // An unresolvable tid fails honestly: the order must not stay active.
+                    order.State = OrderStateType.Fail;
+                    SendLogMessage("ChangeOrderPrice. Transactionid not found. NumberUser: " + order.NumberUser, LogMessageType.Error);
+
+                    MyOrderEvent?.Invoke(order);
+
+                    order.TimeCallBack = ServerTime;
+
+                    return;
+                }
+
+                Security needSec = _securities.Find(
+                    s => s.Name == order.SecurityNameCode &&
+                    s.NameClass == order.SecurityClassCode);
+
+                if (needSec == null)
+                {
+                    needSec = _securities.Find(
+                    s => s.Name == order.SecurityNameCode);
+                }
+
+                string board;
+                string seccode;
+
+                if (needSec != null)
+                {
+                    board = needSec.NameClass;
+                    seccode = needSec.Name;
+                }
+                else
+                {
+                    board = order.SecurityClassCode;
+                    seccode = order.SecurityNameCode;
+                }
+
+                if (board == "FUTSPREAD")
+                {
+                    board = "FUT";
+                }
+
+                // Server move lookup is board-scoped: the security block is mandatory.
                 string cmd = "<command id=\"moveorder\">";
-                cmd += "<transactionid>" + order.NumberUser + "</transactionid>";
+                cmd += "<transactionid>" + transactionId + "</transactionid>";
                 cmd += "<price>" + newPrice.ToString().Replace(',', '.') + "</price>";
-                cmd += "<moveflag>" + 0 + "</moveflag>";
+                cmd += "<moveflag>0</moveflag>";
+                cmd += "<security>";
+                cmd += "<board>" + board + "</board>";
+                cmd += "<seccode>" + seccode + "</seccode>";
+                cmd += "</security>";
                 cmd += "</command>";
 
                 // sending command / отправка команды
@@ -2346,15 +2970,32 @@ namespace OsEngine.Market.Servers.Transaq
                     order.State = OrderStateType.Fail;
                     SendLogMessage("ChangeOrderFall" + result.Message, LogMessageType.Error);
 
-                    if (MyOrderEvent != null)
-                    {
-                        MyOrderEvent(order);
-                    }
+                    MyOrderEvent?.Invoke(order);
                 }
                 else
                 {
-                    order.NumberUser = result.TransactionId;
-                    order.NumberMarket = null;
+                    SendLogMessage("ChangeOrderPrice accepted. NumberUser " + order.NumberUser
+                        + ", new Transactionid " + result.TransactionId
+                        + ", OrderKey relocated " + (result.TransactionId != 0 && result.TransactionId != transactionId),
+                        LogMessageType.System);
+
+                    // A move issues a new transactionid: the key pair and active entries follow it.
+                    if (result.TransactionId != 0)
+                    {
+                        if (result.TransactionId != transactionId)
+                        {
+                            RelocateOrderKey(transactionId, result.TransactionId);
+                        }
+
+                        for (int i = 0; i < _activeOrders.Count; i++)
+                        {
+                            if (_activeOrders[i].Transactionid == transactionId)
+                            {
+                                _activeOrders[i].Transactionid = result.TransactionId;
+                            }
+                        }
+                    }
+
                     order.Price = newPrice;
                 }
 
@@ -2366,43 +3007,69 @@ namespace OsEngine.Market.Servers.Transaq
             }
         }
 
+        // bug-0058: заглушки Transaq молчали — вызов виден РОВНО ОДИН раз за процесс на метод (флаг-гейт)
+        private readonly HashSet<string> _unsupportedWarned = new HashSet<string>();
+
+        private readonly object _unsupportedWarnedLocker = new object();
+
+        private void LogUnsupportedOnce(string methodName)
+        {
+            lock (_unsupportedWarnedLocker)
+            {
+                if (_unsupportedWarned.Contains(methodName))
+                {
+                    return;
+                }
+
+                _unsupportedWarned.Add(methodName);
+            }
+
+            SendLogMessage(methodName + ". Метод не поддерживается коннектором Transaq", LogMessageType.Warning);
+        }
+
         public void CancelAllOrders()
         {
-
+            LogUnsupportedOnce("CancelAllOrders");
         }
 
         public void GetOrdersState(List<Order> orders)
         {
-
+            LogUnsupportedOnce("GetOrdersState");
         }
 
         public void ResearchTradesToOrders(List<Order> orders)
         {
-
+            LogUnsupportedOnce("ResearchTradesToOrders");
         }
 
         public void CancelAllOrdersToSecurity(Security security)
         {
-
+            LogUnsupportedOnce("CancelAllOrdersToSecurity");
         }
 
         public void GetAllActivOrders()
         {
-
+            LogUnsupportedOnce("GetAllActivOrders");
         }
 
         public OrderStateType GetOrderStatus(Order order)
         {
+            LogUnsupportedOnce("GetOrderStatus");
+
             return OrderStateType.None;
         }
 
         public List<Order> GetActiveOrders(int startIndex, int count)
         {
+            LogUnsupportedOnce("GetActiveOrders");
+
             return null;
         }
 
         public List<Order> GetHistoricalOrders(int startIndex, int count)
         {
+            LogUnsupportedOnce("GetHistoricalOrders");
+
             return null;
         }
 
@@ -2463,10 +3130,6 @@ namespace OsEngine.Market.Servers.Transaq
                             else if (data.StartsWith("<alltrades>"))
                             {
                                 _tradesQueue.Enqueue(data);
-                            }
-                            else if (data.StartsWith("<ticks>"))
-                            {
-                                _historicalTradesQueue.Enqueue(data);
                             }
                             else if (data.StartsWith("<pits>"))
                             {
@@ -2575,8 +3238,11 @@ namespace OsEngine.Market.Servers.Transaq
                                     _newsBodyQueue.Enqueue(data);
                                 }
                             }
+                            else if (data.StartsWith("<boards>"))
+                            {
+                                ParseBoards(data);
+                            }
                             else if (data.StartsWith("<markets>")
-                                || data.StartsWith("<boards>")
                                 || data.StartsWith("<portfolio_mct client")
                                 || data.StartsWith("<overnight status=")
                                  || data.StartsWith("<union id=")
@@ -2588,6 +3254,11 @@ namespace OsEngine.Market.Servers.Transaq
                             {
                                 if (ServerStatus == ServerConnectStatus.Connect)
                                 {
+                                    // Order-hub query flags are false for Transaq, so the hub thread cannot
+                                    // re-check orders here. The signal reaches AServer and clears cancel
+                                    // suppression: cancels for orders still Active are re-sent after reconnect.
+                                    ForceCheckOrdersAfterReconnectEvent?.Invoke();
+
                                     Dispose();
                                 }
                             }
@@ -2630,8 +3301,6 @@ namespace OsEngine.Market.Servers.Transaq
 
         private ConcurrentQueue<string> _candlesQueue = new ConcurrentQueue<string>();
 
-        private ConcurrentQueue<string> _historicalTradesQueue = new ConcurrentQueue<string>();
-
         private ConcurrentQueue<string> _securityInfoUpdQueue = new ConcurrentQueue<string>();
 
         private ConcurrentQueue<string> _securityInfoQueue = new ConcurrentQueue<string>();
@@ -2666,17 +3335,6 @@ namespace OsEngine.Market.Servers.Transaq
                             {
                                 MergeCandleSeries(newCandles);
                             }
-                        }
-                    }
-                    else if (_historicalTradesQueue.IsEmpty == false)
-                    {
-                        string data = null;
-
-                        if (_historicalTradesQueue.TryDequeue(out data))
-                        {
-                            List<Tick> newTicks = _deserializer.Deserialize<List<Tick>>(new RestResponse() { Content = data });
-
-                            _allTicks.AddRange(newTicks);
                         }
                     }
                     else if (_newsIdQueue.IsEmpty == false)
@@ -2735,7 +3393,7 @@ namespace OsEngine.Market.Servers.Transaq
 
                             if (news != null)
                             {
-                                NewsEvent(news);
+                                NewsEvent?.Invoke(news);
                             }
                         }
                     }
@@ -3019,24 +3677,29 @@ namespace OsEngine.Market.Servers.Transaq
                             SendLogMessage(order.Result, LogMessageType.Error);
                         }
 
-                        if (_activeOrders.Count > 0)
+                        int goneTid = Convert.ToInt32(order.Transactionid);
+
+                        for (int j = _activeOrders.Count - 1; j > -1; j--)
                         {
-                            for (int j = 0; j < _activeOrders.Count; j++)
+                            if (_activeOrders[j].Transactionid == goneTid)
                             {
-                                if (_activeOrders[j].NumberMarket == failOrder.NumberMarket)
-                                {
-                                    _activeOrders.Remove(_activeOrders[j]);
-                                    break;
-                                }
+                                _activeOrders.Remove(_activeOrders[j]);
                             }
                         }
 
-                        failOrder.NumberUser = Convert.ToInt32(order.Transactionid);
+                        RemoveOrderKey(goneTid);
+
+                        failOrder.NumberUser = ResolveLocalNumberUser(order);
                         failOrder.NumberMarket = order.Orderno;
                         failOrder.TimeCallBack = order.Time != null ? DateTime.Parse(order.Time) : ServerTime;
                         failOrder.State = OrderStateType.Cancel;
 
                         MyOrderEvent?.Invoke(failOrder);
+                    }
+                    else
+                    {
+                        // bug-0058: раньше этот статус глотался молча
+                        SendLogMessage($"Ордер отброшен без биржевого номера. Status {order.Status}, Transactionid {order.Transactionid}, Brokerref {order.Brokerref}, Sec {order.Seccode}", LogMessageType.System);
                     }
 
                     continue;
@@ -3044,7 +3707,7 @@ namespace OsEngine.Market.Servers.Transaq
 
                 Order newOrder = new Order();
                 newOrder.SecurityNameCode = order.Seccode;
-                newOrder.NumberUser = Convert.ToInt32(order.Transactionid);
+                newOrder.NumberUser = ResolveLocalNumberUser(order);
                 newOrder.SecurityClassCode = order.Board;
                 newOrder.NumberMarket = order.Orderno;
 
@@ -3069,12 +3732,28 @@ namespace OsEngine.Market.Servers.Transaq
                         && newOrder.NumberUser != 0
                         && newOrder.NumberMarket != "0")
                     {
+                        bool typeFound = false;
+
                         for (int i2 = _sendOrders.Count - 1; i2 > -1; i2--)
                         {
                             if (_sendOrders[i2].NumberUser == newOrder.NumberUser)
                             {
                                 newOrder.TypeOrder = _sendOrders[i2].TypeOrder;
+                                typeFound = true;
                                 break;
+                            }
+                        }
+
+                        // запись _sendOrders могла быть вытеснена капой — тип берём из маппинга
+                        if (typeFound == false
+                            && int.TryParse(order.Transactionid, out int mapTid))
+                        {
+                            lock (_orderKeysLocker)
+                            {
+                                if (_tidToKey.TryGetValue(mapTid, out var mapKey))
+                                {
+                                    newOrder.TypeOrder = mapKey.Type;
+                                }
                             }
                         }
                     }
@@ -3088,7 +3767,8 @@ namespace OsEngine.Market.Servers.Transaq
                     }
 
                     InfoActiveOrder lostActiveOrder = new InfoActiveOrder();
-                    lostActiveOrder.Transactionid = newOrder.NumberUser;
+                    // H1 bug-0058: tid берём из сообщения сервера, не из newOrder.NumberUser (там локальный номер)
+                    lostActiveOrder.Transactionid = Convert.ToInt32(order.Transactionid);
                     lostActiveOrder.NumberMarket = newOrder.NumberMarket;
 
                     if (order.Balance.ToDecimal() > 0 && newOrder.Volume != order.Balance.ToDecimal())
@@ -3102,7 +3782,23 @@ namespace OsEngine.Market.Servers.Transaq
                         newOrder.State = OrderStateType.Active;
                     }
 
-                    _activeOrders.Add(lostActiveOrder);
+                    // A status may arrive with the new tid while the old entry lives; refresh instead of adding.
+                    bool activeUpdated = false;
+
+                    for (int j = 0; j < _activeOrders.Count; j++)
+                    {
+                        if (_activeOrders[j].Transactionid == lostActiveOrder.Transactionid)
+                        {
+                            _activeOrders[j].NumberMarket = lostActiveOrder.NumberMarket;
+                            activeUpdated = true;
+                            break;
+                        }
+                    }
+
+                    if (activeUpdated == false)
+                    {
+                        _activeOrders.Add(lostActiveOrder);
+                    }
                 }
                 else if (order.Status == "cancelled" ||
                          order.Status == "expired" ||
@@ -3117,14 +3813,16 @@ namespace OsEngine.Market.Servers.Transaq
 
                     newOrder.State = OrderStateType.Cancel;
 
-                    if (_activeOrders.Count > 0)
+                    RemoveOrderKey(Convert.ToInt32(order.Transactionid));
+
+                    // Remove-all is keyed by orderno: an empty echo must not drop entries that have no orderno yet.
+                    if (long.TryParse(order.Orderno, out long terminalOrderno) && terminalOrderno > 0)
                     {
-                        for (int j = 0; j < _activeOrders.Count; j++)
+                        for (int j = _activeOrders.Count - 1; j > -1; j--)
                         {
                             if (_activeOrders[j].NumberMarket == newOrder.NumberMarket)
                             {
-                                _activeOrders.Remove(_activeOrders[j]);
-                                break;
+                                _activeOrders.RemoveAt(j);
                             }
                         }
                     }
@@ -3133,14 +3831,15 @@ namespace OsEngine.Market.Servers.Transaq
                 {
                     newOrder.State = OrderStateType.Done;
 
-                    if (_activeOrders.Count > 0)
+                    RemoveOrderKey(Convert.ToInt32(order.Transactionid));
+
+                    if (long.TryParse(order.Orderno, out long terminalOrderno) && terminalOrderno > 0)
                     {
-                        for (int j = 0; j < _activeOrders.Count; j++)
+                        for (int j = _activeOrders.Count - 1; j > -1; j--)
                         {
                             if (_activeOrders[j].NumberMarket == newOrder.NumberMarket)
                             {
-                                _activeOrders.Remove(_activeOrders[j]);
-                                break;
+                                _activeOrders.RemoveAt(j);
                             }
                         }
                     }
@@ -3155,6 +3854,8 @@ namespace OsEngine.Market.Servers.Transaq
                         SendLogMessage(order.Result, LogMessageType.Error);
                     }
                     newOrder.State = OrderStateType.Fail;
+
+                    RemoveOrderKey(Convert.ToInt32(order.Transactionid));
                 }
                 else if (order.Status == "forwarding" ||
                          order.Status == "wait" ||
@@ -3174,7 +3875,7 @@ namespace OsEngine.Market.Servers.Transaq
                 }
                 else
                 {
-                    SendLogMessage($"Пришел необработанный статус ордера: Security {newOrder.SecurityNameCode}, NumberMarket {newOrder.NumberMarket}, NumberUser {newOrder.NumberUser}, Side {newOrder.Side}, Price {newOrder.Price} " +
+                    SendLogMessage($"Пришел необработанный статус ордера: Security {newOrder.SecurityNameCode}, NumberMarket {newOrder.NumberMarket}, NumberUser {newOrder.NumberUser}, Transactionid {order.Transactionid}, Side {newOrder.Side}, Price {newOrder.Price} " +
                         $"Volume {newOrder.Volume}, VolumeExecute {newOrder.VolumeExecute}, Time {newOrder.TimeCallBack}, Status {newOrder.State}", LogMessageType.System);
                     newOrder.State = OrderStateType.None;
 
@@ -3186,7 +3887,7 @@ namespace OsEngine.Market.Servers.Transaq
 
                 if (_fullLog)
                 {
-                    SendLogMessage($"Пришел ордер: Security {newOrder.SecurityNameCode}, NumberMarket {newOrder.NumberMarket}, NumberUser {newOrder.NumberUser}, Side {newOrder.Side}, Price {newOrder.Price} " +
+                    SendLogMessage($"Пришел ордер: Security {newOrder.SecurityNameCode}, NumberMarket {newOrder.NumberMarket}, NumberUser {newOrder.NumberUser}, Transactionid {order.Transactionid}, Side {newOrder.Side}, Price {newOrder.Price} " +
                         $"Volume {newOrder.Volume}, VolumeExecute {newOrder.VolumeExecute}, Time {newOrder.TimeCallBack}, Status {newOrder.State}", LogMessageType.System);
                 }
 
@@ -3599,10 +4300,28 @@ namespace OsEngine.Market.Servers.Transaq
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
+            Action<string, LogMessageType> handler = LogMessageEvent;
+            if (handler == null)
             {
-                LogMessageEvent(message, type);
+                return;
             }
+
+            try
+            {
+                handler(message, type);
+            }
+            catch (Exception error)
+            {
+                ServerMaster.SendNewLogMessage(BuildLogParkLine(message, type, error), LogMessageType.Error);
+            }
+        }
+
+        private const string LogParkConnectorName = "Transaq";
+
+        private static string BuildLogParkLine(string message, LogMessageType type, Exception error)
+        {
+            string line = "[LogPark] " + LogParkConnectorName + " | " + type + " | " + message + " | subscriber failure: " + error;
+            return line.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         }
 
         public event Action<string, LogMessageType> LogMessageEvent;
@@ -3615,7 +4334,7 @@ namespace OsEngine.Market.Servers.Transaq
 
         #region 11 Queries
 
-        private string _commandLocker = "commandSendLocker";
+        private readonly object _commandLocker = new object();
 
         /// <summary>
         /// sent the command
@@ -3625,8 +4344,16 @@ namespace OsEngine.Market.Servers.Transaq
         /// <returns>result of sending command/результат отправки команды</returns>
         public string ConnectorSendCommand(string command)
         {
+            // bug-0058 R1: тела connect и change_pass несут логин/пароль — в лог только id команды, даже под _fullLog
+            string commandForLog = CommandForLog(command);
+
             try
             {
+                if (_fullLog)
+                {
+                    SendLogMessage("ConnectorSendCommand. Команда: " + commandForLog, LogMessageType.System);
+                }
+
                 lock (_commandLocker)
                 {
                     IntPtr pData = MarshalUtf8.StringToHGlobalUtf8(command);
@@ -3637,12 +4364,23 @@ namespace OsEngine.Market.Servers.Transaq
                     Marshal.FreeHGlobal(pData);
                     FreeMemory(pResult);
 
+                    if (_fullLog)
+                    {
+                        // эхо пароля в тексте ошибки не исключено — ответ на кред-команду тоже не печатаем
+                        SendLogMessage("ConnectorSendCommand. Ответ сервера: "
+                            + (commandForLog == command ? result : "<скрыто, кредитная команда>"),
+                            LogMessageType.System);
+                    }
+
                     return result;
                 }
             }
             catch (AccessViolationException)
             {
-                // no message
+                // bug-0058: раньше молча. shortcut: в net10 без legacy-политики ThrowOnAccessViolation этот catch не срабатывает — AV роняет процесс раньше лога
+                SendLogMessage("ConnectorSendCommand. AccessViolation при отправке команды: " + commandForLog,
+                    LogMessageType.Error);
+
                 return null;
             }
             catch (Exception e)
@@ -3652,7 +4390,33 @@ namespace OsEngine.Market.Servers.Transaq
             }
         }
 
-        public void SetLeverage(Security security, decimal leverage) { }
+        /// <summary>
+        /// command text safe for log / текст команды, безопасный для лога (bug-0058 R1)
+        /// </summary>
+        private static string CommandForLog(string command)
+        {
+            if (string.IsNullOrEmpty(command))
+            {
+                return "<empty>";
+            }
+
+            if (command.StartsWith("<command id=\"connect\""))
+            {
+                return "<command id=\"connect\" тело скрыто (креды)/hidden>";
+            }
+
+            if (command.StartsWith("<command id=\"change_pass\""))
+            {
+                return "<command id=\"change_pass\" тело скрыто (креды)/hidden>";
+            }
+
+            return command;
+        }
+
+        public void SetLeverage(Security security, decimal leverage)
+        {
+            LogUnsupportedOnce("SetLeverage");
+        }
 
         #endregion
 

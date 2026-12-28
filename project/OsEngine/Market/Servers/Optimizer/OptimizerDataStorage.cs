@@ -90,7 +90,7 @@ namespace OsEngine.Market.Servers.Optimizer
 
                 _typeTesterData = value;
                 Save();
-                ReloadSecurities(false);
+                RequestSourceReload();
             }
         }
         private TesterDataType _typeTesterData;
@@ -143,6 +143,39 @@ namespace OsEngine.Market.Servers.Optimizer
         }
         private bool _taxesIsOn;
 
+        /// <summary>FEATURE-0107. Keep only a window of N not-yet-read ticks per security in tick mode.</summary>
+        public bool RemoveTradesFromMemory
+        {
+            get { return _removeTradesFromMemory; }
+            set
+            {
+                if (value == _removeTradesFromMemory)
+                {
+                    return;
+                }
+
+                _removeTradesFromMemory = value;
+                Save();
+            }
+        }
+        private bool _removeTradesFromMemory;
+
+        public int TradesInMemoryCount
+        {
+            get { return _tradesInMemoryCount; }
+            set
+            {
+                if (value == _tradesInMemoryCount)
+                {
+                    return;
+                }
+
+                _tradesInMemoryCount = value;
+                Save();
+            }
+        }
+        private int _tradesInMemoryCount = 1000;
+
         private void Load()
         {
             if (!File.Exists(@"Engine\" + _name + @"OptimizerDataStorage.txt"))
@@ -174,12 +207,41 @@ namespace OsEngine.Market.Servers.Optimizer
                         _taxesIsOn = Convert.ToBoolean(reader.ReadLine());
                     }
 
+                    if (reader.EndOfStream == false)
+                    {
+                        _removeTradesFromMemory = Convert.ToBoolean(reader.ReadLine());
+                    }
+
+                    if (reader.EndOfStream == false)
+                    {
+                        int tradesInMemoryCount;
+                        if (int.TryParse(reader.ReadLine(), out tradesInMemoryCount) == true &&
+                            tradesInMemoryCount > 0)
+                        {
+                            _tradesInMemoryCount = tradesInMemoryCount;
+                        }
+                    }
+
                     reader.Close();
                 }
             }
             catch (Exception)
             {
                 // ignored
+            }
+
+            // Persisted Folder without a path is unusable, reset to Set keeps the app at a working default.
+            if (_sourceDataType == TesterSourceDataType.Folder && string.IsNullOrWhiteSpace(_pathToFolder))
+            {
+                _sourceDataType = TesterSourceDataType.Set;
+                _pathToFolder = null;
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:Folder data source is configured without a path. Source reset to Set. Select the folder in Optimizer settings_Ru:Источник данных Папка сохранён без пути. Источник сброшен на Set. Укажите папку в настройках Оптимизатора_"), LogMessageType.Error);
+            }
+
+            // An empty set name is invalid only in Set mode; Folder mode legitimately keeps it empty.
+            if (_sourceDataType == TesterSourceDataType.Set && _activeSet == string.Empty)
+            {
+                _activeSet = null;
             }
         }
 
@@ -196,6 +258,8 @@ namespace OsEngine.Market.Servers.Optimizer
                     writer.WriteLine(_dividendsIsOn);
                     writer.WriteLine(_marginRegime);
                     writer.WriteLine(_taxesIsOn);
+                    writer.WriteLine(_removeTradesFromMemory);
+                    writer.WriteLine(_tradesInMemoryCount);
                     writer.Close();
                 }
             }
@@ -394,7 +458,7 @@ namespace OsEngine.Market.Servers.Optimizer
                 }
 
                 _sourceDataType = value;
-                ReloadSecurities(false);
+                RequestSourceReload();
             }
         }
         private TesterSourceDataType _sourceDataType;
@@ -414,12 +478,13 @@ namespace OsEngine.Market.Servers.Optimizer
 
         private void CheckSet()
         {
-            if (!Directory.Exists(@"Data"))
+            string dataPath = ResolveSetPath(@"Data");
+            if (!Directory.Exists(dataPath))
             {
-                Directory.CreateDirectory(@"Data");
+                Directory.CreateDirectory(dataPath);
             }
 
-            string[] folders = Directory.GetDirectories(@"Data" + @"\");
+            string[] folders = Directory.GetDirectories(dataPath + @"\");
 
             if (folders.Length == 0)
             {
@@ -430,16 +495,16 @@ namespace OsEngine.Market.Servers.Optimizer
 
             for (int i = 0; i < folders.Length; i++)
             {
-                string pathCurrent = folders[i];
+                string folderName = Path.GetFileName(folders[i]);
 
-                if (pathCurrent.Contains("Set_") == false)
+                if (folderName.Contains("Set_") == false)
                 {
                     continue;
                 }
 
-                if (pathCurrent.Split('_').Length == 2)
+                if (folderName.Split('_').Length == 2)
                 {
-                    string setName = pathCurrent.Split('_')[1];
+                    string setName = folderName.Split('_')[1];
 
                     sets.Add(setName);
                     SendLogMessage(OsLocalization.Market.Label244 + ": " + setName, LogMessageType.System);
@@ -452,6 +517,15 @@ namespace OsEngine.Market.Servers.Optimizer
             }
 
             Sets = sets;
+        }
+
+        private string ResolveSetPath(string configured)
+        {
+            if (string.IsNullOrWhiteSpace(configured) || Path.IsPathRooted(configured))
+            {
+                return configured;
+            }
+            return Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, configured));
         }
 
         public void SetNewSet(string setName)
@@ -467,7 +541,7 @@ namespace OsEngine.Market.Servers.Optimizer
 
             if (_sourceDataType == TesterSourceDataType.Set)
             {
-                ReloadSecurities(false);
+                RequestSourceReload();
             }
             Save();
         }
@@ -475,7 +549,16 @@ namespace OsEngine.Market.Servers.Optimizer
         public string PathToFolder
         {
             get { return _pathToFolder; }
-            set { _pathToFolder = value; }
+            set
+            {
+                if (_pathToFolder == value)
+                {
+                    return;
+                }
+
+                _pathToFolder = value;
+                Save();
+            }
         }
         private string _pathToFolder;
 
@@ -562,6 +645,47 @@ namespace OsEngine.Market.Servers.Optimizer
             }
         }
 
+        internal readonly object SourceConfigurationLocker = new object();
+
+        private volatile bool _sourceReloadDeferred;
+
+        private volatile bool _sourceReloadPending;
+
+        private void RequestSourceReload()
+        {
+            if (_sourceReloadDeferred)
+            {
+                _sourceReloadPending = true;
+                return;
+            }
+
+            ReloadSecurities(false);
+        }
+
+        // A concurrent UI setter racing into the window still reloads once at End.
+        internal void BeginSourceConfiguration()
+        {
+            _sourceReloadDeferred = true;
+        }
+
+        // End clears the flags before reloading, a throw in ReloadSecurities cannot leave deferred set.
+        internal void EndSourceConfiguration()
+        {
+            bool pending = _sourceReloadPending;
+            _sourceReloadDeferred = false;
+            _sourceReloadPending = false;
+
+            if (pending)
+            {
+                ReloadSecurities(false);
+            }
+        }
+
+        public bool IsDeleted
+        {
+            get { return _isDeleted; }
+        }
+
         private bool _isDeleted;
 
         private Thread _worker;
@@ -610,11 +734,13 @@ namespace OsEngine.Market.Servers.Optimizer
 
                 if (_sourceDataType == TesterSourceDataType.Set && !string.IsNullOrWhiteSpace(_activeSet))
                 {
-                    if (!Directory.Exists(_activeSet))
+                    string activeSetPath = ResolveSetPath(_activeSet);
+                    if (!Directory.Exists(activeSetPath))
                     {
+                        SendLogMessage(OsLocalization.ConvertToLocString("Eng:Optimizer - data set folder not found._Ru:Оптимизатор - каталог набора данных не найден_") + " " + activeSetPath, LogMessageType.Error);
                         return;
                     }
-                    string[] directories = Directory.GetDirectories(_activeSet);
+                    string[] directories = Directory.GetDirectories(activeSetPath);
 
                     if (directories.Length == 0)
                     {
@@ -653,13 +779,18 @@ namespace OsEngine.Market.Servers.Optimizer
                     }
 
                 }
+                else if (_sourceDataType == TesterSourceDataType.Folder)
+                { // Folder without a path cannot load anything, report it and keep the usual empty-list tail
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:Optimizer folder path is empty. Select the folder in Optimizer settings_Ru:Путь к папке Оптимизатора пуст. Укажите папку в настройках Оптимизатора_"), LogMessageType.Error);
+                }
+                else if (_sourceDataType == TesterSourceDataType.Set)
+                { // Set without a selected folder is an incomplete configuration, so this reports System not Error
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:Optimizer set is not selected. Select a set in Optimizer settings_Ru:Набор данных Оптимизатора не выбран. Выберите набор в настройках Оптимизатора_"), LogMessageType.System);
+                }
 
                 LoadSetSecuritiesTimeFrameSettings();
 
-                if (SecuritiesChangeEvent != null)
-                {
-                    SecuritiesChangeEvent(Securities);
-                }
+                SecuritiesChangeEvent?.Invoke(Securities);
 
                 if (TimeChangeEvent != null)
                 {
@@ -685,7 +816,7 @@ namespace OsEngine.Market.Servers.Optimizer
 
                 for (int i = 0; i < directories.Length; i++)
                 {
-                    string name = directories[i].Split('\\')[3];
+                    string name = Path.GetFileName(directories[i]);
 
                     if (name == "MarketDepth" &&
                         (_typeTesterData == TesterDataType.MarketDepthAllCandleState ||
@@ -726,6 +857,11 @@ namespace OsEngine.Market.Servers.Optimizer
 
                 for (int i = 0; i < files.Length; i++)
                 {
+                    if (TesterServer.IsTesterServiceFile(Path.GetFileName(files[i])))
+                    {
+                        continue;
+                    }
+
                     security.Add(new SecurityTester());
                     security[security.Count - 1].FileAddress = files[i];
 
@@ -752,6 +888,13 @@ namespace OsEngine.Market.Servers.Optimizer
 
                     string str = reader.ReadLine();
 
+                    if (TesterServer.IsOsEngineTickRow(str))
+                    {
+                        security.Remove(security[security.Count - 1]);
+                        reader.Close();
+                        continue;
+                    }
+
                     try
                     {
                         // check whether candles are in the file / смотрим свечи ли в файле
@@ -762,11 +905,29 @@ namespace OsEngine.Market.Servers.Optimizer
                         security[security.Count - 1].TimeStart = candle.TimeStart;
 
                         Candle candle2 = new Candle();
-                        candle2.SetCandleFromString(reader.ReadLine());
+                        string secondRowInFile = reader.ReadLine();
+                        TimeSpan firstInterval = TimeSpan.Zero;
+                        if (secondRowInFile != null)
+                        {
+                            candle2.SetCandleFromString(secondRowInFile);
+                            firstInterval = candle2.TimeStart - candle.TimeStart;
+                        }
 
                         security[security.Count - 1].DataType = SecurityTesterDataType.Candle;
-                        security[security.Count - 1].TimeFrameSpan = GetTimeSpan(reader);
-                        security[security.Count - 1].TimeFrame = GetTimeFrame(security[security.Count - 1].TimeFrameSpan);
+
+                        TimeSpan timeFrameSpan = GetTimeSpan(reader, firstInterval);
+                        if (timeFrameSpan == TimeSpan.Zero)
+                        {
+                            SendLogMessage(OsLocalization.ConvertToLocString(
+                                "Eng:Too few measurable intervals in the file. The file is rejected_Ru:В файле недостаточно измеримых интервалов. Файл отклонён_")
+                                + " " + files[i], LogMessageType.System);
+                            reader.Close();
+                            security.Remove(security[security.Count - 1]);
+                            continue;
+                        }
+
+                        security[security.Count - 1].TimeFrameSpan = timeFrameSpan;
+                        security[security.Count - 1].TimeFrame = GetTimeFrame(timeFrameSpan);
                         // price step / шаг цены
 
                         decimal minPriceStep = decimal.MaxValue;
@@ -942,13 +1103,30 @@ namespace OsEngine.Market.Servers.Optimizer
 
 
                         // last date / последняя дата
+                        // always rewind: the step-price loop may leave the reader at EOF or mid-file
+                        reader.Close();
+                        reader = new StreamReader(files[i]);
+
                         string lastString = null;
 
                         while (!reader.EndOfStream)
                         {
-                            lastString = reader.ReadLine();
+                            string line = reader.ReadLine();
+                            if (!string.IsNullOrEmpty(line))
+                            {
+                                lastString = line;
+                            }
                         }
 
+                        // unreachable after the rewind; keeps silent accept of an empty last line impossible
+                        if (lastString == null)
+                        {
+                            SendLogMessage(OsLocalization.ConvertToLocString(
+                                "Eng:The candle file is rejected. The security is not loaded_Ru:Файл свечей отклонён. Бумага не загружена_")
+                                + " " + files[i], LogMessageType.Error);
+                            security.Remove(security[security.Count - 1]);
+                            continue;
+                        }
 
                         Candle candle3 = new Candle();
                         candle3.SetCandleFromString(lastString);
@@ -956,8 +1134,11 @@ namespace OsEngine.Market.Servers.Optimizer
                         security[security.Count - 1].Security.Expiration = candle3.TimeStart;
                         continue;
                     }
-                    catch (Exception)
+                    catch (Exception e)
                     {
+                        SendLogMessage(OsLocalization.ConvertToLocString(
+                            "Eng:The candle file is rejected. The security is not loaded_Ru:Файл свечей отклонён. Бумага не загружена_")
+                            + " " + files[i] + " " + e.GetType().Name + " " + e.Message, LogMessageType.Error);
                         security.Remove(security[security.Count - 1]);
                     }
 
@@ -969,6 +1150,8 @@ namespace OsEngine.Market.Servers.Optimizer
                 if (security == null ||
                     security.Count == 0)
                 {
+                    // files.Length is above zero here: the empty-folder guard returned before the loop.
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:All files in the folder were rejected. No candle securities loaded_Ru:Все файлы в папке отклонены. Свечные бумаги не загружены_") + ". Folder " + folderName + ". Files " + files.Length + ", loaded 0", LogMessageType.System);
                     return;
                 }
 
@@ -1034,8 +1217,21 @@ namespace OsEngine.Market.Servers.Optimizer
 
             List<SecurityTester> security = new List<SecurityTester>();
 
+            int examined = 0;
+            int rejected = 0;
+            int skippedOtherFormat = 0;
+            int skippedService = 0;
+
             for (int i = 0; i < files.Length; i++)
             {
+                if (TesterServer.IsTesterServiceFile(Path.GetFileName(files[i])))
+                {
+                    skippedService++;
+                    continue;
+                }
+
+                examined++;
+
                 security.Add(new SecurityTester());
                 security[security.Count - 1].FileAddress = files[i];
 
@@ -1061,7 +1257,29 @@ namespace OsEngine.Market.Servers.Optimizer
                 // ticks ver.2 / тики 2 вар: 20151006,040529,3010,5,Buy/Sell/Unknown
 
                 string str = reader.ReadLine();
+
+                // The shared parser returns silently on blank rows, so the loader owns rejection of empty files.
+                if (string.IsNullOrWhiteSpace(str))
+                {
+                    reader.Close();
+                    security.RemoveAt(security.Count - 1);
+                    rejected++;
+                    SendLogMessage(OsLocalization.ConvertToLocString(
+                        "Eng:The tick file is rejected. The first line is empty. The security is not loaded_Ru:Тиковый файл отклонён. Первая строка пуста. Бумага не загружена_")
+                        + " " + files[i], LogMessageType.Error);
+                    continue;
+                }
+
                 string lastString2 = str;
+
+                if (TesterServer.IsOsEngineCandleRow(str))
+                {
+                    // The loader closes the reader only after the try block, so the skip closes it here.
+                    security.Remove(security[security.Count - 1]);
+                    reader.Close();
+                    skippedOtherFormat++;
+                    continue;
+                }
 
                 try
                 {
@@ -1091,7 +1309,8 @@ namespace OsEngine.Market.Servers.Optimizer
 
                         string curStr = reader.ReadLine();
 
-                        if (string.IsNullOrEmpty(curStr))
+                        // A blank row is unreadable to the shared parser, so the skip must precede parsing.
+                        if (string.IsNullOrWhiteSpace(curStr))
                         {
                             continue;
                         }
@@ -1164,7 +1383,8 @@ namespace OsEngine.Market.Servers.Optimizer
                             // if the real part doesn't take place / если вещественной части нет
                             int length = 1;
 
-                            for (int i3 = open.ToString(culture).Length - 1; open.ToString(culture)[i3] == '0'; i3--)
+                            // A zero price renders as an all-zero string, so the backward scan stops at the left edge.
+                            for (int i3 = open.ToString(culture).Length - 1; i3 >= 0 && open.ToString(culture)[i3] == '0'; i3--)
                             {
                                 length = length * 10;
                             }
@@ -1182,6 +1402,11 @@ namespace OsEngine.Market.Servers.Optimizer
                         }
                     }
 
+                    if (minPriceStep == decimal.MaxValue)
+                    {
+                        // The window yields no usable price step: no line parsed, or parsed lines give no step.
+                        throw new InvalidDataException("Tick file has no usable trade lines in the price step window: " + name);
+                    }
 
                     if (minPriceStep == 1 &&
                         countFive == countOfTrades)
@@ -1198,7 +1423,7 @@ namespace OsEngine.Market.Servers.Optimizer
                     {
                         string lastRowInFile = reader.ReadLine();
 
-                        if (string.IsNullOrEmpty(lastRowInFile))
+                        if (string.IsNullOrWhiteSpace(lastRowInFile))
                         {
                             continue;
                         }
@@ -1211,14 +1436,41 @@ namespace OsEngine.Market.Servers.Optimizer
                     security[security.Count - 1].TimeEnd = trade2.Time;
                     security[security.Count - 1].Security.Expiration = trade2.Time;
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
+                    rejected++;
+                    SendLogMessage(OsLocalization.ConvertToLocString(
+                        "Eng:The tick file is rejected. The security is not loaded_Ru:Тиковый файл отклонён. Бумага не загружена_")
+                        + " " + files[i] + ". " + error.GetType().Name + ": " + error.Message, LogMessageType.Error);
                     security.Remove(security[security.Count - 1]);
                 }
 
                 reader.Close();
 
 
+            }
+
+            // Сводка на папку: пофайловых логов мало, чтобы увидеть провал загрузки целиком.
+            // Error — ни одна бумага не загружена, System — часть файлов отклонена.
+
+            if (examined > 0 && (rejected + skippedOtherFormat > 0 || security.Count == 0))
+            {
+                string summary = OsLocalization.ConvertToLocString("Eng:Tick loading finished. Examined files_Ru:Загрузка тиков завершена. Файлов просмотрено_")
+                    + " " + examined
+                    + OsLocalization.ConvertToLocString("Eng:; loaded_Ru:; загружено_") + " " + security.Count
+                    + OsLocalization.ConvertToLocString("Eng:; rejected_Ru:; отклонено_") + " " + rejected
+                    + OsLocalization.ConvertToLocString("Eng:; skipped as other format_Ru:; пропущено как другой формат_") + " " + skippedOtherFormat
+                    + OsLocalization.ConvertToLocString("Eng:; service files_Ru:; служебных файлов_") + " " + skippedService
+                    + ". Folder " + folderName;
+
+                if (security.Count == 0)
+                {
+                    SendLogMessage(summary, LogMessageType.Error);
+                }
+                else
+                {
+                    SendLogMessage(summary, LogMessageType.System);
+                }
             }
 
             // save securities / сохраняем бумаги
@@ -1288,6 +1540,11 @@ namespace OsEngine.Market.Servers.Optimizer
 
             for (int i = 0; i < files.Length; i++)
             {
+                if (TesterServer.IsTesterServiceFile(Path.GetFileName(files[i])))
+                {
+                    continue;
+                }
+
                 security.Add(new SecurityTester());
                 security[security.Count - 1].FileAddress = files[i];
 
@@ -1338,11 +1595,22 @@ namespace OsEngine.Market.Servers.Optimizer
                         MarketDepth tradeN = new MarketDepth();
                         tradeN.SetMarketDepthFromString(reader.ReadLine());
 
-                        decimal open = (decimal)Convert.ToDouble(tradeN.Bids[0].Price);
+                        decimal open = 0m;
+
+                        if (tradeN.Bids != null && tradeN.Bids.Count > 0)
+                        {
+                            open = (decimal)Convert.ToDouble(tradeN.Bids[0].Price);
+                        }
+
+                        if (open == 0 && tradeN.Asks != null && tradeN.Asks.Count > 0)
+                        {
+                            open = (decimal)Convert.ToDouble(tradeN.Asks[0].Price);
+                        }
 
                         if (open == 0)
                         {
-                            open = (decimal)Convert.ToDouble(tradeN.Asks[0].Price);
+                            // no price in this sample (one-sided book: limit up/down, auction) / в пробе нет цены: стакан с одной стороной
+                            continue;
                         }
 
                         if (open.ToString(culture).Split('.').Length > 1)
@@ -1421,6 +1689,12 @@ namespace OsEngine.Market.Servers.Optimizer
                         }
                     }
 
+                    if (minPriceStep == decimal.MaxValue)
+                    {
+                        // none of the 20 probes gave a usable price — file is unusable, drop it / ни одна из 20 проб не дала цены — файл непригоден, отсев
+                        throw new InvalidDataException("Market depth file has no usable price sample in header: " + name);
+                    }
+
 
                     if (minPriceStep == 1 &&
                         countFive == 20)
@@ -1444,8 +1718,9 @@ namespace OsEngine.Market.Servers.Optimizer
                     trade2.SetMarketDepthFromString(lastString2);
                     security[security.Count - 1].TimeEnd = trade2.Time;
                 }
-                catch
+                catch (Exception error)
                 {
+                    SendLogMessage(OsLocalization.ConvertToLocString("Eng:The market depth file is rejected. The security is not loaded_Ru:Файл стакана отклонён. Бумага не загружена_") + " " + files[i] + " " + error.GetType().Name + " " + error.Message, LogMessageType.Error);
                     security.Remove(security[security.Count - 1]);
                 }
 
@@ -1457,6 +1732,8 @@ namespace OsEngine.Market.Servers.Optimizer
             if (security == null ||
                 security.Count == 0)
             {
+                // files.Length is above zero here: the empty-folder guard returned before the loop.
+                SendLogMessage(OsLocalization.ConvertToLocString("Eng:All files in the folder were rejected. No depth securities loaded_Ru:Все файлы в папке отклонены. Стаканные бумаги не загружены_") + ". Folder " + folderName + ". Files " + files.Length + ", loaded 0", LogMessageType.System);
                 return;
             }
 
@@ -1585,15 +1862,23 @@ namespace OsEngine.Market.Servers.Optimizer
                 timeFrame = TimeFrame.Day;
             }
 
+            if (timeFrame == TimeFrame.Min1 && frameSpan != new TimeSpan(0, 0, 1, 0))
+            {
+                SendLogMessage(OsLocalization.ConvertToLocString(
+                    "Eng:The measured interval does not match a known time frame. Min1 is substituted_Ru:Измеренный интервал не сопоставлен с известным ТФ. Подставлен Min1_")
+                    + " " + frameSpan, LogMessageType.System);
+            }
+
             return timeFrame;
         }
 
-        private TimeSpan GetTimeSpan(StreamReader reader)
+        private TimeSpan GetTimeSpan(StreamReader reader, TimeSpan firstInterval)
         {
 
             Candle lastCandle = null;
 
-            TimeSpan lastTimeSpan = TimeSpan.MaxValue;
+            // A non-positive first interval must not seed the minimum: the file gate needs Zero on EOF
+            TimeSpan lastTimeSpan = firstInterval > TimeSpan.Zero ? firstInterval : TimeSpan.MaxValue;
 
             int counter = 0;
 
@@ -1759,7 +2044,8 @@ namespace OsEngine.Market.Servers.Optimizer
 
             if (array == null)
             {
-                array = LoadSecurityDopSettings(_activeSet + "\\SecuritiesSettings.txt");
+                string activeSetPath = ResolveSetPath(_activeSet);
+                array = LoadSecurityDopSettings(activeSetPath + "\\SecuritiesSettings.txt");
             }
 
             for (int i = 0; array != null && i < array.Count; i++)
@@ -1897,7 +2183,8 @@ namespace OsEngine.Market.Servers.Optimizer
                 {
                     return;
                 }
-                pathToSettings = _activeSet + "\\SecuritiesSettings.txt";
+                string activeSetPath = ResolveSetPath(_activeSet);
+                pathToSettings = activeSetPath + "\\SecuritiesSettings.txt";
             }
             else
             {
@@ -2048,6 +2335,24 @@ namespace OsEngine.Market.Servers.Optimizer
                     {
                         return storage;
                     }
+
+                    if (_removeTradesFromMemory == true)
+                    {
+                        // FEATURE-0107: window access holds its own file cursor, so such storage is not cached.
+                        // Repeated requests for the same key are filtered in OptimizerServer.GetDataToSecurity
+
+                        DataStorage windowStorage = CreateWindowTradeStorage(security, timeFrame, timeStart, timeEnd);
+
+                        if (windowStorage == null)
+                        {
+                            SendLogMessage(OsLocalization.Market.Message29 + security.Name + OsLocalization.Market.Message30 + _typeTesterData, LogMessageType.Error);
+                            return null;
+                        }
+
+                        windowStorage.StorageType = TesterDataType.TickOnlyReadyCandle;
+                        return windowStorage;
+                    }
+
                     storage = LoadTradesFromFolder(security, timeStart, timeEnd);
                     storage.StorageType = TesterDataType.TickOnlyReadyCandle;
 
@@ -2071,6 +2376,22 @@ namespace OsEngine.Market.Servers.Optimizer
                     if (storage != null)
                     {
                         return storage;
+                    }
+
+                    if (_removeTradesFromMemory == true)
+                    {
+                        // FEATURE-0107: see comment in TickOnlyReadyCandle branch
+
+                        DataStorage windowStorage = CreateWindowTradeStorage(security, timeFrame, timeStart, timeEnd);
+
+                        if (windowStorage == null)
+                        {
+                            SendLogMessage(OsLocalization.Market.Message29 + security.Name + OsLocalization.Market.Message30 + _typeTesterData, LogMessageType.Error);
+                            return null;
+                        }
+
+                        windowStorage.StorageType = TesterDataType.TickAllCandleState;
+                        return windowStorage;
                     }
 
                     storage = LoadTradesFromFolder(security, timeStart, timeEnd);
@@ -2114,7 +2435,9 @@ namespace OsEngine.Market.Servers.Optimizer
             }
         }
 
-        private object _lockerLoadCandles = "candlesLocker";
+        // Dedicated monitor: a string literal is interned, so the lock was process-wide
+        // across every storage instance (bug-0735).
+        private readonly object _lockerLoadCandles = new object();
 
         private long _tradesId;
 
@@ -2252,6 +2575,45 @@ namespace OsEngine.Market.Servers.Optimizer
             return null;
         }
 
+        private DataStorage CreateWindowTradeStorage(Security security, TimeFrame timeFrame, DateTime timeStart, DateTime timeEnd)
+        {
+            try
+            {
+                SecurityTester sec = SecuritiesTester.Find(
+                    s => s.Security.Name == security.Name && s.DataType == SecurityTesterDataType.Tick);
+
+                if (sec == null)
+                {
+                    return null;
+                }
+
+                TradeFileWindowAccess access = new TradeFileWindowAccess(security, sec.FileAddress,
+                    timeStart, timeEnd, _tradesInMemoryCount,
+                    message => SendLogMessage(message, LogMessageType.Error));
+
+                if (access.Count == 0)
+                {
+                    SendLogMessage(OsLocalization.Market.Message34 + timeStart.ToShortDateString() +
+                                   OsLocalization.Market.Message33 + timeEnd.ToShortDateString() + OsLocalization.Market.Message14 + security.Name, LogMessageType.Error);
+                }
+
+                DataStorage storage = new DataStorage();
+                storage.Security = security;
+                storage.TimeFrame = timeFrame; // the dedup key in OptimizerServer.GetDataToSecurity matches on it
+                storage.TimeEnd = timeEnd;
+                storage.TimeStart = timeStart;
+                storage.TradeAccess = access;
+
+                return storage;
+            }
+            catch (Exception ex)
+            {
+                SendLogMessage(ex.ToString(), LogMessageType.Error);
+            }
+
+            return null;
+        }
+
         private DataStorage LoadMarketDepthFromFolder(Security security, DateTime timeStart, DateTime timeEnd)
         {
             try
@@ -2319,10 +2681,7 @@ namespace OsEngine.Market.Servers.Optimizer
 
         private void SendLogMessage(string message, LogMessageType type)
         {
-            if (LogMessageEvent != null)
-            {
-                LogMessageEvent(message, type);
-            }
+            LogMessageEvent?.Invoke(message, type);
         }
 
         private Log _logMaster;
@@ -2341,6 +2700,9 @@ namespace OsEngine.Market.Servers.Optimizer
         public List<Candle> Candles;
 
         public List<Trade> Trades;
+
+        /// <summary>FEATURE-0107. Access to ticks instead of the Trades list when RemoveTradesFromMemory is on.</summary>
+        public ITradeAccess TradeAccess;
 
         public List<MarketDepth> MarketDepths;
 
@@ -2378,6 +2740,12 @@ namespace OsEngine.Market.Servers.Optimizer
             {
                 Trades.Clear();
                 Trades = null;
+            }
+
+            if (TradeAccess != null)
+            {
+                TradeAccess.Dispose();
+                TradeAccess = null;
             }
 
             if (MarketDepths != null)

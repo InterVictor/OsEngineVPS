@@ -43,12 +43,14 @@ namespace OsEngine.McpApi.TestStand.Tests
             TestRunSimulation();
             TestGetReport();
             TestJournalData();
+            TestStatsCoincidence();
             TestScreenerConfiguration();
             TestIndexArbitrage();
             TestPositionSupportScreener();
             TestBotPositionsScreener();
             TestBotPositionsSimple();
             TestPositionSupportUnsupportedTab();
+            TestStatusDataExhausted();
         }
 
         private void TestOpenMode()
@@ -2279,6 +2281,113 @@ namespace OsEngine.McpApi.TestStand.Tests
             }
         }
 
+        private void TestStatsCoincidence()
+        {
+            const string checkName = "report_vs_journal";
+            const string reportMethod = "tester_get_report";
+            const string journalMethod = "bot_journal_get_statistics";
+
+            try
+            {
+                _context.PrintRequest(Module, checkName, new { });
+                string reportResponse = _context.Client.ToolsCall(reportMethod, new { });
+
+                if (!TryParseConfig(reportResponse, reportMethod, out JsonElement reportConfig))
+                {
+                    _context.RecordFail(Module, checkName, "failed to parse report");
+                    return;
+                }
+
+                if (!reportConfig.TryGetProperty("statistics_full", out JsonElement reportStats)
+                    || reportStats.ValueKind != JsonValueKind.Object)
+                {
+                    _context.RecordFail(Module, checkName, "statistics_full missing");
+                    return;
+                }
+
+                string journalResponse = _context.Client.ToolsCall(journalMethod, new { bot_name = "" });
+                _context.PrintResponse(journalResponse);
+
+                using (var journalDocument = JsonDocument.Parse(journalResponse))
+                {
+                    JsonElement journalResult = journalDocument.RootElement;
+
+                    if (!journalResult.TryGetProperty("IsError", out JsonElement isError) || isError.GetBoolean())
+                    {
+                        _context.RecordFail(Module, checkName, "journal IsError is true");
+                        return;
+                    }
+
+                    if (!journalResult.TryGetProperty("Content", out JsonElement journalContent) || journalContent.GetArrayLength() == 0)
+                    {
+                        _context.RecordFail(Module, checkName, "journal Content empty");
+                        return;
+                    }
+
+                    string journalText = journalContent[0].GetProperty("Text").GetString() ?? string.Empty;
+
+                    using (var journalInner = JsonDocument.Parse(journalText))
+                    {
+                        JsonElement journalStats = journalInner.RootElement;
+
+                        List<string> mismatches = new List<string>();
+
+                        CheckDecimalEqual(reportStats, "profit_percent", journalStats, "net_profit_percent", "profit_percent", mismatches);
+                        CheckDecimalEqual(reportStats, "max_drawdown", journalStats, "max_drawdown_percent", "max_drawdown", mismatches);
+                        CheckDecimalEqual(reportStats, "sharpe_ratio", journalStats, "sharpe", "sharpe", mismatches);
+                        CheckDecimalEqual(reportStats, "profit_factor", journalStats, "profit_factor", "profit_factor", mismatches);
+                        CheckDecimalEqual(reportStats, "recovery", journalStats, "recovery", "recovery", mismatches);
+                        CheckDecimalEqual(reportStats, "commission", journalStats, "commission", "commission", mismatches);
+                        CheckIntEqual(reportStats, "trades", journalStats, "deals_count", "deals_count", mismatches);
+                        CheckIntEqual(reportStats, "winning_trades", journalStats, "profitable_deals", "profitable_deals", mismatches);
+
+                        if (mismatches.Count > 0)
+                        {
+                            _context.RecordFail(Module, checkName, string.Join("; ", mismatches));
+                            return;
+                        }
+                    }
+                }
+
+                _context.RecordPass(Module, checkName, "tester_get_report.statistics_full matches bot_journal_get_statistics");
+            }
+            catch (Exception error)
+            {
+                _context.PrintResponse("");
+                _context.RecordFail(Module, checkName, error.Message);
+            }
+        }
+
+        private static void CheckDecimalEqual(JsonElement a, string aName, JsonElement b, string bName, string label, List<string> mismatches)
+        {
+            if (!a.TryGetProperty(aName, out JsonElement aEl) || !aEl.TryGetDecimal(out decimal aVal)
+                || !b.TryGetProperty(bName, out JsonElement bEl) || !bEl.TryGetDecimal(out decimal bVal))
+            {
+                mismatches.Add($"{label}: field missing or not a number");
+                return;
+            }
+
+            if (Math.Abs(aVal - bVal) > 0.0001m)
+            {
+                mismatches.Add($"{label}: report={aVal}, journal={bVal}");
+            }
+        }
+
+        private static void CheckIntEqual(JsonElement a, string aName, JsonElement b, string bName, string label, List<string> mismatches)
+        {
+            if (!a.TryGetProperty(aName, out JsonElement aEl) || !aEl.TryGetInt32(out int aVal)
+                || !b.TryGetProperty(bName, out JsonElement bEl) || !bEl.TryGetInt32(out int bVal))
+            {
+                mismatches.Add($"{label}: field missing or not an int");
+                return;
+            }
+
+            if (aVal != bVal)
+            {
+                mismatches.Add($"{label}: report={aVal}, journal={bVal}");
+            }
+        }
+
         #region Run simulation test
 
         private void TestRunSimulation()
@@ -2571,7 +2680,7 @@ namespace OsEngine.McpApi.TestStand.Tests
                 return false;
             }
 
-            string[] statFields = new[] { "net_profit", "net_profit_percent", "deals_count", "average_holding_time", "sharpe", "profit_factor", "recovery", "profitable_deals", "losing_deals", "max_drawdown_percent", "commission" };
+            string[] statFields = new[] { "net_profit", "net_profit_percent", "deals_count", "average_holding_time", "sharpe", "profit_factor", "recovery", "profitable_deals", "losing_deals", "max_drawdown_percent", "commission", "capital_utilization_percent" };
             foreach (string field in statFields)
             {
                 if (!statistics.TryGetProperty(field, out _))
@@ -2675,6 +2784,11 @@ namespace OsEngine.McpApi.TestStand.Tests
 
         private bool ConfigureDataSetForRun(string method)
         {
+            return ConfigureDataSetWithPeriodEnd(method, "2024-06-30T00:00:00");
+        }
+
+        private bool ConfigureDataSetWithPeriodEnd(string method, string dateTo)
+        {
             const string setMethod = "tester_data_set_config";
 
             object request = new
@@ -2683,7 +2797,7 @@ namespace OsEngine.McpApi.TestStand.Tests
                 set_name = TestSetName,
                 type_tester_data = "Candle",
                 date_from = "2024-01-01T00:00:00",
-                date_to = "2024-06-30T00:00:00",
+                date_to = dateTo,
                 delete_trades_from_memory = true
             };
 
@@ -3155,6 +3269,12 @@ namespace OsEngine.McpApi.TestStand.Tests
                         return true;
                     }
 
+                    // A data-exhaustion stop ends the run before time_end; a status without the field keeps the time-based oracle.
+                    if (ReadDataExhausted(status))
+                    {
+                        return true;
+                    }
+
                     if (regime == "NotActive")
                     {
                         _context.RecordFail(Module, method, "tester stopped unexpectedly");
@@ -3171,6 +3291,284 @@ namespace OsEngine.McpApi.TestStand.Tests
 
             _context.RecordFail(Module, method, "tester did not complete within timeout");
             return false;
+        }
+
+        private void TestStatusDataExhausted()
+        {
+            const string method = "tester_status_data_exhausted";
+            const string exhaustionDateTo = "2024-07-15T00:00:00";
+            const string normalEndDateTo = "2024-06-15T00:00:00";
+            string botName = string.Empty;
+
+            try
+            {
+                _context.Client.ToolsCall("tester_stop", new { });
+
+                if (!WaitForTesterServer())
+                {
+                    return;
+                }
+
+                if (!IsDataSetAvailable(TestSetName))
+                {
+                    _context.RecordPass(Module, method, $"data set '{TestSetName}' not found, test skipped (run the Data module first)");
+                    return;
+                }
+
+                if (!ConfigureDataSetWithPeriodEnd(method, exhaustionDateTo))
+                {
+                    return;
+                }
+
+                if (!WaitForTesterSecurities(method, out string securityName, out string securityClass))
+                {
+                    return;
+                }
+
+                botName = CreateRobot(method, "ParabolicBollinger");
+                if (string.IsNullOrWhiteSpace(botName))
+                {
+                    return;
+                }
+
+                if (!SetRobotRegime(method, botName, "On"))
+                {
+                    return;
+                }
+
+                if (!ConfigureRobotTab(method, botName, securityName, securityClass))
+                {
+                    return;
+                }
+
+                WaitForTabSubscription(method);
+
+                ScenarioDataExhaustion(method + "_S1", exhaustionDateTo);
+                ScenarioManualPause(method + "_S2", exhaustionDateTo);
+                ScenarioNormalEnd(method + "_S3", normalEndDateTo);
+            }
+            catch (Exception error)
+            {
+                _context.PrintResponse("");
+                _context.RecordFail(Module, method, error.Message);
+            }
+            finally
+            {
+                StopTesterQuietly();
+
+                if (!string.IsNullOrWhiteSpace(botName))
+                {
+                    try
+                    {
+                        _context.Client.ToolsCall("bot_delete", new { bot_id = botName });
+                    }
+                    catch
+                    {
+                        // ignore cleanup errors
+                    }
+                }
+            }
+        }
+
+        private void ScenarioDataExhaustion(string check, string dateTo)
+        {
+            if (!ConfigureDataSetWithPeriodEnd(check, dateTo))
+            {
+                return;
+            }
+
+            if (!StartTester(check))
+            {
+                return;
+            }
+
+            if (!EnableFastForward(check))
+            {
+                return;
+            }
+
+            if (!WaitForTesterRegime(check, "Pause", 120, out JsonElement status))
+            {
+                return;
+            }
+
+            bool fieldPresent = status.TryGetProperty("data_exhausted", out JsonElement flag);
+            bool dataExhausted = fieldPresent && flag.ValueKind == JsonValueKind.True;
+
+            if (dataExhausted && TryTimeNowBeforeTimeEnd(status))
+            {
+                _context.RecordPass(Module, check, "exhaustion stop reported: data_exhausted=true, time_now<time_end");
+                return;
+            }
+
+            _context.RecordFail(Module, check,
+                $"expected data_exhausted=true with time_now<time_end; field_present={fieldPresent}, data_exhausted={dataExhausted}, time_now_before_end={TryTimeNowBeforeTimeEnd(status)}");
+        }
+
+        private void ScenarioManualPause(string check, string dateTo)
+        {
+            StopTesterQuietly();
+
+            if (!ConfigureDataSetWithPeriodEnd(check, dateTo))
+            {
+                return;
+            }
+
+            if (!StartTester(check))
+            {
+                return;
+            }
+
+            if (!EnableFastForward(check))
+            {
+                return;
+            }
+
+            _context.PrintRequest(Module, "tester_pause", new { });
+            string pauseResponse = _context.Client.ToolsCall("tester_pause", new { });
+            _context.PrintResponse(pauseResponse);
+
+            if (!WaitForTesterRegime(check, "Pause", 60, out JsonElement status))
+            {
+                return;
+            }
+
+            if (ReadDataExhausted(status))
+            {
+                _context.RecordFail(Module, check, "user pause reported data_exhausted=true");
+                return;
+            }
+
+            _context.RecordPass(Module, check, "user pause keeps data_exhausted false");
+        }
+
+        private void ScenarioNormalEnd(string check, string dateTo)
+        {
+            StopTesterQuietly();
+
+            if (!ConfigureDataSetWithPeriodEnd(check, dateTo))
+            {
+                return;
+            }
+
+            if (!StartTester(check))
+            {
+                return;
+            }
+
+            if (!EnableFastForward(check))
+            {
+                return;
+            }
+
+            List<string> statusLog = new List<string>();
+            if (!WaitForTesterCompletion(check, statusLog))
+            {
+                return;
+            }
+
+            string response = _context.Client.ToolsCall("tester_get_status", new { });
+            if (!TryParseConfig(response, "tester_get_status", out JsonElement status))
+            {
+                _context.RecordFail(Module, check, "final status is unreadable");
+                return;
+            }
+
+            if (ReadDataExhausted(status))
+            {
+                _context.RecordFail(Module, check, "normal period end reported data_exhausted=true");
+                return;
+            }
+
+            string regime = status.GetProperty("regime").GetString() ?? string.Empty;
+            if (regime != "Pause" || !TryTimeNowAtOrAfterTimeEnd(status))
+            {
+                _context.RecordFail(Module, check, $"normal end oracle not met: regime={regime}");
+                return;
+            }
+
+            _context.RecordPass(Module, check, "normal period end: Pause with time_now>=time_end, data_exhausted=false");
+        }
+
+        private void StopTesterQuietly()
+        {
+            try
+            {
+                _context.Client.ToolsCall("tester_stop", new { });
+            }
+            catch
+            {
+                // ignore stop errors between scenarios
+            }
+
+            Thread.Sleep(500);
+        }
+
+        private bool WaitForTesterRegime(string method, string expectedRegime, int timeoutSeconds, out JsonElement status)
+        {
+            const string statusMethod = "tester_get_status";
+            status = default;
+            DateTime deadline = DateTime.Now.AddSeconds(timeoutSeconds);
+
+            while (DateTime.Now < deadline)
+            {
+                try
+                {
+                    string response = _context.Client.ToolsCall(statusMethod, new { });
+
+                    if (TryParseConfig(response, statusMethod, out JsonElement current))
+                    {
+                        string regime = current.GetProperty("regime").GetString() ?? string.Empty;
+
+                        if (regime == expectedRegime)
+                        {
+                            status = current;
+                            return true;
+                        }
+
+                        if (regime == "NotActive")
+                        {
+                            _context.RecordFail(Module, method, $"tester stopped unexpectedly while waiting for {expectedRegime}");
+                            return false;
+                        }
+                    }
+                }
+                catch
+                {
+                    // ignore and retry
+                }
+
+                Thread.Sleep(1000);
+            }
+
+            _context.RecordFail(Module, method, $"tester did not reach {expectedRegime} within {timeoutSeconds}s");
+            return false;
+        }
+
+        // Absence of the flag is false: engines predating the field never report the exhaustion stop.
+        private static bool ReadDataExhausted(JsonElement status)
+        {
+            return status.TryGetProperty("data_exhausted", out JsonElement flag)
+                && flag.ValueKind == JsonValueKind.True;
+        }
+
+        private static bool TryTimeNowBeforeTimeEnd(JsonElement status)
+        {
+            return TryParseStatusTimes(status, out DateTime now, out DateTime end) && now < end;
+        }
+
+        private static bool TryTimeNowAtOrAfterTimeEnd(JsonElement status)
+        {
+            return TryParseStatusTimes(status, out DateTime now, out DateTime end) && now >= end;
+        }
+
+        private static bool TryParseStatusTimes(JsonElement status, out DateTime now, out DateTime end)
+        {
+            string timeNow = status.GetProperty("time_now").GetString() ?? string.Empty;
+            string timeEnd = status.GetProperty("time_end").GetString() ?? string.Empty;
+            bool nowParsed = DateTime.TryParse(timeNow, out now);
+            bool endParsed = DateTime.TryParse(timeEnd, out end);
+            return nowParsed && endParsed;
         }
 
         private void TestScreenerConfiguration()
